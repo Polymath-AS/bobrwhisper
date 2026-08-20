@@ -3,6 +3,8 @@ const types = @import("types.zig");
 const WhisperCppAdapter = @import("WhisperCppAdapter.zig");
 
 pub const ModelDescriptor = types.ModelDescriptor;
+pub const Recognition = @import("Recognition.zig");
+pub const DecodeOptions = WhisperCppAdapter.DecodeOptions;
 pub const ModelCapability = types.ModelCapability;
 
 pub const LoadConfig = struct {
@@ -108,6 +110,21 @@ pub const RuntimeAdapter = union(enum) {
     ) ![]u8 {
         return switch (self.*) {
             inline else => |*adapter| adapter.transcribeLive(samples, language),
+        };
+    }
+
+    /// Transcribe and keep the evidence the decoder produced alongside the
+    /// text. Caller owns the result and must `deinit` it. Use this instead of
+    /// the text-only calls when a decision depends on how sure the model was —
+    /// the text alone cannot distinguish a user saying "okay" from the model
+    /// filling silence with it.
+    pub fn transcribeDetailed(
+        self: *RuntimeAdapter,
+        samples: []const f32,
+        options: DecodeOptions,
+    ) !Recognition {
+        return switch (self.*) {
+            inline else => |*adapter| adapter.transcribeDetailed(samples, options),
         };
     }
 

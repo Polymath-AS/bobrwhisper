@@ -68,6 +68,9 @@ const Report = struct {
     realtime_factor: f64,
     audio_seconds_per_second: f64,
     transcript_bytes: usize,
+    /// The final run's transcript. Emitted so the JSON output is enough to
+    /// calibrate a confidence threshold without a second pass over the audio.
+    transcript: []const u8,
     segment_count: usize,
     /// The language the model reports decoding, which is not necessarily the
     /// one that was requested.
@@ -212,6 +215,7 @@ pub fn main(init: std.process.Init) !void {
         .realtime_factor = stats.mean / audio_seconds,
         .audio_seconds_per_second = audio_seconds / stats.mean,
         .transcript_bytes = transcript.len,
+        .transcript = transcript,
         .segment_count = c.libwhisper_result_segment_count(last_result),
         .language = if (summary.language) |ptr| std.mem.span(ptr) else "",
         .average_logprobability = optionalMetric(summary.average_logprobability),

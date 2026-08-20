@@ -1036,7 +1036,14 @@ fn transcribeTail(self: *App, options: c_api.TranscribeOptions) !void {
 
     std.log.info("Transcription complete, text length: {d}", .{final_text.len});
 
-    try self.finalizeTranscript(final_text, options);
+    // No confidence is passed on purpose. This text is stitched from the frozen
+    // live chunks plus the tail, each decoded separately, so there is no single
+    // number that describes it — and a tail-only metric would be evidence about
+    // the wrong span. Absent evidence keeps the strict text-only verdict, which
+    // is the behaviour this path already had. It also barely matters here: a
+    // transcript long enough to have frozen chunks does not exactly equal a
+    // short filler phrase.
+    try self.finalizeTranscript(final_text, options, null);
 }
 
 pub fn isRecording(self: *App) bool {
@@ -1088,12 +1095,25 @@ pub fn transcribe(self: *App, options: c_api.TranscribeOptions) !void {
         }
     }
 
-    const raw_text = try transcriber.transcribeWithLanguage(segment.samples, options.getLanguage());
-    defer self.allocator.free(raw_text);
+    // The detailed call, not the text-only one: this is the single-utterance
+    // path, so the decoder's confidence covers the whole final transcript and
+    // can be used to tell a user saying "okay" from silence decoded as it.
+    var recognition = try transcriber.transcribeDetailed(segment.samples, .{
+        .language = options.getLanguage(),
+    });
+    defer recognition.deinit();
+    const raw_text = recognition.text;
 
-    std.log.info("Transcription complete, text length: {d}", .{raw_text.len});
+    std.log.info("Transcription complete, text length: {d}, avg logprob: {?d:.3}, min token p: {?d:.3}", .{
+        raw_text.len,
+        recognition.metrics.average_log_probability,
+        recognition.metrics.minimum_token_probability,
+    });
 
-    try self.finalizeTranscript(raw_text, options);
+    try self.finalizeTranscript(raw_text, options, .{
+        .average_log_probability = recognition.metrics.average_log_probability,
+        .minimum_token_probability = recognition.metrics.minimum_token_probability,
+    });
 }
 
 pub fn formatText(
@@ -1139,15 +1159,28 @@ pub fn formatText(
 /// Shared finalization for transcribe() and transcribeTail().
 /// Sends raw text as a preview, runs LLM formatting if enabled,
 /// delivers the final result, and persists both texts to the log store.
-fn finalizeTranscript(self: *App, raw_text: []const u8, options: c_api.TranscribeOptions) !void {
+fn finalizeTranscript(
+    self: *App,
+    raw_text: []const u8,
+    options: c_api.TranscribeOptions,
+    confidence: ?Sensibility.Confidence,
+) !void {
     defer self.releaseCompletedSession();
     // Drop Whisper hallucinations on silence/non-speech (looped tokens,
     // "Thanks for watching!", etc.) before doing anything else. We deliver an
     // empty final transcript to clear the UI, skip persistence, skip the
     // (expensive) LLM formatting call, and return to .ready. This cheap local
-    // heuristic catches the common failure modes without another model call.
-    if (Sensibility.isNonsense(raw_text)) {
-        std.log.warn("Sensibility: dropping nonsense transcript ({d} bytes)", .{raw_text.len});
+    // check catches the common failure modes without another model call.
+    //
+    // `confidence` is what stops it eating real dictation: a short phrase like
+    // "okay" is both a known silence-filler and a plausible thing to say, so
+    // the decision needs the decoder's evidence, not just the text.
+    if (Sensibility.shouldDrop(raw_text, confidence)) {
+        std.log.warn("Sensibility: dropping transcript ({d} bytes, verdict {t}, avg logprob {?d:.3})", .{
+            raw_text.len,
+            Sensibility.classify(raw_text),
+            if (confidence) |value| value.average_log_probability else null,
+        });
         try self.notifyTranscript("", true);
         self.setStatus(.ready);
         return;

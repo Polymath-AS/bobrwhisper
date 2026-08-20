@@ -22,6 +22,7 @@ pub fn build(b: *std.Build) !void {
     const test_libwhisper_step = b.step("test-libwhisper", "Run standalone libwhisper tests");
     const test_audio_step = b.step("test-audio", "Run audio processing library tests (no model or device needed)");
     const test_capture_step = b.step("test-capture", "Run capture library tests (no device needed)");
+    const test_sensibility_step = b.step("test-sensibility", "Run transcript-drop policy tests (no model or device needed)");
     const bench_libwhisper_step = b.step("bench-libwhisper", "Benchmark the standalone libwhisper C API");
     const bench_simd_step = b.step("bench-simd", "Benchmark the vectorized audio helpers against their scalar originals");
     const bench_downmix_step = b.step("bench-downmix-poop", "Install the fixed-workload downmix benchmark for comparison with poop");
@@ -105,6 +106,22 @@ pub fn build(b: *std.Build) !void {
     buildpkg.AsrBuild.addWhisperBridge(b, lib_tests, &deps, config.optimize);
     try deps.link(b, lib_tests);
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
+
+    // Sensibility decides whether a transcript ever reaches the user, and it is
+    // pure std — no whisper, no ggml, no model. It gets its own step for the
+    // same reason the audio and capture libraries do, plus a sharper one: the
+    // test binary above currently cannot link on macOS, so routing this policy
+    // only through it would leave it unverified.
+    const sensibility_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/Sensibility.zig"),
+            .target = config.target,
+            .optimize = config.optimize,
+        }),
+    });
+    const run_sensibility_tests = b.addRunArtifact(sensibility_tests);
+    test_sensibility_step.dependOn(&run_sensibility_tests.step);
+    test_step.dependOn(&run_sensibility_tests.step);
 
     const libwhisper_test_module = b.createModule(.{
         .root_source_file = b.path("src/libwhisper.zig"),
