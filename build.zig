@@ -22,6 +22,7 @@ pub fn build(b: *std.Build) !void {
     const test_libwhisper_step = b.step("test-libwhisper", "Run standalone libwhisper tests");
     const test_audio_step = b.step("test-audio", "Run audio processing library tests (no model or device needed)");
     const test_capture_step = b.step("test-capture", "Run capture library tests (no device needed)");
+    const test_recording_ui_step = b.step("test-recording-ui", "Run live and offline spectrogram UI tests (no device needed)");
     const test_sensibility_step = b.step("test-sensibility", "Run transcript-drop policy tests (no model or device needed)");
     const bench_libwhisper_step = b.step("bench-libwhisper", "Benchmark the standalone libwhisper C API");
     const bench_simd_step = b.step("bench-simd", "Benchmark the vectorized audio helpers against their scalar originals");
@@ -161,6 +162,37 @@ pub fn build(b: *std.Build) !void {
     const audio_tests = b.addTest(.{ .root_module = audio_module });
     test_audio_step.dependOn(&b.addRunArtifact(audio_tests).step);
     test_step.dependOn(&b.addRunArtifact(audio_tests).step);
+
+    // The recording spectrogram is pure terminal rendering and FFT math. Test
+    // it separately from the CLI so no microphone, model, or ASR linkage is
+    // needed to verify its dB scaling and rolling history.
+    const vaxis_tests_dep = b.dependency("vaxis", .{
+        .target = config.target,
+        .optimize = config.optimize,
+    });
+    const recording_ui_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/recording_ui.zig"),
+            .target = config.target,
+            .optimize = config.optimize,
+            .imports = &.{.{ .name = "vaxis", .module = vaxis_tests_dep.module("vaxis") }},
+        }),
+    });
+    const run_recording_ui_tests = b.addRunArtifact(recording_ui_tests);
+    test_recording_ui_step.dependOn(&run_recording_ui_tests.step);
+    test_step.dependOn(&run_recording_ui_tests.step);
+
+    const audio_inspector_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/audio_inspector_ui.zig"),
+            .target = config.target,
+            .optimize = config.optimize,
+            .imports = &.{.{ .name = "vaxis", .module = vaxis_tests_dep.module("vaxis") }},
+        }),
+    });
+    const run_audio_inspector_tests = b.addRunArtifact(audio_inspector_tests);
+    test_recording_ui_step.dependOn(&run_audio_inspector_tests.step);
+    test_step.dependOn(&run_audio_inspector_tests.step);
 
     // Capture library. Depends on the audio library for format conversion and on
     // nothing else; the ASR library is not involved in either direction. Links

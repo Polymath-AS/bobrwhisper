@@ -19,6 +19,10 @@
             .hash = "N-V-__8AAOuNCQq9rWVHqDNhLl3CMV63XKzbv4P3Iq6eDN3V",
             .lazy = true,
         },
+        .vaxis = .{
+            .url = "git+https://github.com/rockorager/libvaxis.git#c060d314930c5552b99a89278a6a695baf0352da",
+            .hash = "vaxis-0.6.0-BWNV_LC4CwBka_bJk8SOXqzCM-nyQH00jzdL0kUhGwRE",
+        },
     },
 
     .paths = .{

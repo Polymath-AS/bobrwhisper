@@ -22,6 +22,11 @@ pub fn init(b: *std.Build, deps: *const SharedDeps) !BobrWhisperCLI {
         .optimize = cli_optimize,
     });
     root_module.addImport("asr", asr_module);
+    const vaxis = b.dependency("vaxis", .{
+        .target = deps.target,
+        .optimize = cli_optimize,
+    });
+    root_module.addImport("vaxis", vaxis.module("vaxis"));
 
     const exe = b.addExecutable(.{
         .name = "bobrwhisper-cli",

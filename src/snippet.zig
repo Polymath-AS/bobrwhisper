@@ -12,9 +12,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const compat = @import("compat.zig");
-const simd = @import("simd.zig");
+const simd = @import("audio/simd.zig");
 const AudioCapture = @import("audio/AudioCapture.zig");
 const AudioDevice = @import("audio/AudioDevice.zig");
+const recording_ui = @import("recording_ui.zig");
 
 const sample_rate: u32 = 16000;
 
@@ -84,7 +85,8 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8, tags_out: *
     return out;
 }
 
-pub fn run(allocator: std.mem.Allocator, raw_args: []const []const u8) !void {
+pub fn run(init: std.process.Init, raw_args: []const []const u8) !void {
+    const allocator = init.gpa;
     var tag_list = std.ArrayListUnmanaged([]const u8).empty;
     defer tag_list.deinit(allocator);
 
@@ -178,10 +180,16 @@ pub fn run(allocator: std.mem.Allocator, raw_args: []const []const u8) !void {
 
     if (parsed.duration_secs) |secs| {
         std.debug.print("Recording for {d}s...\n", .{secs});
-        try recordFixed(&audio, secs);
+        recording_ui.run(init, audioLevelSource(&audio), .{ .duration_secs = secs }) catch |err| {
+            std.debug.print("Live spectrogram unavailable ({}); using compact level meter.\n", .{err});
+            try recordFixed(&audio, secs);
+        };
     } else {
-        std.debug.print("Recording... press 'q' then Enter to stop.\n", .{});
-        try recordUntilQ(&audio);
+        std.debug.print("Recording... press 'q' to stop.\n", .{});
+        recording_ui.run(init, audioLevelSource(&audio), .{}) catch |err| {
+            std.debug.print("Live spectrogram unavailable ({}); press 'q' then Enter to stop.\n", .{err});
+            try recordUntilQ(&audio);
+        };
     }
 
     audio.stop();
@@ -336,7 +344,7 @@ fn promptYesNo(prompt: []const u8, default_yes: bool) !bool {
 }
 
 fn recordFixed(audio: *AudioCapture, duration_secs: u64) !void {
-    const total_ns = duration_secs * std.time.ns_per_s;
+    const total_ns = std.math.mul(u64, duration_secs, std.time.ns_per_s) catch std.math.maxInt(u64);
     const tick_ns: u64 = 100 * std.time.ns_per_ms;
     var elapsed_ns: u64 = 0;
     while (elapsed_ns < total_ns) {
@@ -345,6 +353,23 @@ fn recordFixed(audio: *AudioCapture, duration_secs: u64) !void {
         printLevel(audio);
     }
     std.debug.print("\n", .{});
+}
+
+fn audioLevelSource(audio: *AudioCapture) recording_ui.Source {
+    return .{ .context = audio, .readFn = readAudioLevel };
+}
+
+fn readAudioLevel(context: *anyopaque, samples: *[recording_ui.analysis_sample_count]f32) recording_ui.Reading {
+    const audio: *AudioCapture = @ptrCast(@alignCast(context));
+    const snapshot = audio.readLatestSamples(samples);
+    return .{
+        .rms = snapshot.rms,
+        .peak = snapshot.peak,
+        .noise_floor = snapshot.noise_floor,
+        .sample_count = snapshot.sample_count,
+        .copied_samples = snapshot.copied_samples,
+        .sample_rate_hz = @floatCast(audio.sample_rate),
+    };
 }
 
 pub fn recordUntilQ(audio: *AudioCapture) !void {
@@ -385,8 +410,8 @@ fn printUsage() void {
     const usage =
         \\Usage: bobrwhisper-cli snippet [options]
         \\
-        \\Records a single audio snippet with end-user metadata for the
-        \\test corpus. Does NOT transcribe.
+        \\Records a single audio snippet with a live spectrogram and
+        \\end-user metadata for the test corpus. Does NOT transcribe.
         \\
         \\Options:
         \\  --label <text>          Ground truth label (interactive if omitted)
@@ -440,11 +465,11 @@ test "parseArgs device + tags" {
     var tags = std.ArrayListUnmanaged([]const u8).empty;
     defer tags.deinit(std.testing.allocator);
     const args = [_][]const u8{
-        "--label", "x",
-        "--device", "AirPods Pro",
+        "--label",       "x",
+        "--device",      "AirPods Pro",
         "--device-kind", "bluetooth",
-        "--tag", "whispered",
-        "--tag", "technical",
+        "--tag",         "whispered",
+        "--tag",         "technical",
     };
     const parsed = try parseArgs(std.testing.allocator, &args, &tags);
     try std.testing.expectEqualStrings("AirPods Pro", parsed.device.?);

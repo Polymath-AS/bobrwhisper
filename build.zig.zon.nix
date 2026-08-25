@@ -112,11 +112,38 @@ linkFarm name [
     };
   }
   {
+    name = "uucode-0.2.0-ZZjBPlK5VADj7fdoq7G8LIHzD5o6FSkcBXXrRWr4jnrA";
+    path = fetchZigArtifact {
+      name = "uucode";
+      url = "git+https://github.com/jacobsandlund/uucode#2826a37a4562284fdacd8fa029d49509cc9bffcd";
+      hash = "sha256-R5RXW5tWIaDq5JOF2+oWd5YOYOyns6WH7f687WE+b20=";
+      unpack = true;
+    };
+  }
+  {
+    name = "vaxis-0.6.0-BWNV_LC4CwBka_bJk8SOXqzCM-nyQH00jzdL0kUhGwRE";
+    path = fetchZigArtifact {
+      name = "vaxis";
+      url = "git+https://github.com/rockorager/libvaxis.git#c060d314930c5552b99a89278a6a695baf0352da";
+      hash = "sha256-k09Sj62uFUvnt4TM96GkxvjAHvLHlckXE6k4UpmWRrU=";
+      unpack = true;
+    };
+  }
+  {
     name = "N-V-__8AAKtFZQKKnEaIgq64slwmJVLwca5fkteZI0LoU8mu";
     path = fetchZigArtifact {
       name = "whisper";
       url = "git+https://github.com/ggml-org/whisper.cpp#306c88f4d1286aec1bf96e544632897886af5501";
       hash = "sha256-tW3UkERd/4PLpjSObBkZVqJPzue70oGeLDNiQDTDwSU=";
+      unpack = true;
+    };
+  }
+  {
+    name = "zigimg-0.1.0-8_eo2oyaFwBZwJpmqPkCfVXWBrHcqbYwmrp1I6bTD3lI";
+    path = fetchZigArtifact {
+      name = "zigimg";
+      url = "git+https://github.com/zigimg/zigimg#d695acd97c02e57bb151e8f659d1280f5cd6ca70";
+      hash = "sha256-0IYATQldT6eJxRR2T/2CsIYZuzomqjvmdVyjmsjguyE=";
       unpack = true;
     };
   }

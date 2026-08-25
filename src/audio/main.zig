@@ -16,6 +16,7 @@ pub const simd = @import("simd.zig");
 pub const wav = @import("wav.zig");
 pub const vad = @import("vad.zig");
 pub const level = @import("level.zig");
+pub const spectrum = @import("spectrum.zig");
 pub const Chunker = @import("Chunker.zig");
 
 const resample_impl = @import("resample.zig");
@@ -80,6 +81,7 @@ test {
     _ = wav;
     _ = vad;
     _ = level;
+    _ = spectrum;
     _ = Chunker;
     _ = resample_impl;
 }

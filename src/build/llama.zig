@@ -296,7 +296,7 @@ pub fn buildWithGgml(
     // git describe; nothing here surfaces llama_version(), so a placeholder is
     // honest rather than a fabricated version number. Same reasoning as the
     // GGML_VERSION/GGML_COMMIT placeholders above.
-    const llama_flags = if (has_metal) &[_][]const u8{
+    const llama_base_flags = if (has_metal) &[_][]const u8{
         "-std=c++17",
         "-fvisibility=hidden",
         "-D_DARWIN_C_SOURCE",
@@ -312,6 +312,15 @@ pub fn buildWithGgml(
         "-DLLAMA_VERSION=\"unknown\"",
         "-DGGML_USE_CPU",
     };
+    var llama_flags: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer llama_flags.deinit(b.graph.arena);
+    try llama_flags.appendSlice(b.graph.arena, llama_base_flags);
+    // See the matching whisper.cpp flag: the full model registry is large
+    // enough for calls from llama objects to ggml to exceed arm64's direct
+    // branch range, especially when the Zig test root is compiled in Debug.
+    if (is_darwin and target.result.cpu.arch == .aarch64) {
+        try llama_flags.append(b.graph.arena, "-mcmodel=large");
+    }
 
     // llama.cpp reorganizes src/ and especially src/models/ freely between
     // releases: b10405 renamed llama-sampling.cpp to llama-sampler.cpp, dropped
@@ -322,7 +331,7 @@ pub fn buildWithGgml(
     llama_lib.root_module.addCSourceFiles(.{
         .root = llama_dep.path("src"),
         .files = try cppSourcesIn(b, llama_dep, "src"),
-        .flags = llama_flags,
+        .flags = llama_flags.items,
     });
 
     // models
@@ -330,7 +339,7 @@ pub fn buildWithGgml(
     llama_lib.root_module.addCSourceFiles(.{
         .root = llama_dep.path("src/models"),
         .files = try cppSourcesIn(b, llama_dep, "src/models"),
-        .flags = llama_flags,
+        .flags = llama_flags.items,
     });
     llama_lib.root_module.linkLibrary(ggml);
 

@@ -10,7 +10,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const compat = @import("compat.zig");
 const cli = @import("cli.zig");
-const simd = @import("simd.zig");
+const simd = @import("audio/simd.zig");
 const asr = @import("asr");
 
 const WhisperCppAdapter = asr.WhisperCppAdapter;
@@ -558,7 +558,7 @@ fn loadWav16(allocator: std.mem.Allocator, path: []const u8) ![]f32 {
     defer allocator.free(raw);
     try reader.interface.readSliceAll(raw);
 
-    var samples = try allocator.alloc(f32, num_samples);
+    const samples = try allocator.alloc(f32, num_samples);
     errdefer allocator.free(samples);
     simd.dequantizeFromI16(raw, frame_bytes, samples);
 

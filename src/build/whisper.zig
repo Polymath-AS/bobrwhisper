@@ -38,6 +38,13 @@ pub fn build(
     try flags.appendSlice(b.graph.arena, &.{ "-std=c++17", "-fvisibility=hidden" });
     if (target.result.os.tag.isDarwin()) {
         try flags.append(b.graph.arena, "-D_DARWIN_C_SOURCE");
+        // The CLI also links the full llama model registry and embedded Metal
+        // sources. On arm64 that can place ggml more than 128 MiB away from
+        // whisper.o, outside a direct branch relocation's range. Zig's Mach-O
+        // linker does not currently synthesize a thunk for every such call.
+        if (target.result.cpu.arch == .aarch64) {
+            try flags.append(b.graph.arena, "-mcmodel=large");
+        }
     }
     if (has_metal) {
         try flags.appendSlice(b.graph.arena, &.{

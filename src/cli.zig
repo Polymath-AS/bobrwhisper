@@ -5,9 +5,14 @@ const compat = @import("compat.zig");
 const builtin = @import("builtin");
 const asr = @import("asr");
 const AudioCapture = @import("audio/AudioCapture.zig");
+const audio_inspector_ui = @import("audio_inspector_ui.zig");
+const audio_level = @import("audio/level.zig");
+const audio_spectrum = @import("audio/spectrum.zig");
+const audio_wav = @import("audio/wav.zig");
+const recording_ui = @import("recording_ui.zig");
 const snippet = @import("snippet.zig");
 const tune = @import("tune.zig");
-const simd = @import("simd.zig");
+const simd = @import("audio/simd.zig");
 
 const has_llm = builtin.os.tag == .macos;
 const LlamaClient = if (has_llm) @import("llm/LlamaClient.zig") else void;
@@ -224,9 +229,11 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, command, "transcribe-raw")) {
         try transcribeRawCommand(allocator, args[2..]);
     } else if (std.mem.eql(u8, command, "record")) {
-        try recordCommand(allocator, args[2..]);
+        try recordCommand(init, args[2..]);
+    } else if (std.mem.eql(u8, command, "inspect-audio")) {
+        try inspectAudioCommand(init, args[2..]);
     } else if (std.mem.eql(u8, command, "snippet")) {
-        try snippet.run(allocator, args[2..]);
+        try snippet.run(init, args[2..]);
     } else if (std.mem.eql(u8, command, "tune")) {
         try tune.run(allocator, args[2..]);
     } else if (std.mem.eql(u8, command, "live")) {
@@ -255,8 +262,9 @@ fn printUsage() void {
         \\  live [--format] [model]         Live transcription (auto-downloads model)
         \\  transcribe <model> <audio.wav>  Transcribe a WAV file
         \\  transcribe-raw <model> <file>   Transcribe raw f32 audio
-        \\  record <duration_secs>          Record audio from microphone
-        \\  snippet [options]               Record a labeled snippet for the test corpus (no transcription)
+        \\  record [secs] [--no-inspect]    Record raw audio, then review pipeline stages
+        \\  inspect-audio <wav|raw>         Compare raw, normalized, and Whisper-input spectrograms
+        \\  snippet [options]               Record a labeled snippet with a live spectrogram
         \\  tune [options]                  Run snippets through VAD presets, report WER vs. ground truth
         \\  test-whisper [model] [--whisper-mode]  Record until 'q', then transcribe (debug)
         \\  models                          List available models
@@ -279,6 +287,7 @@ fn printUsage() void {
         \\
         \\Options:
         \\  --format [llm-model]            Clean up transcription with local LLM
+        \\  --no-inspect                    Skip the post-recording spectrogram review
         \\
         \\Examples:
         \\  bobrwhisper-cli live            # Uses small whisper model
@@ -377,11 +386,25 @@ fn transcribeRawCommand(allocator: std.mem.Allocator, args: []const []const u8) 
     std.debug.print("\n--- Transcription ---\n{s}\n", .{text});
 }
 
-fn recordCommand(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    const duration_secs: u64 = if (args.len > 0)
-        std.fmt.parseInt(u64, args[0], 10) catch 5
-    else
-        5;
+fn recordCommand(init: std.process.Init, args: []const []const u8) !void {
+    const allocator = init.gpa;
+    var duration_secs: u64 = 5;
+    var duration_set = false;
+    var show_inspector = true;
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--no-inspect")) {
+            show_inspector = false;
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            std.debug.print("Unknown record option: {s}\n", .{arg});
+            return error.InvalidArgument;
+        } else if (!duration_set) {
+            duration_secs = try std.fmt.parseInt(u64, arg, 10);
+            duration_set = true;
+        } else {
+            std.debug.print("Unexpected record argument: {s}\n", .{arg});
+            return error.InvalidArgument;
+        }
+    }
 
     std.debug.print("Recording for {d} seconds...\n", .{duration_secs});
     std.debug.print("(Press Ctrl+C to stop early)\n", .{});
@@ -391,7 +414,10 @@ fn recordCommand(allocator: std.mem.Allocator, args: []const []const u8) !void {
 
     try audio.start();
 
-    compat.sleepNanoseconds(duration_secs * std.time.ns_per_s);
+    recording_ui.run(init, audioLevelSource(&audio), .{ .duration_secs = duration_secs }) catch |err| {
+        std.debug.print("Live spectrogram unavailable ({}); using compact level meter.\n", .{err});
+        try recordFixedFallback(&audio, duration_secs);
+    };
 
     audio.stop();
 
@@ -402,13 +428,227 @@ fn recordCommand(allocator: std.mem.Allocator, args: []const []const u8) !void {
     });
 
     const output_path = "recording.raw";
-    const file = try std.Io.Dir.cwd().createFile(compat.io(), output_path, .{});
-    defer file.close(compat.io());
-
-    const bytes = std.mem.sliceAsBytes(samples);
-    try file.writeStreamingAll(compat.io(), bytes);
+    {
+        const file = try std.Io.Dir.cwd().createFile(compat.io(), output_path, .{});
+        defer file.close(compat.io());
+        try file.writeStreamingAll(compat.io(), std.mem.sliceAsBytes(samples));
+    }
 
     std.debug.print("Saved raw audio to: {s}\n", .{output_path});
+    if (show_inspector and samples.len > 0) {
+        std.debug.print("Opening raw/normalized/Whisper-input review...\n", .{});
+        inspectAudioData(init, output_path, samples, 16000, 16000, 1) catch |err| {
+            // Recording and persistence have already succeeded. A missing TTY
+            // should not turn a scripted capture into a failed command.
+            std.debug.print("Post-recording spectrogram unavailable ({}). Reopen with `inspect-audio {s}`.\n", .{ err, output_path });
+        };
+    }
+}
+
+fn audioLevelSource(audio: *AudioCapture) recording_ui.Source {
+    return .{ .context = audio, .readFn = readAudioLevel };
+}
+
+fn readAudioLevel(context: *anyopaque, samples: *[recording_ui.analysis_sample_count]f32) recording_ui.Reading {
+    const audio: *AudioCapture = @ptrCast(@alignCast(context));
+    const snapshot = audio.readLatestSamples(samples);
+    return .{
+        .rms = snapshot.rms,
+        .peak = snapshot.peak,
+        .noise_floor = snapshot.noise_floor,
+        .sample_count = snapshot.sample_count,
+        .copied_samples = snapshot.copied_samples,
+        .sample_rate_hz = @floatCast(audio.sample_rate),
+    };
+}
+
+fn recordFixedFallback(audio: *AudioCapture, duration_secs: u64) !void {
+    const total_ns = std.math.mul(u64, duration_secs, std.time.ns_per_s) catch std.math.maxInt(u64);
+    const tick_ns: u64 = 100 * std.time.ns_per_ms;
+    var elapsed_ns: u64 = 0;
+    while (elapsed_ns < total_ns) {
+        compat.sleepNanoseconds(@min(tick_ns, total_ns - elapsed_ns));
+        elapsed_ns += @min(tick_ns, total_ns - elapsed_ns);
+        const rms = audio.getAudioLevel();
+        const sample_count = audio.getSampleCount();
+        const bar_len: usize = @intFromFloat(@min(rms * 200.0, 40.0));
+        var bar: [40]u8 = [_]u8{'.'} ** 40;
+        @memset(bar[0..bar_len], '#');
+        std.debug.print("\r  level [{s}] {d:.4} samples={d}    ", .{ &bar, rms, sample_count });
+    }
+    std.debug.print("\n", .{});
+}
+
+const LoadedInspectionAudio = struct {
+    samples: []f32,
+    sample_rate: u32,
+    source_sample_rate: u32,
+    source_channels: u16,
+
+    fn deinit(self: LoadedInspectionAudio, allocator: std.mem.Allocator) void {
+        allocator.free(self.samples);
+    }
+};
+
+fn inspectAudioCommand(init: std.process.Init, args: []const []const u8) !void {
+    const allocator = init.gpa;
+    if (args.len == 0) {
+        std.debug.print("Usage: bobrwhisper-cli inspect-audio <audio.wav|audio.raw> [--sample-rate <hz>]\n", .{});
+        return;
+    }
+
+    const path = args[0];
+    var raw_sample_rate: u32 = 16000;
+    var index: usize = 1;
+    while (index < args.len) : (index += 1) {
+        if (std.mem.eql(u8, args[index], "--sample-rate")) {
+            index += 1;
+            if (index >= args.len) return error.MissingSampleRate;
+            raw_sample_rate = try std.fmt.parseInt(u32, args[index], 10);
+            if (raw_sample_rate == 0) return error.InvalidSampleRate;
+        } else {
+            std.debug.print("Unknown inspect-audio option: {s}\n", .{args[index]});
+            return error.InvalidArgument;
+        }
+    }
+
+    const loaded = try loadInspectionAudio(allocator, path, raw_sample_rate);
+    defer loaded.deinit(allocator);
+    try inspectAudioData(
+        init,
+        path,
+        loaded.samples,
+        loaded.sample_rate,
+        loaded.source_sample_rate,
+        loaded.source_channels,
+    );
+}
+
+fn inspectAudioData(
+    init: std.process.Init,
+    path: []const u8,
+    samples: []const f32,
+    sample_rate: u32,
+    source_sample_rate: u32,
+    source_channels: u16,
+) !void {
+    const allocator = init.gpa;
+    if (samples.len == 0) return error.NoAudioData;
+
+    const raw_level = audio_level.measure(samples);
+    const normalized = try allocator.dupe(f32, samples);
+    defer allocator.free(normalized);
+    const gain = audio_level.peakNormalize(normalized, 0.95);
+    const normalized_level = audio_level.measure(normalized);
+
+    // Keep this identical to App.prepareSegment: normalization happens first,
+    // then edge silence is measured and removed before Whisper receives audio.
+    const noise_floor = AudioCapture.computeNoiseFloor(normalized);
+    const trim_threshold = @max(noise_floor * 3.0, 0.0005);
+    const bounds = AudioCapture.trimSilenceBounds(normalized, trim_threshold);
+    const bounded = normalized[bounds.start..bounds.end];
+    const whisper_samples = if (bounded.len > 0) bounded else normalized;
+    const whisper_offset = if (bounded.len > 0) bounds.start else 0;
+
+    const raw_columns = try audio_spectrum.analyzeAlloc(allocator, samples);
+    defer allocator.free(raw_columns);
+    const normalized_columns = try audio_spectrum.analyzeAlloc(allocator, normalized);
+    defer allocator.free(normalized_columns);
+    const whisper_columns = try audio_spectrum.analyzeAlloc(allocator, whisper_samples);
+    defer allocator.free(whisper_columns);
+
+    const retained_percent = @as(f64, @floatFromInt(whisper_samples.len)) /
+        @as(f64, @floatFromInt(samples.len)) * 100.0;
+    const raw_detail = try std.fmt.allocPrint(allocator, "peak {d:.4}  rms {d:.4}", .{ raw_level.peak, raw_level.rms });
+    defer allocator.free(raw_detail);
+    const normalized_detail = try std.fmt.allocPrint(allocator, "gain {d:.2}x  peak {d:.4}  rms {d:.4}", .{
+        gain,
+        normalized_level.peak,
+        normalized_level.rms,
+    });
+    defer allocator.free(normalized_detail);
+    const whisper_detail = try std.fmt.allocPrint(allocator, "edge trim  retained {d:.1}%", .{retained_percent});
+    defer allocator.free(whisper_detail);
+
+    const inspection: audio_inspector_ui.Inspection = .{
+        .path = path,
+        .sample_rate = sample_rate,
+        .source_sample_rate = source_sample_rate,
+        .source_channels = source_channels,
+        .total_samples = samples.len,
+        .raw_level = .{ .peak = raw_level.peak, .rms = raw_level.rms },
+        .normalized_level = .{ .peak = normalized_level.peak, .rms = normalized_level.rms },
+        .gain = gain,
+        .noise_floor = noise_floor,
+        .trim_threshold = trim_threshold,
+        .trim_start = bounds.start,
+        .trim_end = bounds.end,
+        .stages = .{
+            .{
+                .kind = .raw,
+                .name = "RAW / PIPELINE INPUT",
+                .detail = raw_detail,
+                .columns = raw_columns,
+                .offset_samples = 0,
+                .sample_count = samples.len,
+            },
+            .{
+                .kind = .normalized,
+                .name = "PEAK NORMALIZED",
+                .detail = normalized_detail,
+                .columns = normalized_columns,
+                .offset_samples = 0,
+                .sample_count = normalized.len,
+            },
+            .{
+                .kind = .whisper_input,
+                .name = "WHISPER INPUT",
+                .detail = whisper_detail,
+                .columns = whisper_columns,
+                .offset_samples = whisper_offset,
+                .sample_count = whisper_samples.len,
+            },
+        },
+    };
+
+    try audio_inspector_ui.run(init, &inspection);
+}
+
+fn loadInspectionAudio(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    raw_sample_rate: u32,
+) !LoadedInspectionAudio {
+    const file = try std.Io.Dir.cwd().openFile(compat.io(), path, .{});
+    defer file.close(compat.io());
+    const stat = try file.stat(compat.io());
+    const byte_count = std.math.cast(usize, stat.size) orelse return error.FileTooLarge;
+
+    const extension = std.fs.path.extension(path);
+    if (std.ascii.eqlIgnoreCase(extension, ".wav")) {
+        const bytes = try allocator.alloc(u8, byte_count);
+        defer allocator.free(bytes);
+        try readFileAll(file, bytes);
+
+        const decoded = try audio_wav.decode(allocator, bytes, 16000);
+        return .{
+            .samples = decoded.samples,
+            .sample_rate = decoded.sample_rate,
+            .source_sample_rate = decoded.source.sample_rate,
+            .source_channels = decoded.source.channels,
+        };
+    }
+
+    if (byte_count % @sizeOf(f32) != 0) return error.InvalidRawAudioSize;
+    const samples = try allocator.alloc(f32, byte_count / @sizeOf(f32));
+    errdefer allocator.free(samples);
+    try readFileAll(file, std.mem.sliceAsBytes(samples));
+    return .{
+        .samples = samples,
+        .sample_rate = raw_sample_rate,
+        .source_sample_rate = raw_sample_rate,
+        .source_channels = 1,
+    };
 }
 
 fn liveCommand(allocator: std.mem.Allocator, args: []const []const u8) !void {
@@ -759,7 +999,7 @@ fn loadWavFile(allocator: std.mem.Allocator, path: []const u8) ![]f32 {
     defer allocator.free(raw);
     try readFileAll(file, raw);
 
-    var samples = try allocator.alloc(f32, num_samples);
+    const samples = try allocator.alloc(f32, num_samples);
     errdefer allocator.free(samples);
 
     simd.dequantizeFromI16(raw, frame_bytes, samples);

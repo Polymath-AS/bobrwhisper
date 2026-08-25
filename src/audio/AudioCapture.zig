@@ -174,6 +174,11 @@ buffer: std.ArrayListUnmanaged(f32),
 mutex: SpinMutex = .{},
 // RMS audio level from the most recent callback buffer, updated under mutex
 audio_level: f32 = 0,
+// Peak across the current recording and raw noise-floor accumulator for the
+// first 0.5 seconds. These make live pipeline previews constant-time.
+capture_peak: f32 = 0,
+noise_floor_sum_squares: f32 = 0,
+noise_floor_sample_count: usize = 0,
 // Stuck-mic detection: count of trailing samples whose CoreAudio callback
 // delivered an exactly-zero buffer. Reset to 0 the moment any non-zero sample
 // arrives. Exact-zero input is a strong signal for dead audio routes.
@@ -220,6 +225,9 @@ pub fn start(self: *AudioCapture) !void {
 
     self.buffer.clearRetainingCapacity();
     self.consecutive_zero_samples = 0;
+    self.capture_peak = 0;
+    self.noise_floor_sum_squares = 0;
+    self.noise_floor_sample_count = 0;
     self.device_selection_fell_back = false;
     try self.buffer.ensureTotalCapacity(self.allocator, 16000 * 30);
 
@@ -301,6 +309,56 @@ pub fn getSampleCount(self: *AudioCapture) usize {
     self.mutex.lock();
     defer self.mutex.unlock();
     return self.buffer.items.len;
+}
+
+pub const LiveSnapshot = struct {
+    rms: f32,
+    peak: f32,
+    noise_floor: f32,
+    sample_count: usize,
+    copied_samples: usize,
+};
+
+/// Copy the newest captured samples into the end of `destination`, padding the
+/// beginning with silence until a full analysis window is available. This is a
+/// bounded copy under the capture mutex; callers never retain the live buffer.
+pub fn readLatestSamples(self: *AudioCapture, destination: []f32) LiveSnapshot {
+    @memset(destination, 0);
+
+    self.mutex.lock();
+    defer self.mutex.unlock();
+
+    const copied = @min(destination.len, self.buffer.items.len);
+    if (copied > 0) {
+        @memcpy(
+            destination[destination.len - copied ..],
+            self.buffer.items[self.buffer.items.len - copied ..],
+        );
+    }
+    return .{
+        .rms = self.audio_level,
+        .peak = self.capture_peak,
+        .noise_floor = if (self.noise_floor_sample_count == 0)
+            0
+        else
+            @sqrt(self.noise_floor_sum_squares / @as(f32, @floatFromInt(self.noise_floor_sample_count))),
+        .sample_count = self.buffer.items.len,
+        .copied_samples = copied,
+    };
+}
+
+fn updateLiveMetrics(self: *AudioCapture, samples: []const f32, sum_of_squares: f32) void {
+    self.capture_peak = @max(self.capture_peak, simd.maxAbs(samples));
+
+    const noise_window_samples: usize = 8000;
+    const remaining = noise_window_samples -| self.noise_floor_sample_count;
+    const count = @min(remaining, samples.len);
+    if (count == 0) return;
+    self.noise_floor_sum_squares += if (count == samples.len)
+        sum_of_squares
+    else
+        simd.energy(samples[0..count]).sum_of_squares;
+    self.noise_floor_sample_count += count;
 }
 
 /// Trailing run of bit-exact-zero samples reported by CoreAudio. Crosses the
@@ -467,6 +525,7 @@ fn linuxCaptureLoop(self: *AudioCapture) void {
         };
         const energy = simd.energy(samples[0..count]);
         self.audio_level = @sqrt(energy.sum_of_squares / @as(f32, @floatFromInt(count)));
+        self.updateLiveMetrics(samples[0..count], energy.sum_of_squares);
         if (!energy.all_zero) self.consecutive_zero_samples = 0 else self.consecutive_zero_samples +|= count;
         self.mutex.unlock();
     }
@@ -510,6 +569,7 @@ fn audioInputCallback(
         // mutex, for every buffer the device hands us.
         const energy = simd.energy(samples[0..sample_count]);
         self.audio_level = @sqrt(energy.sum_of_squares / @as(f32, @floatFromInt(sample_count)));
+        self.updateLiveMetrics(samples[0..sample_count], energy.sum_of_squares);
         if (!energy.all_zero) {
             self.consecutive_zero_samples = 0;
         } else {
