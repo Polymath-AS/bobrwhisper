@@ -7,6 +7,8 @@ pub const String = extern struct {
     ptr: ?[*]const u8,
     len: usize,
 
+    pub const empty: String = .{ .ptr = null, .len = 0 };
+
     pub fn fromSlice(slice: []const u8) String {
         return .{
             .ptr = slice.ptr,
@@ -21,16 +23,8 @@ pub const String = extern struct {
 
     pub fn deinit(self: String, alloc: std.mem.Allocator) void {
         const ptr = self.ptr orelse return;
+        if (self.len == 0) return;
         alloc.free(ptr[0..self.len]);
-    }
-
-    pub fn dupeAlloc(self: String, alloc: std.mem.Allocator) !String {
-        const slice = self.toSlice();
-        const duped = try alloc.dupe(u8, slice);
-        return .{
-            .ptr = duped.ptr,
-            .len = duped.len,
-        };
     }
 };
 
@@ -81,42 +75,6 @@ pub const ModelDescriptor = extern struct {
             .capabilities = descriptor.capabilities,
             .available_on_this_device = descriptor.available_on_this_device,
         };
-    }
-};
-
-pub const ModelSize = enum(c_int) {
-    tiny = 0,
-    base = 1,
-    small = 2,
-    medium = 3,
-    large = 4,
-    large_turbo = 5,
-
-    pub fn toModelName(self: ModelSize) []const u8 {
-        return switch (self) {
-            .tiny => "ggml-tiny.bin",
-            .base => "ggml-base.bin",
-            .small => "ggml-small.bin",
-            .medium => "ggml-medium.bin",
-            .large => "ggml-large-v3.bin",
-            .large_turbo => "ggml-large-v3-turbo.bin",
-        };
-    }
-
-    pub fn estimatedSizeMB(self: ModelSize) u32 {
-        return switch (self) {
-            .tiny => 75,
-            .base => 142,
-            .small => 466,
-            .medium => 1500,
-            .large => 3100,
-            .large_turbo => 809,
-        };
-    }
-
-    pub fn toModelID(self: ModelSize) []const u8 {
-        const descriptor = asr.ModelRegistry.findByLegacyStorageKey(@tagName(self)) orelse unreachable;
-        return descriptor.id;
     }
 };
 
@@ -179,7 +137,6 @@ pub const TranscriptUpdate = extern struct {
 };
 
 pub const StatusCallback = *const fn (?*anyopaque, Status) callconv(.c) void;
-pub const TranscriptCallback = *const fn (?*anyopaque, String, bool) callconv(.c) void;
 pub const TranscriptUpdateCallback = *const fn (?*anyopaque, TranscriptUpdate) callconv(.c) void;
 pub const ErrorCallback = *const fn (?*anyopaque, String) callconv(.c) void;
 /// Non-fatal warning channel. Used by the App for stuck-mic, Bluetooth-mic,
@@ -190,7 +147,7 @@ pub const RuntimeConfig = extern struct {
     userdata: ?*anyopaque,
 
     on_status_change: ?StatusCallback,
-    on_transcript: ?TranscriptCallback,
+    on_transcript_update: ?TranscriptUpdateCallback,
     on_error: ?ErrorCallback,
     on_warning: ?WarningCallback,
 
@@ -200,7 +157,6 @@ pub const RuntimeConfig = extern struct {
     llm_model_path: ?[*:0]const u8,
     vad_model_path: ?[*:0]const u8,
     whisper_mode: bool,
-    on_transcript_update: ?TranscriptUpdateCallback,
 
     pub fn getModelsDir(self: RuntimeConfig) []const u8 {
         if (self.models_dir) |ptr| {
@@ -256,21 +212,5 @@ pub const Settings = extern struct {
             return std.mem.span(ptr);
         }
         return null;
-    }
-};
-
-pub const TranscribeOptions = extern struct {
-    language: ?[*:0]const u8,
-    tone: Tone,
-    remove_filler_words: bool,
-    auto_punctuate: bool,
-    use_llm_formatting: bool,
-    whisper_mode: bool,
-
-    pub fn getLanguage(self: TranscribeOptions) []const u8 {
-        if (self.language) |ptr| {
-            return std.mem.span(ptr);
-        }
-        return "en";
     }
 };

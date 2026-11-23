@@ -8,24 +8,33 @@ class AppState: ObservableObject {
     @Published private(set) var isRecording: Bool = false
     @Published private(set) var lastTranscript: String = ""
     @Published private(set) var errorMessage: String?
+    @Published private(set) var warningMessage: String?
     @Published private(set) var isModelLoaded: Bool = false
     @Published private(set) var isDownloading: Bool = false
     @Published var downloadProgress: Double = 0
     @Published private(set) var transcriptLog: [TranscriptLogEntry] = []
-    
+
     @Published private(set) var availableModels: [SpeechModelDescriptor] = []
     @Published var selectedModelID: String = defaultSpeechModelID
-    @Published var tone: Tone = .neutral
+    @Published var tone: Tone =
+        UserDefaults.standard.string(forKey: "tone").flatMap(Tone.init(rawValue:)) ?? .neutral
+    {
+        didSet {
+            UserDefaults.standard.set(tone.rawValue, forKey: "tone")
+        }
+    }
     @Published var removeFillerWords: Bool = true
     @Published var autoPunctuate: Bool = true
-    
+
     private var app: bobrwhisper_app_t?
+    private var activeSessionID: UInt64 = 0
+    private var latestSessionRevision: UInt64 = 0
     private var downloadSession: URLSession?
     private var downloadTask: URLSessionDownloadTask?
     private var modelsDirCString: UnsafeMutablePointer<CChar>?
     private var vadModelPathCString: UnsafeMutablePointer<CChar>?
     private let transcriptLogLimit: Int = 50
-    
+
     var statusText: String {
         switch status {
         case .idle: return isModelLoaded ? "Ready" : "Load a model to start"
@@ -36,7 +45,7 @@ class AppState: ObservableObject {
         case .error: return errorMessage ?? "Error"
         }
     }
-    
+
     var statusIcon: String {
         switch status {
         case .idle: return "waveform"
@@ -47,7 +56,7 @@ class AppState: ObservableObject {
         case .error: return "exclamationmark.triangle"
         }
     }
-    
+
     var statusColor: UIColor {
         switch status {
         case .idle: return .secondaryLabel
@@ -61,7 +70,7 @@ class AppState: ObservableObject {
     var latestTranscriptText: String {
         transcriptLog.first?.text ?? lastTranscript
     }
-    
+
     init() {
         setupAudioSession()
     }
@@ -99,7 +108,7 @@ class AppState: ObservableObject {
     func resolveModel(id: String) -> SpeechModelDescriptor? {
         availableModels.first { $0.id == id }
     }
-    
+
     private func setupAudioSession() {
         do {
             let session = AVAudioSession.sharedInstance()
@@ -109,12 +118,14 @@ class AppState: ObservableObject {
             print("Failed to set up audio session: \(error)")
         }
     }
-    
+
     var modelsDirectory: URL {
         KeyboardSharedState.modelsDirectory()
     }
-    
+
     func createApp() {
+        guard app == nil else { return }
+
         let modelsDir = modelsDirectory.path
         try? FileManager.default.createDirectory(atPath: modelsDir, withIntermediateDirectories: true)
         KeyboardSharedState.writeIsRecording(false)
@@ -126,7 +137,7 @@ class AppState: ObservableObject {
         #if targetEnvironment(simulator)
         setenv("GGML_METAL_DISABLE", "1", 1)
         #endif
-        
+
         var config = bobrwhisper_runtime_config_s()
         config.userdata = Unmanaged.passUnretained(self).toOpaque()
         config.on_status_change = { userdata, newStatus in
@@ -137,35 +148,34 @@ class AppState: ObservableObject {
                 KeyboardSharedState.writeStatusRaw(Int(newStatus.rawValue))
             }
         }
-        config.on_transcript = { userdata, text, isFinal in
+        config.on_transcript_update = { userdata, update in
             guard let userdata = userdata else { return }
-            // Copy string synchronously before Zig frees it
-            // Use the length from the struct, not strlen (Zig strings aren't null-terminated)
-            let transcript: String
-            if let ptr = text.ptr, text.len > 0 {
-                let data = Data(bytes: ptr, count: text.len)
-                transcript = String(data: data, encoding: .utf8) ?? ""
-            } else {
-                transcript = ""
+            func copiedString(_ value: bobrwhisper_string_s) -> String {
+                guard let ptr = value.ptr, value.len > 0 else { return "" }
+                return String(decoding: UnsafeRawBufferPointer(start: ptr, count: value.len), as: UTF8.self)
             }
+            let transcript = copiedString(update.stable_text) + copiedString(update.unstable_text)
+            let sessionID = update.session_id
+            let revision = update.revision
+            let isFinal = update.phase == BOBRWHISPER_TRANSCRIPT_FINAL
             let appState = Unmanaged<AppState>.fromOpaque(userdata).takeUnretainedValue()
             DispatchQueue.main.async {
+                guard sessionID == appState.activeSessionID,
+                      revision > appState.latestSessionRevision else { return }
+                appState.latestSessionRevision = revision
                 appState.lastTranscript = transcript
                 KeyboardSharedState.writeTranscript(transcript)
                 if isFinal {
-                    // The Zig core persists raw and final text exactly once.
-                    appState.appendTranscriptLogEntry(transcript, persistToStore: false)
+                    appState.appendTranscriptLogEntry(transcript)
+                    appState.activeSessionID = 0
                 }
             }
         }
         config.on_error = { userdata, error in
             guard let userdata = userdata else { return }
-            // Copy string synchronously before Zig frees it
-            // Use the length from the struct, not strlen (Zig strings aren't null-terminated)
             let errorMsg: String?
             if let ptr = error.ptr, error.len > 0 {
-                let data = Data(bytes: ptr, count: error.len)
-                errorMsg = String(data: data, encoding: .utf8)
+                errorMsg = String(decoding: UnsafeRawBufferPointer(start: ptr, count: error.len), as: UTF8.self)
             } else {
                 errorMsg = nil
             }
@@ -176,17 +186,30 @@ class AppState: ObservableObject {
                 KeyboardSharedState.writeStatusRaw(Int(Status.error.rawValue))
             }
         }
-        
+        config.on_warning = { userdata, warning in
+            guard let userdata = userdata else { return }
+            let warningMsg: String?
+            if let ptr = warning.ptr, warning.len > 0 {
+                warningMsg = String(decoding: UnsafeRawBufferPointer(start: ptr, count: warning.len), as: UTF8.self)
+            } else {
+                warningMsg = nil
+            }
+            let appState = Unmanaged<AppState>.fromOpaque(userdata).takeUnretainedValue()
+            DispatchQueue.main.async {
+                appState.warningMessage = warningMsg
+            }
+        }
+
         let vadModelPath = Bundle.main.path(forResource: "silero-v6.2.0", ofType: "bin")
-        
+
         modelsDirCString = strdup(modelsDir)
         vadModelPathCString = vadModelPath.flatMap { strdup($0) }
-        
+
         config.models_dir = UnsafePointer(modelsDirCString)
         config.vad_model_path = UnsafePointer(vadModelPathCString)
-        
+
         app = bobrwhisper_app_new(&config)
-        
+
         if app == nil {
             errorMessage = "Failed to create BobrWhisper app"
             status = .error
@@ -208,9 +231,13 @@ class AppState: ObservableObject {
         selectedModelID = model.id
         loadModel()
     }
-    
+
     func destroyApp() {
         if let app = app {
+            if activeSessionID != 0 {
+                bobrwhisper_recording_cancel(app, activeSessionID)
+                activeSessionID = 0
+            }
             bobrwhisper_app_free(app)
             self.app = nil
         }
@@ -220,54 +247,62 @@ class AppState: ObservableObject {
         KeyboardSharedState.writeIsModelLoaded(false)
         KeyboardSharedState.writeSelectedModelID(nil)
     }
-    
+
     func startRecording() {
         guard let app = app else { return }
-        
-        // Use live transcription for streaming results
-        "en".withCString { langPtr in
-            if bobrwhisper_start_recording_live(app, langPtr) {
-                isRecording = true
-                lastTranscript = "" // Clear previous transcript
-                KeyboardSharedState.writeIsRecording(true)
-                KeyboardSharedState.writeTranscript("")
+        guard !isRecording, status != .transcribing, status != .formatting else { return }
+
+        let postprocessMode: bobrwhisper_postprocess_mode_e
+        if !removeFillerWords && !autoPunctuate {
+            postprocessMode = BOBRWHISPER_POSTPROCESS_LITERAL
+        } else if tone == .neutral {
+            postprocessMode = BOBRWHISPER_POSTPROCESS_CONSERVATIVE
+        } else {
+            postprocessMode = BOBRWHISPER_POSTPROCESS_POLISH
+        }
+
+        let sessionID: UInt64 = "en".withCString { langPtr in
+            var options = bobrwhisper_recording_options_s()
+            options.language = langPtr
+            options.postprocess_mode = postprocessMode
+            options.tone = tone.cValue
+            options.whisper_mode = false
+            options.context = nil
+            return bobrwhisper_recording_start(app, &options)
+        }
+
+        if sessionID != 0 {
+            activeSessionID = sessionID
+            latestSessionRevision = 0
+            isRecording = true
+            lastTranscript = ""
+            KeyboardSharedState.writeIsRecording(true)
+            KeyboardSharedState.writeTranscript("")
+        }
+    }
+
+    func stopRecording() {
+        guard let app = app, isRecording else { return }
+
+        isRecording = false
+        status = .transcribing
+        KeyboardSharedState.writeIsRecording(false)
+        KeyboardSharedState.writeStatusRaw(Int(Status.transcribing.rawValue))
+        let sessionID = activeSessionID
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let success = bobrwhisper_recording_stop(app, sessionID)
+            guard !success else { return }
+
+            DispatchQueue.main.async {
+                self?.activeSessionID = 0
+                self?.errorMessage = "Failed to transcribe recording"
+                self?.status = .error
+                KeyboardSharedState.writeStatusRaw(Int(Status.error.rawValue))
             }
         }
     }
-    
-    func stopRecording() {
-        guard let app = app else { return }
-        
-        // Stop with final transcription
-        "en".withCString { langPtr in
-            var options = bobrwhisper_transcribe_options_s()
-            options.language = langPtr
-            options.tone = tone.cValue
-            options.remove_filler_words = removeFillerWords
-            options.auto_punctuate = autoPunctuate
-            options.use_llm_formatting = false
-            
-            _ = bobrwhisper_stop_recording_live(app, &options)
-        }
-        isRecording = false
-        KeyboardSharedState.writeIsRecording(false)
-    }
-    
-    func transcribe() {
-        guard let app = app else { return }
-        
-        "en".withCString { langPtr in
-            var options = bobrwhisper_transcribe_options_s()
-            options.language = langPtr
-            options.tone = tone.cValue
-            options.remove_filler_words = removeFillerWords
-            options.auto_punctuate = autoPunctuate
-            options.use_llm_formatting = false
-            
-            _ = bobrwhisper_transcribe(app, &options)
-        }
-    }
-    
+
     func modelExists(_ model: SpeechModelDescriptor) -> Bool {
         guard let app = app else {
             let modelPath = modelsDirectory.appendingPathComponent(model.localFilename)
@@ -277,28 +312,27 @@ class AppState: ObservableObject {
             bobrwhisper_model_exists_id(app, modelIDPtr)
         }
     }
-    
+
     func getModelPath(_ model: SpeechModelDescriptor) -> String? {
         guard let app = app else { return nil }
         let pathStr = model.id.withCString { modelIDPtr in
             bobrwhisper_model_path_id(app, modelIDPtr)
         }
-        guard let ptr = pathStr.ptr else { return nil }
-        let path = String(cString: ptr)
-        bobrwhisper_string_free(pathStr)
-        return path
+        defer { bobrwhisper_string_free(pathStr) }
+        guard let ptr = pathStr.ptr, pathStr.len > 0 else { return nil }
+        return String(decoding: UnsafeRawBufferPointer(start: ptr, count: pathStr.len), as: UTF8.self)
     }
-    
+
     func loadModel() {
         guard let app = app else { return }
         guard let model = resolveModel(id: selectedModelID) else { return }
-        status = .transcribing  // Show loading state
-        
+        status = .transcribing
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let success = model.id.withCString { modelIDPtr in
                 bobrwhisper_model_load_id(app, modelIDPtr)
             }
-            
+
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if success {
@@ -318,7 +352,7 @@ class AppState: ObservableObject {
             }
         }
     }
-    
+
     func unloadModel() {
         guard let app = app else { return }
         bobrwhisper_model_unload(app)
@@ -326,54 +360,48 @@ class AppState: ObservableObject {
         KeyboardSharedState.writeIsModelLoaded(false)
         KeyboardSharedState.writeSelectedModelID(nil)
     }
-    
+
     func downloadModel(_ model: SpeechModelDescriptor) {
         guard !isDownloading else { return }
         guard let url = model.downloadURL else { return }
-        
+
         isDownloading = true
         downloadProgress = 0
-        
+
         let destinationURL = modelsDirectory.appendingPathComponent(model.localFilename)
-        
         try? FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
-        
-        // Store session to prevent deallocation
-        downloadSession = URLSession(configuration: .default, delegate: DownloadDelegate(appState: self), delegateQueue: nil)
-        downloadTask = downloadSession?.downloadTask(with: url) { [weak self] tempURL, response, error in
-            DispatchQueue.main.async {
-                self?.isDownloading = false
-                
-                if let error = error {
-                    self?.errorMessage = "Download failed: \(error.localizedDescription)"
-                    self?.status = .error
-                    return
-                }
-                
-                guard let tempURL = tempURL else {
-                    self?.errorMessage = "Download failed: No file received"
-                    self?.status = .error
-                    return
-                }
-                
-                do {
-                    if FileManager.default.fileExists(atPath: destinationURL.path) {
-                        try FileManager.default.removeItem(at: destinationURL)
-                    }
-                    try FileManager.default.moveItem(at: tempURL, to: destinationURL)
-                    self?.downloadProgress = 1.0
-                    self?.selectedModelID = model.id
-                    self?.loadModel()
-                } catch {
-                    self?.errorMessage = "Failed to save model: \(error.localizedDescription)"
-                    self?.status = .error
+
+        let delegate = DownloadDelegate(
+            destinationURL: destinationURL,
+            fallbackExpectedBytes: Int64(model.sizeBytes),
+            onProgress: { [weak self] progress in
+                self?.downloadProgress = progress
+            },
+            onComplete: { [weak self] result in
+                guard let self else { return }
+                self.downloadTask = nil
+                self.downloadSession = nil
+                self.isDownloading = false
+
+                switch result {
+                case .success:
+                    self.downloadProgress = 1.0
+                    self.selectedModelID = model.id
+                    self.loadModel()
+                case .failure(let error as URLError) where error.code == .cancelled:
+                    self.downloadProgress = 0
+                case .failure(let error):
+                    self.errorMessage = "Download failed: \(error.localizedDescription)"
+                    self.status = .error
                     KeyboardSharedState.writeStatusRaw(Int(Status.error.rawValue))
                 }
             }
-        }
+        )
+        downloadSession = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+        downloadTask = downloadSession?.downloadTask(with: url)
         downloadTask?.resume()
     }
-    
+
     func cancelDownload() {
         downloadTask?.cancel()
         downloadTask = nil
@@ -382,11 +410,11 @@ class AppState: ObservableObject {
         isDownloading = false
         downloadProgress = 0
     }
-    
+
     func copyToClipboard() {
         UIPasteboard.general.string = latestTranscriptText
     }
-    
+
     func clearTranscript() {
         if let app = app {
             _ = bobrwhisper_log_clear(app)
@@ -396,17 +424,10 @@ class AppState: ObservableObject {
         status = .idle
     }
 
-    private func appendTranscriptLogEntry(_ transcript: String, persistToStore: Bool) {
+    private func appendTranscriptLogEntry(_ transcript: String) {
         let normalizedTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedTranscript.isEmpty else {
             return
-        }
-
-        if persistToStore, let app = app {
-            normalizedTranscript.withCString { textPtr in
-                let text = bobrwhisper_string_s(ptr: textPtr, len: normalizedTranscript.utf8.count)
-                _ = bobrwhisper_log_transcript(app, text)
-            }
         }
 
         transcriptLog.insert(TranscriptLogEntry(text: normalizedTranscript, createdAt: Date()), at: 0)
@@ -435,9 +456,23 @@ class AppState: ObservableObject {
 
         transcriptLog = entries.map { entry in
             TranscriptLogEntry(
-                text: entry.text,
+                text: entry.formattedText ?? entry.text,
                 createdAt: Date(timeIntervalSince1970: Double(entry.createdAtUnixMs) / 1000.0)
             )
+        }
+    }
+}
+
+private enum ModelDownloadError: LocalizedError {
+    case httpStatus(Int)
+    case emptyResponse
+
+    var errorDescription: String? {
+        switch self {
+        case .httpStatus(let code):
+            return "HTTP error \(code)"
+        case .emptyResponse:
+            return "No file received"
         }
     }
 }
@@ -451,10 +486,12 @@ struct TranscriptLogEntry: Identifiable {
 private struct TranscriptLogStoreEntry: Decodable {
     let createdAtUnixMs: Int64
     let text: String
+    let formattedText: String?
 
     enum CodingKeys: String, CodingKey {
         case createdAtUnixMs = "created_at_unix_ms"
         case text
+        case formattedText = "formatted_text"
     }
 }
 
@@ -541,35 +578,82 @@ enum ModelRuntime: String {
     }
 }
 
-private class DownloadDelegate: NSObject, URLSessionDownloadDelegate, URLSessionDataDelegate {
-    weak var appState: AppState?
-    private var expectedBytes: Int64 = 0
-    
-    init(appState: AppState) {
-        self.appState = appState
+private class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
+    private let destinationURL: URL
+    private let fallbackExpectedBytes: Int64
+    private let onProgress: (Double) -> Void
+    private let onComplete: (Result<Void, Error>) -> Void
+    private var fileMoveResult: Result<Void, Error>?
+
+    init(
+        destinationURL: URL,
+        fallbackExpectedBytes: Int64,
+        onProgress: @escaping (Double) -> Void,
+        onComplete: @escaping (Result<Void, Error>) -> Void
+    ) {
+        self.destinationURL = destinationURL
+        self.fallbackExpectedBytes = fallbackExpectedBytes
+        self.onProgress = onProgress
+        self.onComplete = onComplete
     }
-    
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        // Handle case where server doesn't send Content-Length
-        let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : expectedBytes
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        let expected: Int64
+        if totalBytesExpectedToWrite > 0 {
+            expected = totalBytesExpectedToWrite
+        } else if let responseExpected = downloadTask.response?.expectedContentLength, responseExpected > 0 {
+            expected = responseExpected
+        } else {
+            expected = fallbackExpectedBytes
+        }
+
         let progress: Double
         if expected > 0 {
-            progress = Double(totalBytesWritten) / Double(expected)
+            progress = min(1.0, max(0.0, Double(totalBytesWritten) / Double(expected)))
         } else {
-            // Indeterminate - use bytes written as rough indicator (capped)
             progress = min(0.99, Double(totalBytesWritten) / Double(100_000_000))
         }
         DispatchQueue.main.async {
-            self.appState?.downloadProgress = progress
+            self.onProgress(progress)
         }
     }
-    
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        expectedBytes = response.expectedContentLength
-        completionHandler(.allow)
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            fileMoveResult = .failure(ModelDownloadError.httpStatus(http.statusCode))
+            return
+        }
+
+        do {
+            if FileManager.default.fileExists(atPath: destinationURL.path) {
+                _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: location)
+            } else {
+                try FileManager.default.moveItem(at: location, to: destinationURL)
+            }
+            fileMoveResult = .success(())
+        } catch {
+            fileMoveResult = .failure(error)
+        }
     }
-    
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let result: Result<Void, Error>
+        if let error {
+            result = .failure(error)
+        } else {
+            result = fileMoveResult ?? .failure(ModelDownloadError.emptyResponse)
+        }
+        session.finishTasksAndInvalidate()
+        DispatchQueue.main.async {
+            self.onComplete(result)
+        }
+    }
 }
 
 enum Status: Int {
@@ -579,7 +663,7 @@ enum Status: Int {
     case formatting = 3
     case ready = 4
     case error = 5
-    
+
     init(cValue: bobrwhisper_status_e) {
         self = Status(rawValue: Int(cValue.rawValue)) ?? .idle
     }
@@ -590,9 +674,9 @@ enum Tone: String, CaseIterable, Identifiable {
     case formal = "Formal"
     case casual = "Casual"
     case code = "Code"
-    
+
     var id: String { rawValue }
-    
+
     var cValue: bobrwhisper_tone_e {
         switch self {
         case .neutral: return BOBRWHISPER_TONE_NEUTRAL
@@ -601,7 +685,7 @@ enum Tone: String, CaseIterable, Identifiable {
         case .code: return BOBRWHISPER_TONE_CODE
         }
     }
-    
+
     var icon: String {
         switch self {
         case .neutral: return "text.alignleft"
@@ -610,7 +694,7 @@ enum Tone: String, CaseIterable, Identifiable {
         case .code: return "chevron.left.forwardslash.chevron.right"
         }
     }
-    
+
     var description: String {
         switch self {
         case .neutral: return "Standard transcription"

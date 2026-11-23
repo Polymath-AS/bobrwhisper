@@ -1,18 +1,30 @@
 const std = @import("std");
 
-/// Adds Apple SDK paths to a compile step for cross-compilation.
-/// Uses Zig's native libc discovery to detect the selected Apple SDK.
-/// Based on Ghostty's pkg/apple-sdk pattern.
-pub fn addPaths(b: *std.Build, step: *std.Build.Step.Compile) !void {
-    const target = step.rootModuleTarget();
-    if (!target.os.tag.isDarwin()) return;
+const CachedSdk = struct {
+    os_tag: std.Target.Os.Tag,
+    abi: std.Target.Abi,
+    cpu_arch: std.Target.Cpu.Arch,
+    libc_file: std.Build.LazyPath,
+    sys_include_dir: ?[]const u8,
+    sdk_path: ?[]const u8,
+};
+
+var sdk_cache: [8]CachedSdk = undefined;
+var sdk_cache_len: usize = 0;
+
+fn findCachedSdk(b: *std.Build, target: std.Target) !?CachedSdk {
+    for (sdk_cache[0..sdk_cache_len]) |entry| {
+        if (entry.os_tag == target.os.tag and entry.abi == target.abi and entry.cpu_arch == target.cpu.arch) {
+            return entry;
+        }
+    }
 
     var libc = std.zig.LibCInstallation.findNative(b.graph.arena, b.graph.io, .{
         .target = &target,
         .environ_map = &b.graph.environ_map,
         .verbose = false,
     }) catch |err| switch (err) {
-        error.DarwinSdkNotFound => return,
+        error.DarwinSdkNotFound => return null,
         else => return err,
     };
 
@@ -32,7 +44,32 @@ pub fn addPaths(b: *std.Build, step: *std.Build.Step.Compile) !void {
     defer rendered.deinit();
     try libc.render(&rendered.writer);
     const generated = b.addWriteFiles();
-    step.setLibCFile(generated.add("apple-libc.txt", rendered.written()));
+    const libc_file = generated.add("apple-libc.txt", rendered.written());
+
+    const entry: CachedSdk = .{
+        .os_tag = target.os.tag,
+        .abi = target.abi,
+        .cpu_arch = target.cpu.arch,
+        .libc_file = libc_file,
+        .sys_include_dir = libc.sys_include_dir,
+        .sdk_path = getSdkPath(libc),
+    };
+    if (sdk_cache_len < sdk_cache.len) {
+        sdk_cache[sdk_cache_len] = entry;
+        sdk_cache_len += 1;
+    }
+    return entry;
+}
+
+/// Adds Apple SDK paths to a compile step for cross-compilation.
+/// Uses Zig's native libc discovery to detect the selected Apple SDK.
+/// Based on Ghostty's pkg/apple-sdk pattern.
+pub fn addPaths(b: *std.Build, step: *std.Build.Step.Compile) !void {
+    const target = step.rootModuleTarget();
+    if (!target.os.tag.isDarwin()) return;
+
+    const cached = try findCachedSdk(b, target) orelse return;
+    step.setLibCFile(cached.libc_file);
 
     // Zig 0.16's libc++ configuration expects this setting as a compiler
     // define. It makes newer libc++ headers use inline compatibility paths for
@@ -45,8 +82,8 @@ pub fn addPaths(b: *std.Build, step: *std.Build.Step.Compile) !void {
     // Use the SDK selected by Zig/Xcode rather than assuming that Xcode is
     // installed at /Applications/Xcode.app. This also respects DEVELOPER_DIR
     // and xcode-select (for example, when Xcode-beta is active).
-    const sdk_path = getSdkPath(libc) orelse return;
-    if (libc.sys_include_dir) |dir| {
+    const sdk_path = cached.sdk_path orelse return;
+    if (cached.sys_include_dir) |dir| {
         step.root_module.addSystemIncludePath(.{ .cwd_relative = dir });
     }
     step.root_module.addSystemFrameworkPath(.{
@@ -57,27 +94,6 @@ pub fn addPaths(b: *std.Build, step: *std.Build.Step.Compile) !void {
     });
     step.root_module.addLibraryPath(.{
         .cwd_relative = b.fmt("{s}/usr/lib", .{sdk_path}),
-    });
-}
-
-/// Links the C++ runtime shipped by the selected Apple SDK. Asking Zig to
-/// `linkSystemLibrary("c++")` instead builds Zig's bundled libc++, which can be
-/// incompatible with newer Apple SDK headers.
-pub fn linkCxxRuntime(b: *std.Build, step: *std.Build.Step.Compile) !void {
-    const target = step.rootModuleTarget();
-    if (!target.os.tag.isDarwin()) return;
-
-    const libc = std.zig.LibCInstallation.findNative(b.graph.arena, b.graph.io, .{
-        .target = &target,
-        .environ_map = &b.graph.environ_map,
-        .verbose = false,
-    }) catch |err| switch (err) {
-        error.DarwinSdkNotFound => return,
-        else => return err,
-    };
-    const sdk_path = getSdkPath(libc) orelse return;
-    step.root_module.addObjectFile(.{
-        .cwd_relative = b.fmt("{s}/usr/lib/libc++.tbd", .{sdk_path}),
     });
 }
 

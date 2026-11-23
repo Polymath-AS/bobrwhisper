@@ -10,8 +10,6 @@ extern "C" {
 #endif
 
 typedef void* bobrwhisper_app_t;
-typedef void* bobrwhisper_config_t;
-typedef void* bobrwhisper_transcriber_t;
 
 typedef struct {
     const char* ptr;
@@ -44,15 +42,6 @@ typedef struct {
     bobrwhisper_string_s name;
     bobrwhisper_string_s kind;
 } bobrwhisper_audio_device_descriptor_s;
-
-typedef enum {
-    BOBRWHISPER_MODEL_TINY = 0,
-    BOBRWHISPER_MODEL_BASE = 1,
-    BOBRWHISPER_MODEL_SMALL = 2,
-    BOBRWHISPER_MODEL_MEDIUM = 3,
-    BOBRWHISPER_MODEL_LARGE = 4,
-    BOBRWHISPER_MODEL_LARGE_TURBO = 5,
-} bobrwhisper_model_size_e;
 
 typedef enum {
     BOBRWHISPER_STATUS_IDLE = 0,
@@ -108,7 +97,6 @@ typedef struct {
 } bobrwhisper_transcript_update_s;
 
 typedef void (*bobrwhisper_status_cb)(void* userdata, bobrwhisper_status_e status);
-typedef void (*bobrwhisper_transcript_cb)(void* userdata, bobrwhisper_string_s text, bool is_final);
 typedef void (*bobrwhisper_transcript_update_cb)(void* userdata, bobrwhisper_transcript_update_s update);
 typedef void (*bobrwhisper_error_cb)(void* userdata, bobrwhisper_string_s error);
 /// Non-fatal warning channel. Runtime issues that the user should know about
@@ -120,7 +108,7 @@ typedef void (*bobrwhisper_warning_cb)(void* userdata, bobrwhisper_string_s warn
 typedef struct {
     void* userdata;
     bobrwhisper_status_cb on_status_change;
-    bobrwhisper_transcript_cb on_transcript;
+    bobrwhisper_transcript_update_cb on_transcript_update;
     bobrwhisper_error_cb on_error;
     bobrwhisper_warning_cb on_warning;
     const char* models_dir;
@@ -128,17 +116,7 @@ typedef struct {
     const char* llm_model_path;
     const char* vad_model_path;
     bool whisper_mode;
-    bobrwhisper_transcript_update_cb on_transcript_update;
 } bobrwhisper_runtime_config_s;
-
-typedef struct {
-    const char* language;
-    bobrwhisper_tone_e tone;
-    bool remove_filler_words;
-    bool auto_punctuate;
-    bool use_llm_formatting;
-    bool whisper_mode;
-} bobrwhisper_transcribe_options_s;
 
 typedef struct {
     bobrwhisper_tone_e tone;
@@ -165,19 +143,12 @@ bool bobrwhisper_model_descriptor_at(
 bool bobrwhisper_model_exists_id(bobrwhisper_app_t app, const char* model_id);
 bobrwhisper_string_s bobrwhisper_model_path_id(bobrwhisper_app_t app, const char* model_id);
 bool bobrwhisper_model_load_id(bobrwhisper_app_t app, const char* model_id);
-
-bool bobrwhisper_model_exists(bobrwhisper_app_t app, bobrwhisper_model_size_e size);
-bobrwhisper_string_s bobrwhisper_model_path(bobrwhisper_app_t app, bobrwhisper_model_size_e size);
-bool bobrwhisper_model_load(bobrwhisper_app_t app, bobrwhisper_model_size_e size);
 void bobrwhisper_model_unload(bobrwhisper_app_t app);
+
 /** Select an installed local GGUF for cleanup. The path is copied by the core. */
 bool bobrwhisper_llm_model_set_path(bobrwhisper_app_t app, const char* model_path);
 bool bobrwhisper_settings_write(bobrwhisper_app_t app, const bobrwhisper_settings_s* settings);
 
-bool bobrwhisper_start_recording(bobrwhisper_app_t app);
-bool bobrwhisper_start_recording_live(bobrwhisper_app_t app, const char* language);
-void bobrwhisper_stop_recording(bobrwhisper_app_t app);
-bool bobrwhisper_stop_recording_live(bobrwhisper_app_t app, const bobrwhisper_transcribe_options_s* options);
 bool bobrwhisper_is_recording(bobrwhisper_app_t app);
 
 /** Start a session. Returns a non-zero monotonic session id on success. */
@@ -190,23 +161,6 @@ bool bobrwhisper_recording_stop(bobrwhisper_app_t app, uint64_t session_id);
 /** Cancel the matching session; late updates are ignored. */
 void bobrwhisper_recording_cancel(bobrwhisper_app_t app, uint64_t session_id);
 
-bool bobrwhisper_transcribe(
-    bobrwhisper_app_t app,
-    const bobrwhisper_transcribe_options_s* options
-);
-
-bool bobrwhisper_format_text(
-    bobrwhisper_app_t app,
-    bobrwhisper_string_s input,
-    bobrwhisper_tone_e tone,
-    bobrwhisper_transcript_cb callback,
-    void* userdata
-);
-
-bool bobrwhisper_log_transcript(
-    bobrwhisper_app_t app,
-    bobrwhisper_string_s transcript
-);
 bobrwhisper_string_s bobrwhisper_log_recent_json(
     bobrwhisper_app_t app,
     size_t limit
@@ -234,10 +188,10 @@ bool bobrwhisper_set_input_device(bobrwhisper_app_t app, const char* device_id);
 // Utility
 // =============================================================================
 
-// Get version info
+// Get version info (static string; do NOT pass to bobrwhisper_string_free)
 bobrwhisper_string_s bobrwhisper_version(void);
 
-// Free a string returned by the library
+// Free a heap-allocated string returned by the library (safe on { NULL, 0 })
 void bobrwhisper_string_free(bobrwhisper_string_s str);
 
 #ifdef __cplusplus

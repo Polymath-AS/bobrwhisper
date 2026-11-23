@@ -30,8 +30,11 @@ class AppState: ObservableObject {
     
     @Published private(set) var availableModels: [SpeechModelDescriptor] = []
     @Published var selectedModelID: String = defaultSpeechModelID
-    @Published var tone: Tone = .neutral {
+    @Published var tone: Tone =
+        UserDefaults.standard.string(forKey: "tone").flatMap(Tone.init(rawValue:)) ?? .neutral
+    {
         didSet {
+            UserDefaults.standard.set(tone.rawValue, forKey: "tone")
             persistSettings()
         }
     }
@@ -145,7 +148,6 @@ class AppState: ObservableObject {
                 appState.status = Status(cValue: newStatus)
             }
         }
-        config.on_transcript = nil
         config.on_transcript_update = { userdata, update in
             guard let userdata = userdata else { return }
             func copiedString(_ value: bobrwhisper_string_s) -> String {
@@ -170,7 +172,7 @@ class AppState: ObservableObject {
                     if !finalTranscript.isEmpty {
                         // Zig owns persistence of raw and final text. Swift only
                         // updates its in-memory projection.
-                        appState.appendTranscriptLogEntry(finalTranscript, persistToStore: false)
+                        appState.appendTranscriptLogEntry(finalTranscript)
                     }
                     appState.focusedFieldSession = nil
                     appState.activeSessionID = 0
@@ -421,25 +423,6 @@ class AppState: ObservableObject {
         audioLevel = 0
     }
     
-    func transcribe() {
-        guard let app = app else { return }
-        
-        let currentTone = tone
-        
-        DispatchQueue.global(qos: .userInitiated).async {
-            "en".withCString { langPtr in
-                var options = bobrwhisper_transcribe_options_s()
-                options.language = langPtr
-                options.tone = currentTone.cValue
-                options.remove_filler_words = true
-                options.auto_punctuate = true
-                options.use_llm_formatting = false
-                
-                _ = bobrwhisper_transcribe(app, &options)
-            }
-        }
-    }
-    
     func modelExists(_ model: SpeechModelDescriptor) -> Bool {
         guard let app = app else {
             let modelsDir = FileManager.default.homeDirectoryForCurrentUser
@@ -457,10 +440,8 @@ class AppState: ObservableObject {
         let pathStr = model.id.withCString { modelIDPtr in
             bobrwhisper_model_path_id(app, modelIDPtr)
         }
-        guard let ptr = pathStr.ptr else { return nil }
-        let path = String(cString: ptr)
-        bobrwhisper_string_free(pathStr)
-        return path
+        defer { bobrwhisper_string_free(pathStr) }
+        return string(from: pathStr)
     }
     
     func loadModel() {
@@ -538,22 +519,15 @@ class AppState: ObservableObject {
         let destinationURL = cleanupModelPath(model)
         try? FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
 
-        cleanupDownloadSession = URLSession(
-            configuration: .default,
-            delegate: DownloadDelegate(appState: self, kind: .cleanup),
-            delegateQueue: nil
-        )
-        cleanupDownloadTask = cleanupDownloadSession?.downloadTask(with: model.downloadURL) { [weak self] tempURL, response, error in
-            guard let self else { return }
-            let result = self.saveDownloadedModel(
-                temporaryURL: tempURL,
-                response: response,
-                error: error,
-                destinationURL: destinationURL
-            )
-            DispatchQueue.main.async {
+        let delegate = DownloadDelegate(
+            destinationURL: destinationURL,
+            fallbackExpectedBytes: model.expectedBytes,
+            onProgress: { [weak self] progress in
+                self?.cleanupModelDownloadProgress = progress
+            },
+            onComplete: { [weak self] result in
+                guard let self else { return }
                 self.cleanupDownloadTask = nil
-                self.cleanupDownloadSession?.finishTasksAndInvalidate()
                 self.cleanupDownloadSession = nil
                 self.isDownloadingCleanupModel = false
 
@@ -569,7 +543,9 @@ class AppState: ObservableObject {
                     self.status = .error
                 }
             }
-        }
+        )
+        cleanupDownloadSession = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+        cleanupDownloadTask = cleanupDownloadSession?.downloadTask(with: model.downloadURL)
         cleanupDownloadTask?.resume()
     }
 
@@ -593,23 +569,15 @@ class AppState: ObservableObject {
         
         try? FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
         
-        // Store session to prevent deallocation
-        downloadSession = URLSession(
-            configuration: .default,
-            delegate: DownloadDelegate(appState: self, kind: .speech),
-            delegateQueue: nil
-        )
-        downloadTask = downloadSession?.downloadTask(with: url) { [weak self] tempURL, response, error in
-            guard let self else { return }
-            let result = self.saveDownloadedModel(
-                temporaryURL: tempURL,
-                response: response,
-                error: error,
-                destinationURL: destinationURL
-            )
-            DispatchQueue.main.async {
+        let delegate = DownloadDelegate(
+            destinationURL: destinationURL,
+            fallbackExpectedBytes: Int64(model.sizeBytes),
+            onProgress: { [weak self] progress in
+                self?.downloadProgress = progress
+            },
+            onComplete: { [weak self] result in
+                guard let self else { return }
                 self.downloadTask = nil
-                self.downloadSession?.finishTasksAndInvalidate()
                 self.downloadSession = nil
                 self.isDownloading = false
 
@@ -625,7 +593,9 @@ class AppState: ObservableObject {
                     self.status = .error
                 }
             }
-        }
+        )
+        downloadSession = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+        downloadTask = downloadSession?.downloadTask(with: url)
         downloadTask?.resume()
     }
     
@@ -637,57 +607,11 @@ class AppState: ObservableObject {
         isDownloading = false
         downloadProgress = 0
     }
-
-    private func saveDownloadedModel(
-        temporaryURL: URL?,
-        response: URLResponse?,
-        error: Error?,
-        destinationURL: URL
-    ) -> Result<Void, Error> {
-        if let error { return .failure(error) }
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            return .failure(ModelDownloadError.httpStatus(http.statusCode))
-        }
-        guard let temporaryURL else { return .failure(ModelDownloadError.emptyResponse) }
-
-        do {
-            if FileManager.default.fileExists(atPath: destinationURL.path) {
-                _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: temporaryURL)
-            } else {
-                try FileManager.default.moveItem(at: temporaryURL, to: destinationURL)
-            }
-            return .success(())
-        } catch {
-            return .failure(error)
-        }
-    }
     
     func copyToClipboard() {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(latestTranscriptText, forType: .string)
-    }
-    
-    func pasteToActiveApp() {
-        copyToClipboard()
-
-        // Auto-paste is opt-out via Settings, but ALSO requires Accessibility
-        // permission. If either is missing we still copy (above) so the user
-        // can paste manually — silent no-op otherwise would surprise users who
-        // skipped Accessibility during onboarding.
-        let autoPasteEnabled = (UserDefaults.standard.object(forKey: "autoPaste") as? Bool) ?? true
-        guard autoPasteEnabled, AXIsProcessTrusted() else { return }
-
-        // Simulate Cmd+V
-        let source = CGEventSource(stateID: .hidSystemState)
-        let vKeyDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true)
-        let vKeyUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false)
-        
-        vKeyDown?.flags = .maskCommand
-        vKeyUp?.flags = .maskCommand
-        
-        vKeyDown?.post(tap: .cghidEventTap)
-        vKeyUp?.post(tap: .cghidEventTap)
     }
 
     func clearTranscriptLog() {
@@ -697,17 +621,10 @@ class AppState: ObservableObject {
         transcriptLog.removeAll()
     }
 
-    private func appendTranscriptLogEntry(_ transcript: String, persistToStore: Bool) {
+    private func appendTranscriptLogEntry(_ transcript: String) {
         let normalizedTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedTranscript.isEmpty else {
             return
-        }
-
-        if persistToStore, let app = app {
-            normalizedTranscript.withCString { textPtr in
-                let text = bobrwhisper_string_s(ptr: textPtr, len: normalizedTranscript.utf8.count)
-                _ = bobrwhisper_log_transcript(app, text)
-            }
         }
 
         transcriptLog.insert(TranscriptLogEntry(text: normalizedTranscript, createdAt: Date()), at: 0)
@@ -830,6 +747,7 @@ struct CleanupModelDescriptor: Identifiable, Equatable {
     let localFilename: String
     let downloadURL: URL
     let sizeLabel: String
+    let expectedBytes: Int64
     let detail: String
 
     static let defaultID = "qwen2.5-0.5b"
@@ -841,6 +759,7 @@ struct CleanupModelDescriptor: Identifiable, Equatable {
             localFilename: "qwen2.5-0.5b-instruct-q4_k_m.gguf",
             downloadURL: URL(string: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf")!,
             sizeLabel: "~400 MB",
+            expectedBytes: 400 * 1024 * 1024,
             detail: "Fastest (Recommended)"
         ),
         .init(
@@ -849,6 +768,7 @@ struct CleanupModelDescriptor: Identifiable, Equatable {
             localFilename: "llama-3.2-1b-q4_k_m.gguf",
             downloadURL: URL(string: "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf")!,
             sizeLabel: "~700 MB",
+            expectedBytes: 700 * 1024 * 1024,
             detail: "Fast, good quality"
         ),
         .init(
@@ -857,6 +777,7 @@ struct CleanupModelDescriptor: Identifiable, Equatable {
             localFilename: "qwen2.5-1.5b-instruct-q4_k_m.gguf",
             downloadURL: URL(string: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf")!,
             sizeLabel: "~1.1 GB",
+            expectedBytes: 1100 * 1024 * 1024,
             detail: "Balanced"
         ),
         .init(
@@ -865,6 +786,7 @@ struct CleanupModelDescriptor: Identifiable, Equatable {
             localFilename: "llama-3.2-3b-q4_k_m.gguf",
             downloadURL: URL(string: "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf")!,
             sizeLabel: "~2.0 GB",
+            expectedBytes: 2000 * 1024 * 1024,
             detail: "Best quality, slowest"
         ),
     ]
@@ -894,11 +816,6 @@ enum ModelRuntime: String {
     }
 }
 
-private enum ModelDownloadKind {
-    case speech
-    case cleanup
-}
-
 private enum ModelDownloadError: LocalizedError {
     case emptyResponse
     case httpStatus(Int)
@@ -911,42 +828,82 @@ private enum ModelDownloadError: LocalizedError {
     }
 }
 
-private class DownloadDelegate: NSObject, URLSessionDownloadDelegate, URLSessionDataDelegate {
-    weak var appState: AppState?
-    private let kind: ModelDownloadKind
-    private var expectedBytes: Int64 = 0
-    
-    init(appState: AppState, kind: ModelDownloadKind) {
-        self.appState = appState
-        self.kind = kind
+private class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
+    private let destinationURL: URL
+    private let fallbackExpectedBytes: Int64
+    private let onProgress: (Double) -> Void
+    private let onComplete: (Result<Void, Error>) -> Void
+    private var fileMoveResult: Result<Void, Error>?
+
+    init(
+        destinationURL: URL,
+        fallbackExpectedBytes: Int64,
+        onProgress: @escaping (Double) -> Void,
+        onComplete: @escaping (Result<Void, Error>) -> Void
+    ) {
+        self.destinationURL = destinationURL
+        self.fallbackExpectedBytes = fallbackExpectedBytes
+        self.onProgress = onProgress
+        self.onComplete = onComplete
     }
-    
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        // Handle case where server doesn't send Content-Length
-        let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : expectedBytes
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        let expected: Int64
+        if totalBytesExpectedToWrite > 0 {
+            expected = totalBytesExpectedToWrite
+        } else if let responseExpected = downloadTask.response?.expectedContentLength, responseExpected > 0 {
+            expected = responseExpected
+        } else {
+            expected = fallbackExpectedBytes
+        }
+
         let progress: Double
         if expected > 0 {
-            progress = Double(totalBytesWritten) / Double(expected)
+            progress = min(1.0, max(0.0, Double(totalBytesWritten) / Double(expected)))
         } else {
-            // Indeterminate - use bytes written as rough indicator (capped)
             progress = min(0.99, Double(totalBytesWritten) / Double(100_000_000))
         }
         DispatchQueue.main.async {
-            switch self.kind {
-            case .speech:
-                self.appState?.downloadProgress = progress
-            case .cleanup:
-                self.appState?.cleanupModelDownloadProgress = progress
-            }
+            self.onProgress(progress)
         }
     }
-    
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        expectedBytes = response.expectedContentLength
-        completionHandler(.allow)
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            fileMoveResult = .failure(ModelDownloadError.httpStatus(http.statusCode))
+            return
+        }
+
+        do {
+            if FileManager.default.fileExists(atPath: destinationURL.path) {
+                _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: location)
+            } else {
+                try FileManager.default.moveItem(at: location, to: destinationURL)
+            }
+            fileMoveResult = .success(())
+        } catch {
+            fileMoveResult = .failure(error)
+        }
     }
-    
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let result: Result<Void, Error>
+        if let error {
+            result = .failure(error)
+        } else {
+            result = fileMoveResult ?? .failure(ModelDownloadError.emptyResponse)
+        }
+        session.finishTasksAndInvalidate()
+        DispatchQueue.main.async {
+            self.onComplete(result)
+        }
+    }
 }
 
 enum Status: Int {

@@ -12,7 +12,16 @@ pub const DeterministicResult = struct {
 };
 
 pub fn evaluateLlm(elapsed_ms: i128, revision_is_current: bool, output_is_valid: bool) LlmOutcome {
-    if (elapsed_ms > llm_deadline_ms) return .timeout;
+    return evaluateLlmWithDeadline(elapsed_ms, llm_deadline_ms, revision_is_current, output_is_valid);
+}
+
+pub fn evaluateLlmWithDeadline(
+    elapsed_ms: i128,
+    deadline_ms: u64,
+    revision_is_current: bool,
+    output_is_valid: bool,
+) LlmOutcome {
+    if (elapsed_ms > deadline_ms) return .timeout;
     if (!revision_is_current) return .stale_revision;
     if (!output_is_valid) return .invalid_output;
     return .accepted;
@@ -615,6 +624,8 @@ test "conservative LLM validation preserves every cleaned word" {
 test "LLM timeout invalid and stale paths deterministically fall back" {
     try std.testing.expectEqual(LlmOutcome.accepted, evaluateLlm(llm_deadline_ms, true, true));
     try std.testing.expectEqual(LlmOutcome.timeout, evaluateLlm(llm_deadline_ms + 1, true, true));
+    try std.testing.expectEqual(LlmOutcome.accepted, evaluateLlmWithDeadline(clause_llm_deadline_ms, clause_llm_deadline_ms, true, true));
+    try std.testing.expectEqual(LlmOutcome.timeout, evaluateLlmWithDeadline(clause_llm_deadline_ms + 1, clause_llm_deadline_ms, true, true));
     try std.testing.expectEqual(LlmOutcome.stale_revision, evaluateLlm(10, false, true));
     try std.testing.expectEqual(LlmOutcome.invalid_output, evaluateLlm(10, true, false));
 }

@@ -12,11 +12,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const compat = @import("compat.zig");
-const simd = @import("simd.zig");
-const AudioCapture = @import("audio/AudioCapture.zig");
-const AudioDevice = @import("audio/AudioDevice.zig");
+const audio_lib = @import("audio");
+const capture = @import("capture");
+const Recorder = @import("Recorder.zig");
 
-const sample_rate: u32 = 16000;
+const sample_rate: u32 = audio_lib.asr_sample_rate;
 
 pub const Args = struct {
     label: ?[]const u8 = null,
@@ -24,7 +24,7 @@ pub const Args = struct {
     out_dir: ?[]const u8 = null,
     duration_secs: ?u64 = null,
     device: ?[]const u8 = null,
-    device_kind: ?AudioDevice.Kind = null,
+    device_kind: ?capture.DeviceKind = null,
     tags: []const []const u8 = &.{},
 };
 
@@ -70,7 +70,7 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8, tags_out: *
         } else if (std.mem.eql(u8, a, "--device-kind")) {
             i += 1;
             if (i >= args.len) return error.MissingValue;
-            out.device_kind = AudioDevice.Kind.fromString(args[i]) orelse return error.InvalidDeviceKind;
+            out.device_kind = capture.DeviceKind.fromString(args[i]) orelse return error.InvalidDeviceKind;
         } else if (std.mem.eql(u8, a, "--tag")) {
             i += 1;
             if (i >= args.len) return error.MissingValue;
@@ -124,11 +124,11 @@ pub fn run(allocator: std.mem.Allocator, raw_args: []const []const u8) !void {
     // probe CoreAudio for the default input. detected_info is null on non-macOS
     // or when CoreAudio refuses (no device, headless), in which case we leave
     // the device fields null in the metadata.
-    const detected_info: ?AudioDevice.Info = AudioDevice.detectDefaultInput(allocator);
+    const detected_info: ?capture.Device = capture.detectDefaultInput(allocator);
     defer if (detected_info) |d| d.deinit(allocator);
 
     const device: ?[]const u8 = parsed.device orelse if (detected_info) |d| d.name else null;
-    const device_kind: ?AudioDevice.Kind = parsed.device_kind orelse if (detected_info) |d| d.kind else null;
+    const device_kind: ?capture.DeviceKind = parsed.device_kind orelse if (detected_info) |d| d.kind else null;
 
     // Resolve output directory.
     var out_dir_storage: ?[]u8 = null;
@@ -172,32 +172,32 @@ pub fn run(allocator: std.mem.Allocator, raw_args: []const []const u8) !void {
     std.debug.print("  out:      {s}\n\n", .{out_dir});
 
     // Start recording.
-    var audio = try AudioCapture.init(allocator);
-    defer audio.deinit();
-    try audio.start();
+    var rec = try Recorder.init(allocator);
+    defer rec.deinit();
+    try rec.start();
 
     if (parsed.duration_secs) |secs| {
         std.debug.print("Recording for {d}s...\n", .{secs});
-        try recordFixed(&audio, secs);
+        try recordFixed(&rec, secs);
     } else {
         std.debug.print("Recording... press 'q' then Enter to stop.\n", .{});
-        try recordUntilQ(&audio);
+        try recordUntilQ(&rec);
     }
 
-    audio.stop();
+    rec.stop();
 
-    const samples = audio.getSamples();
+    const samples = rec.getSamples();
     if (samples.len == 0) {
         std.debug.print("snippet: no audio captured; aborting\n", .{});
         return error.NoAudio;
     }
 
     const duration_seconds = @as(f64, @floatFromInt(samples.len)) / @as(f64, @floatFromInt(sample_rate));
-    const noise_floor = AudioCapture.computeNoiseFloor(samples);
+    const noise_floor = audio_lib.computeNoiseFloor(samples);
 
     std.debug.print("\nCaptured {d} samples ({d:.2}s, noise floor {d:.6})\n", .{ samples.len, duration_seconds, noise_floor });
 
-    try writeWav(wav_path, samples);
+    try writeWav(allocator, wav_path, samples);
     try writeMetadata(allocator, json_path, .{
         .id = id,
         .label = label,
@@ -231,7 +231,7 @@ const Metadata = struct {
     /// Free-form device label (e.g. "MacBook Pro Microphone", "AirPods Pro").
     device: ?[]const u8,
     /// Coarse device classification for slicing the test corpus.
-    device_kind: ?AudioDevice.Kind,
+    device_kind: ?capture.DeviceKind,
     /// Free-form tags so experiments can group snippets by content/condition.
     tags: []const []const u8,
 };
@@ -247,43 +247,13 @@ fn writeMetadata(allocator: std.mem.Allocator, path: []const u8, meta: Metadata)
 }
 
 /// Encode 32-bit float mono samples to a 16-bit PCM WAV file at `sample_rate`.
-fn writeWav(path: []const u8, samples: []const f32) !void {
-    const channels: u16 = 1;
-    const bits_per_sample: u16 = 16;
-    const byte_rate: u32 = sample_rate * channels * (bits_per_sample / 8);
-    const block_align: u16 = channels * (bits_per_sample / 8);
-    const data_size: u32 = @intCast(samples.len * @sizeOf(i16));
-    const riff_size: u32 = 36 + data_size;
-
-    var header: [44]u8 = undefined;
-    @memcpy(header[0..4], "RIFF");
-    std.mem.writeInt(u32, header[4..8], riff_size, .little);
-    @memcpy(header[8..12], "WAVE");
-    @memcpy(header[12..16], "fmt ");
-    std.mem.writeInt(u32, header[16..20], 16, .little); // PCM fmt chunk size
-    std.mem.writeInt(u16, header[20..22], 1, .little); // PCM
-    std.mem.writeInt(u16, header[22..24], channels, .little);
-    std.mem.writeInt(u32, header[24..28], sample_rate, .little);
-    std.mem.writeInt(u32, header[28..32], byte_rate, .little);
-    std.mem.writeInt(u16, header[32..34], block_align, .little);
-    std.mem.writeInt(u16, header[34..36], bits_per_sample, .little);
-    @memcpy(header[36..40], "data");
-    std.mem.writeInt(u32, header[40..44], data_size, .little);
+fn writeWav(allocator: std.mem.Allocator, path: []const u8, samples: []const f32) !void {
+    const encoded = try audio_lib.wav.encodePcm16(allocator, samples, sample_rate);
+    defer allocator.free(encoded);
 
     const file = try std.Io.Dir.cwd().createFile(compat.io(), path, .{});
     defer file.close(compat.io());
-
-    try file.writeStreamingAll(compat.io(), &header);
-
-    // Stream-convert samples in chunks to bound stack/heap usage.
-    var chunk: [4096]i16 = undefined;
-    var i: usize = 0;
-    while (i < samples.len) {
-        const n = @min(chunk.len, samples.len - i);
-        simd.quantizeToI16(samples[i..][0..n], &chunk);
-        try file.writeStreamingAll(compat.io(), std.mem.sliceAsBytes(chunk[0..n]));
-        i += n;
-    }
+    try file.writeStreamingAll(compat.io(), encoded);
 }
 
 fn ensureDir(path: []const u8) !void {
@@ -335,19 +305,19 @@ fn promptYesNo(prompt: []const u8, default_yes: bool) !bool {
     return reply[0] == 'y' or reply[0] == 'Y';
 }
 
-fn recordFixed(audio: *AudioCapture, duration_secs: u64) !void {
+fn recordFixed(rec: *Recorder, duration_secs: u64) !void {
     const total_ns = duration_secs * std.time.ns_per_s;
     const tick_ns: u64 = 100 * std.time.ns_per_ms;
     var elapsed_ns: u64 = 0;
     while (elapsed_ns < total_ns) {
         compat.sleepNanoseconds(tick_ns);
         elapsed_ns += tick_ns;
-        printLevel(audio);
+        printLevel(rec);
     }
     std.debug.print("\n", .{});
 }
 
-pub fn recordUntilQ(audio: *AudioCapture) !void {
+pub fn recordUntilQ(rec: *Recorder) !void {
     const stdin_fd: c_int = @intCast(std.Io.File.stdin().handle);
     const flags = fcntl(stdin_fd, F_GETFL);
     _ = fcntl(stdin_fd, F_SETFL, flags | O_NONBLOCK);
@@ -356,7 +326,7 @@ pub fn recordUntilQ(audio: *AudioCapture) !void {
     var stop = false;
     while (!stop) {
         compat.sleepNanoseconds(100 * std.time.ns_per_ms);
-        printLevel(audio);
+        printLevel(rec);
 
         var buf: [16]u8 = undefined;
         const n = read_c(stdin_fd, &buf, buf.len);
@@ -372,12 +342,12 @@ pub fn recordUntilQ(audio: *AudioCapture) !void {
     std.debug.print("\n", .{});
 }
 
-fn printLevel(audio: *AudioCapture) void {
-    const level = audio.getAudioLevel();
+fn printLevel(rec: *Recorder) void {
+    const level = rec.getAudioLevel();
     const bar_len: usize = @intFromFloat(@min(level * 200.0, 40.0));
     var bar: [40]u8 = [_]u8{'.'} ** 40;
     for (0..bar_len) |i| bar[i] = '#';
-    const sample_count = audio.getSampleCount();
+    const sample_count = rec.getSampleCount();
     std.debug.print("\r  level [{s}] {d:.4} samples={d}    ", .{ &bar, level, sample_count });
 }
 
@@ -448,7 +418,7 @@ test "parseArgs device + tags" {
     };
     const parsed = try parseArgs(std.testing.allocator, &args, &tags);
     try std.testing.expectEqualStrings("AirPods Pro", parsed.device.?);
-    try std.testing.expectEqual(AudioDevice.Kind.bluetooth, parsed.device_kind.?);
+    try std.testing.expectEqual(capture.DeviceKind.bluetooth, parsed.device_kind.?);
     try std.testing.expectEqual(@as(usize, 2), parsed.tags.len);
     try std.testing.expectEqualStrings("whispered", parsed.tags[0]);
     try std.testing.expectEqualStrings("technical", parsed.tags[1]);

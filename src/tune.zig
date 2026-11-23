@@ -10,11 +10,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const compat = @import("compat.zig");
 const cli = @import("cli.zig");
-const simd = @import("simd.zig");
+const audio_lib = @import("audio");
 const asr = @import("asr");
 
 const WhisperCppAdapter = asr.WhisperCppAdapter;
-const WhisperModel = cli.WhisperModel;
 
 pub const Preset = struct {
     name: []const u8,
@@ -97,8 +96,8 @@ fn computeAudioStats(samples: []const f32) AudioStats {
     // Two vector passes rather than one fused scalar pass. `zig build
     // bench-simd` measures the pair at ~3x the fused loop even on whole files,
     // so the extra trip over the buffer is not worth fusing back together.
-    const peak = simd.maxAbs(samples);
-    const energy = simd.sumOfSquaresWide(samples);
+    const peak = audio_lib.simd.maxAbs(samples);
+    const energy = audio_lib.simd.sumOfSquaresWide(samples);
     return .{
         .peak = peak,
         .rms = @floatCast(@sqrt(energy / @as(f64, @floatFromInt(samples.len)))),
@@ -112,13 +111,13 @@ fn applyGain(samples: []f32, mode: GainMode, stats: AudioStats) f32 {
         .auto => if (stats.peak > 0.001) 0.95 / stats.peak else 1.0,
     };
     if (factor == 1.0) return 1.0;
-    simd.scaleClamped(samples, factor);
+    audio_lib.simd.scaleClamped(samples, factor);
     return factor;
 }
 
 pub fn run(allocator: std.mem.Allocator, raw_args: []const []const u8) !void {
     var snippets_dir: ?[]const u8 = null;
-    var selected_model: WhisperModel = .small;
+    var selected_model: asr.ModelDescriptor = asr.ModelRegistry.findByID(asr.ModelRegistry.defaultModelID()).?;
     var preset_filter: ?[]const u8 = null;
     var gain_mode: GainMode = .none;
     var group_by: GroupBy = .none;
@@ -142,7 +141,7 @@ pub fn run(allocator: std.mem.Allocator, raw_args: []const []const u8) !void {
                 std.debug.print("tune: --model requires a name\n", .{});
                 return error.MissingValue;
             }
-            selected_model = WhisperModel.fromString(raw_args[i]) orelse {
+            selected_model = cli.resolveWhisperModel(raw_args[i]) orelse {
                 std.debug.print("tune: unknown model '{s}'\n", .{raw_args[i]});
                 return error.UnknownModel;
             };
@@ -236,7 +235,7 @@ pub fn run(allocator: std.mem.Allocator, raw_args: []const []const u8) !void {
     std.mem.sort([]u8, snippet_ids.items, {}, lessThanString);
 
     std.debug.print("tune: found {d} snippet(s) in {s}\n", .{ snippet_ids.items.len, snippets_path });
-    std.debug.print("tune: model = {s}, presets = ", .{@tagName(selected_model)});
+    std.debug.print("tune: model = {s}, presets = ", .{selected_model.id});
     for (active_presets.items, 0..) |p, idx| {
         if (idx > 0) std.debug.print(", ", .{});
         std.debug.print("{s}", .{p.name});
@@ -244,7 +243,7 @@ pub fn run(allocator: std.mem.Allocator, raw_args: []const []const u8) !void {
     std.debug.print("\n\n", .{});
 
     // Resolve model paths (auto-download if needed).
-    const model_path = try selected_model.ensureDownloaded(allocator);
+    const model_path = try cli.ensureWhisperModelDownloaded(allocator, selected_model);
     defer allocator.free(model_path);
     const vad_path = cli.getVadModelPath(allocator);
     defer if (vad_path) |p| allocator.free(p);
@@ -533,42 +532,13 @@ fn loadMeta(arena: std.mem.Allocator, dir_path: []const u8, id: []const u8) !Sni
     return std.json.parseFromSliceLeaky(Snippet, arena, buf, .{ .ignore_unknown_fields = true });
 }
 
-/// Read a 16-bit PCM mono WAV at any sample rate; resample to 16 kHz if needed.
+/// Read a RIFF/WAVE file at any sample rate; downmix and resample to 16 kHz.
 fn loadWav16(allocator: std.mem.Allocator, path: []const u8) ![]f32 {
-    const file = try std.Io.Dir.cwd().openFile(compat.io(), path, .{});
-    defer file.close(compat.io());
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(compat.io(), path, allocator, .limited(512 * 1024 * 1024));
+    defer allocator.free(bytes);
 
-    var header: [44]u8 = undefined;
-    var io_buf: [4096]u8 = undefined;
-    var reader = file.readerStreaming(compat.io(), &io_buf);
-    try reader.interface.readSliceAll(&header);
-    if (!std.mem.eql(u8, header[0..4], "RIFF") or !std.mem.eql(u8, header[8..12], "WAVE")) {
-        return error.InvalidWavFile;
-    }
-    const channels: u16 = std.mem.readInt(u16, header[22..24], .little);
-    const sample_rate: u32 = std.mem.readInt(u32, header[24..28], .little);
-    const bits_per_sample: u16 = std.mem.readInt(u16, header[34..36], .little);
-    if (bits_per_sample != 16) return error.UnsupportedBitDepth;
-
-    const data_size: u32 = std.mem.readInt(u32, header[40..44], .little);
-    const num_samples = data_size / (@as(u32, channels) * 2);
-    const frame_bytes = @as(usize, channels) * 2;
-
-    const raw = try allocator.alloc(u8, data_size);
-    defer allocator.free(raw);
-    try reader.interface.readSliceAll(raw);
-
-    var samples = try allocator.alloc(f32, num_samples);
-    errdefer allocator.free(samples);
-    simd.dequantizeFromI16(raw, frame_bytes, samples);
-
-    if (sample_rate != 16000) {
-        const AudioCapture = @import("audio/AudioCapture.zig");
-        const resampled = try AudioCapture.resample(allocator, samples, @floatFromInt(sample_rate), 16000.0);
-        allocator.free(samples);
-        return resampled;
-    }
-    return samples;
+    const decoded = try audio_lib.wav.decode(allocator, bytes, audio_lib.asr_sample_rate);
+    return decoded.samples;
 }
 
 /// Lower-case, strip ASCII punctuation, collapse whitespace.

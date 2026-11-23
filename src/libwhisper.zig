@@ -672,6 +672,7 @@ test "log handler install and uninstall is safe" {
 }
 
 test "log levels match the values documented in libwhisper.h" {
+    _ = asr.WhisperCppAdapter;
     try std.testing.expectEqual(@as(c_int, 0), @intFromEnum(std.log.Level.err));
     try std.testing.expectEqual(@as(c_int, 1), @intFromEnum(std.log.Level.warn));
     try std.testing.expectEqual(@as(c_int, 2), @intFromEnum(std.log.Level.info));

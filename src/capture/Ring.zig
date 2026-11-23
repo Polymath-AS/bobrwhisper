@@ -12,6 +12,7 @@
 //! producer and consumer touch it a few hundred times a second.
 
 const std = @import("std");
+const audio = @import("audio");
 
 const Ring = @This();
 
@@ -41,6 +42,11 @@ head: usize = 0,
 len: usize = 0,
 /// Samples the producer had to discard because the consumer fell behind.
 dropped: u64 = 0,
+/// RMS of the most recent buffer pushed by the producer.
+latest_level: f32 = 0,
+/// Trailing count of samples that arrived bit-exactly zero. A quiet microphone
+/// still jitters below 1e-6; exact zero signals a dead route or denied mic.
+consecutive_zero_samples: usize = 0,
 mutex: SpinMutex = .{},
 
 pub fn init(allocator: std.mem.Allocator, capacity: usize) !Ring {
@@ -57,8 +63,21 @@ pub fn deinit(self: *Ring) void {
 
 /// Producer side. Never fails; on overrun the oldest samples are dropped.
 pub fn write(self: *Ring, incoming: []const f32) void {
+    if (incoming.len == 0) return;
+
+    // Compute energy outside the spinlock to keep the critical section minimal.
+    const e = audio.simd.energy(incoming);
+    const rms = @sqrt(e.sum_of_squares / @as(f32, @floatFromInt(incoming.len)));
+
     self.mutex.lock();
     defer self.mutex.unlock();
+
+    self.latest_level = rms;
+    if (e.all_zero) {
+        self.consecutive_zero_samples +|= incoming.len;
+    } else {
+        self.consecutive_zero_samples = 0;
+    }
 
     // A push larger than the whole ring can only keep its tail.
     const source = if (incoming.len > self.samples.len) blk: {
@@ -105,12 +124,26 @@ pub fn droppedCount(self: *Ring) u64 {
     return self.dropped;
 }
 
+pub fn level(self: *Ring) f32 {
+    self.mutex.lock();
+    defer self.mutex.unlock();
+    return self.latest_level;
+}
+
+pub fn consecutiveZeroSamples(self: *Ring) usize {
+    self.mutex.lock();
+    defer self.mutex.unlock();
+    return self.consecutive_zero_samples;
+}
+
 pub fn clear(self: *Ring) void {
     self.mutex.lock();
     defer self.mutex.unlock();
     self.head = 0;
     self.len = 0;
     self.dropped = 0;
+    self.latest_level = 0;
+    self.consecutive_zero_samples = 0;
 }
 
 test "writes and reads in order" {
@@ -221,4 +254,24 @@ test "survives a concurrent producer and consumer" {
     // Exact counts depend on scheduling; the invariant is that nothing is
     // corrupted and every sample is accounted for as either read or dropped.
     try std.testing.expect(total + ring.droppedCount() + ring.available() == 200 * 64);
+}
+
+test "tracks RMS level and consecutive zero samples" {
+    var ring = try Ring.init(std.testing.allocator, 16);
+    defer ring.deinit();
+
+    ring.write(&[_]f32{ 0, 0, 0, 0 });
+    try std.testing.expectEqual(@as(f32, 0), ring.level());
+    try std.testing.expectEqual(@as(usize, 4), ring.consecutiveZeroSamples());
+
+    ring.write(&[_]f32{ 0, 0 });
+    try std.testing.expectEqual(@as(usize, 6), ring.consecutiveZeroSamples());
+
+    ring.write(&[_]f32{ 0.5, -0.5, 0.5, -0.5 });
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), ring.level(), 1e-6);
+    try std.testing.expectEqual(@as(usize, 0), ring.consecutiveZeroSamples());
+
+    ring.clear();
+    try std.testing.expectEqual(@as(f32, 0), ring.level());
+    try std.testing.expectEqual(@as(usize, 0), ring.consecutiveZeroSamples());
 }

@@ -1,7 +1,6 @@
 //! CoreAudio (AudioQueue) capture backend for macOS and iOS.
 //!
-//! Ported from src/audio/AudioCapture.zig, which is the version the app still
-//! uses. Two behaviours from that code are load-bearing and preserved here:
+//! Two behaviours here are load-bearing:
 //!
 //!   * The queue is created in `start` and disposed in `stop`, not held open for
 //!     the life of the stream. A stopped AudioQueue stays bound to the device it
@@ -16,6 +15,7 @@
 //! entry points this needs is more robust than translating the SDK.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const audio = @import("audio");
 const capture = @import("main.zig");
 
@@ -108,8 +108,48 @@ const c = struct {
         encoding: UInt32,
         isExternalRepresentation: u8,
     ) CFStringRef;
+    pub extern "c" fn CFStringGetCString(
+        theString: CFStringRef,
+        buffer: [*]u8,
+        bufferSize: c_long,
+        encoding: UInt32,
+    ) i32;
     pub extern "c" fn CFRelease(cf: *const anyopaque) void;
 };
+
+/// CoreAudio HAL property APIs for input-device discovery (macOS only;
+/// AudioObject* APIs do not exist on iOS).
+const hal = if (builtin.os.tag == .macos) struct {
+    pub const OSStatus = i32;
+    pub const UInt32 = u32;
+    pub const AudioObjectID = UInt32;
+
+    pub const AudioObjectPropertyAddress = extern struct {
+        mSelector: UInt32,
+        mScope: UInt32,
+        mElement: UInt32,
+    };
+
+    pub const kAudioObjectSystemObject: AudioObjectID = 1;
+    pub const kAudioObjectPropertyElementMain: UInt32 = 0;
+
+    pub extern "c" fn AudioObjectGetPropertyData(
+        inObjectID: AudioObjectID,
+        inAddress: *const AudioObjectPropertyAddress,
+        inQualifierDataSize: UInt32,
+        inQualifierData: ?*const anyopaque,
+        ioDataSize: *UInt32,
+        outData: *anyopaque,
+    ) OSStatus;
+
+    pub extern "c" fn AudioObjectGetPropertyDataSize(
+        inObjectID: AudioObjectID,
+        inAddress: *const AudioObjectPropertyAddress,
+        inQualifierDataSize: UInt32,
+        inQualifierData: ?*const anyopaque,
+        outDataSize: *UInt32,
+    ) OSStatus;
+} else struct {};
 
 inline fn fourCC(comptime s: *const [4]u8) u32 {
     return (@as(u32, s[0]) << 24) | (@as(u32, s[1]) << 16) | (@as(u32, s[2]) << 8) | @as(u32, s[3]);
@@ -130,12 +170,8 @@ const CoreAudio = struct {
     channels: u16,
     /// Owned copy of the device UID, since Options borrows it.
     device_uid: ?[]const u8,
-    /// Trailing count of samples that arrived bit-exactly zero. A quiet
-    /// microphone still jitters below 1e-6; exact zero means a dead route,
-    /// a suspended driver, or permission denied at the system level.
-    consecutive_zero_samples: std.atomic.Value(usize) = .init(0),
-    /// RMS of the most recent buffer, for a level meter.
-    level: std.atomic.Value(u32) = .init(0),
+    allow_default_fallback: bool,
+    fell_back_to_default: bool = false,
 };
 
 pub fn open(
@@ -147,7 +183,7 @@ pub fn open(
     errdefer allocator.destroy(self);
 
     const uid = if (options.device_id) |id|
-        allocator.dupe(u8, id) catch return capture.Error.OutOfMemory
+        if (id.len > 0) allocator.dupe(u8, id) catch return capture.Error.OutOfMemory else null
     else
         null;
 
@@ -157,19 +193,30 @@ pub fn open(
         .sample_rate = @floatFromInt(options.sample_rate),
         .channels = options.channels,
         .device_uid = uid,
+        .allow_default_fallback = options.allow_default_fallback,
     };
 
     return .{
         .ptr = self,
-        .vtable = &.{ .start = start, .stop = stop, .destroy = destroy },
+        .vtable = &.{
+            .start = start,
+            .stop = stop,
+            .destroy = destroy,
+            .fell_back_to_default = fellBackToDefault,
+        },
     };
+}
+
+fn fellBackToDefault(ptr: *anyopaque) bool {
+    const self: *const CoreAudio = @ptrCast(@alignCast(ptr));
+    return self.fell_back_to_default;
 }
 
 fn start(ptr: *anyopaque) capture.Error!void {
     const self: *CoreAudio = @ptrCast(@alignCast(ptr));
     if (self.queue != null) return capture.Error.AlreadyRunning;
 
-    self.consecutive_zero_samples.store(0, .release);
+    self.fell_back_to_default = false;
 
     var format: c.AudioStreamBasicDescription = .{
         .mSampleRate = self.sample_rate,
@@ -196,18 +243,34 @@ fn start(ptr: *anyopaque) capture.Error!void {
             @intCast(uid.len),
             c.kCFStringEncodingUTF8,
             0,
-        ) orelse return capture.Error.DeviceNotFound;
-        defer c.CFRelease(uid_ref);
-
-        var property: c.CFStringRef = uid_ref;
-        // 'aqcd' is kAudioQueueProperty_CurrentDevice.
-        if (c.AudioQueueSetProperty(
-            queue,
-            comptime fourCC("aqcd"),
-            @sizeOf(c.CFStringRef),
-            @ptrCast(&property),
-        ) != c.noErr) {
-            return capture.Error.DeviceNotFound;
+        );
+        if (uid_ref) |ref| {
+            defer c.CFRelease(ref);
+            var property: c.CFStringRef = ref;
+            // 'aqcd' is kAudioQueueProperty_CurrentDevice.
+            const status = c.AudioQueueSetProperty(
+                queue,
+                comptime fourCC("aqcd"),
+                @sizeOf(c.CFStringRef),
+                @ptrCast(&property),
+            );
+            if (status != c.noErr) {
+                if (self.allow_default_fallback) {
+                    self.fell_back_to_default = true;
+                    std.log.warn(
+                        "AudioQueue rejected selected input UID (status {}); using system default",
+                        .{status},
+                    );
+                } else {
+                    return capture.Error.DeviceNotFound;
+                }
+            }
+        } else {
+            if (self.allow_default_fallback) {
+                self.fell_back_to_default = true;
+            } else {
+                return capture.Error.DeviceNotFound;
+            }
         }
     }
 
@@ -247,6 +310,31 @@ fn destroy(ptr: *anyopaque, allocator: std.mem.Allocator) void {
     allocator.destroy(self);
 }
 
+/// Downmix interleaved `channels`-channel frames into `out` without allocating,
+/// suitable for the real-time AudioQueue callback thread.
+fn downmixFramesToMono(interleaved: []const f32, channels: u16, out: []f32) void {
+    const frames = out.len;
+    std.debug.assert(channels > 0);
+    std.debug.assert(interleaved.len >= frames * @as(usize, channels));
+
+    if (channels == 1) {
+        @memcpy(out, interleaved[0..frames]);
+        return;
+    }
+    if (channels == 2) {
+        audio.simd.downmixStereo(interleaved[0 .. frames * 2], out);
+        return;
+    }
+    const ch: usize = channels;
+    const inv_ch: f32 = 1.0 / @as(f32, @floatFromInt(channels));
+    for (0..frames) |frame| {
+        var sum: f32 = 0;
+        const base = frame * ch;
+        for (0..ch) |c_idx| sum += interleaved[base + c_idx];
+        out[frame] = sum * inv_ch;
+    }
+}
+
 /// Runs on CoreAudio's audio thread. No allocation, no blocking: it writes into
 /// the ring (which drops rather than grows) and re-enqueues the buffer.
 fn inputCallback(
@@ -262,22 +350,24 @@ fn inputCallback(
     if (num_packets > 0) {
         if (buffer.*.mAudioData) |data| {
             const samples: [*]const f32 = @ptrCast(@alignCast(data));
-            const frames = num_packets;
-            const incoming = samples[0..frames];
+            const frames: usize = num_packets;
+            const channels: usize = self.channels;
+            const interleaved = samples[0 .. frames * channels];
 
-            // One pass for RMS and exact-zero detection, vectorized because this
-            // is the real-time thread running for every buffer the device hands
-            // us. Reuses the audio library rather than open-coding it.
-            const energy = audio.simd.energy(incoming);
-            const rms = @sqrt(energy.sum_of_squares / @as(f32, @floatFromInt(frames)));
-            self.level.store(@bitCast(rms), .release);
-            if (energy.all_zero) {
-                _ = self.consecutive_zero_samples.fetchAdd(frames, .monotonic);
+            if (channels == 1) {
+                self.ring.write(interleaved);
             } else {
-                self.consecutive_zero_samples.store(0, .release);
+                var mono_chunk: [512]f32 = undefined;
+                var offset: usize = 0;
+                while (offset < frames) {
+                    const n = @min(mono_chunk.len, frames - offset);
+                    const chunk_in = interleaved[offset * channels .. (offset + n) * channels];
+                    const chunk_out = mono_chunk[0..n];
+                    downmixFramesToMono(chunk_in, self.channels, chunk_out);
+                    self.ring.write(chunk_out);
+                    offset += n;
+                }
             }
-
-            self.ring.write(incoming);
         }
     }
 
@@ -285,11 +375,15 @@ fn inputCallback(
 }
 
 pub fn listDevices(allocator: std.mem.Allocator) capture.Error![]capture.Device {
-    // Real enumeration means the CoreAudio HAL — AudioObjectGetPropertyData over
-    // kAudioHardwarePropertyDevices — which src/audio/AudioDevice.zig already
-    // implements for the app. Porting it here is a separate piece of work; until
-    // then report the system default, which is what an unset device_id selects
-    // anyway, and let a caller pass a UID through Options.device_id.
+    if (comptime builtin.os.tag == .macos) {
+        if (listMacosInputDevices(allocator)) |devices| {
+            if (devices.len > 0) return devices;
+            allocator.free(devices);
+        } else |_| {}
+    }
+
+    // Fallback for iOS (no CoreAudio HAL) or headless macOS hosts with no audio
+    // devices attached: report the system default so unset device_id works.
     const devices = allocator.alloc(capture.Device, 1) catch return capture.Error.OutOfMemory;
     errdefer allocator.free(devices);
 
@@ -297,27 +391,185 @@ pub fn listDevices(allocator: std.mem.Allocator) capture.Error![]capture.Device 
     errdefer allocator.free(id);
     const name = allocator.dupe(u8, "System default input") catch return capture.Error.OutOfMemory;
 
-    devices[0] = .{ .id = id, .name = name, .is_default = true };
+    devices[0] = .{ .id = id, .name = name, .is_default = true, .kind = .unknown };
     return devices;
 }
 
-/// Trailing bit-exact-zero sample count, for stuck-microphone detection.
-pub fn consecutiveZeroSamples(backend_ptr: *anyopaque) usize {
-    const self: *CoreAudio = @ptrCast(@alignCast(backend_ptr));
-    return self.consecutive_zero_samples.load(.acquire);
+/// Best-effort probe of the macOS default input device (name, UID, transport
+/// kind). Returns null on iOS or when CoreAudio has no default input.
+pub fn detectDefaultInput(allocator: std.mem.Allocator) ?capture.Device {
+    if (comptime builtin.os.tag != .macos) return null;
+    const device_id = defaultInputDeviceId() catch return null;
+    const name = deviceName(allocator, device_id) catch return null;
+    errdefer allocator.free(name);
+    const id = deviceUid(allocator, device_id) catch return null;
+    return .{
+        .id = id,
+        .name = name,
+        .is_default = true,
+        .kind = transportKind(device_id),
+    };
 }
 
-/// RMS of the most recent buffer.
-pub fn currentLevel(backend_ptr: *anyopaque) f32 {
-    const self: *CoreAudio = @ptrCast(@alignCast(backend_ptr));
-    return @bitCast(self.level.load(.acquire));
+fn listMacosInputDevices(allocator: std.mem.Allocator) ![]capture.Device {
+    if (comptime builtin.os.tag != .macos) return error.UnsupportedPlatform;
+
+    const addr = hal.AudioObjectPropertyAddress{
+        .mSelector = comptime fourCC("dev#"),
+        .mScope = comptime fourCC("glob"),
+        .mElement = hal.kAudioObjectPropertyElementMain,
+    };
+    var size: hal.UInt32 = 0;
+    if (hal.AudioObjectGetPropertyDataSize(hal.kAudioObjectSystemObject, &addr, 0, null, &size) != 0) {
+        return error.DeviceEnumerationFailed;
+    }
+    const count = size / @sizeOf(hal.AudioObjectID);
+    const ids = try allocator.alloc(hal.AudioObjectID, count);
+    defer allocator.free(ids);
+    if (hal.AudioObjectGetPropertyData(hal.kAudioObjectSystemObject, &addr, 0, null, &size, ids.ptr) != 0) {
+        return error.DeviceEnumerationFailed;
+    }
+
+    const default_id: ?hal.AudioObjectID = defaultInputDeviceId() catch null;
+
+    var result = std.ArrayListUnmanaged(capture.Device).empty;
+    errdefer {
+        for (result.items) |device| device.deinit(allocator);
+        result.deinit(allocator);
+    }
+    for (ids) |device_id| {
+        if (!hasInputChannels(device_id)) continue;
+        const name = deviceName(allocator, device_id) catch continue;
+        const id = deviceUid(allocator, device_id) catch {
+            allocator.free(name);
+            continue;
+        };
+        result.append(allocator, .{
+            .id = id,
+            .name = name,
+            .is_default = if (default_id) |d| d == device_id else false,
+            .kind = transportKind(device_id),
+        }) catch {
+            allocator.free(name);
+            allocator.free(id);
+            return error.OutOfMemory;
+        };
+    }
+    return result.toOwnedSlice(allocator);
 }
 
-test "lists the default device" {
+fn hasInputChannels(device_id: hal.AudioObjectID) bool {
+    const addr = hal.AudioObjectPropertyAddress{
+        .mSelector = comptime fourCC("stm#"),
+        .mScope = comptime fourCC("inpt"),
+        .mElement = hal.kAudioObjectPropertyElementMain,
+    };
+    var size: hal.UInt32 = 0;
+    if (hal.AudioObjectGetPropertyDataSize(device_id, &addr, 0, null, &size) != 0) return false;
+    return size != 0;
+}
+
+fn defaultInputDeviceId() !hal.AudioObjectID {
+    const addr = hal.AudioObjectPropertyAddress{
+        .mSelector = comptime fourCC("dIn "),
+        .mScope = comptime fourCC("glob"),
+        .mElement = hal.kAudioObjectPropertyElementMain,
+    };
+    var device_id: hal.AudioObjectID = 0;
+    var size: hal.UInt32 = @sizeOf(hal.AudioObjectID);
+    const status = hal.AudioObjectGetPropertyData(
+        hal.kAudioObjectSystemObject,
+        &addr,
+        0,
+        null,
+        &size,
+        @ptrCast(&device_id),
+    );
+    if (status != 0 or device_id == 0) return error.NoDefaultInput;
+    return device_id;
+}
+
+fn deviceName(allocator: std.mem.Allocator, device_id: hal.AudioObjectID) ![]u8 {
+    return stringProperty(allocator, device_id, comptime fourCC("lnam"));
+}
+
+fn deviceUid(allocator: std.mem.Allocator, device_id: hal.AudioObjectID) ![]u8 {
+    return stringProperty(allocator, device_id, comptime fourCC("uid "));
+}
+
+fn stringProperty(allocator: std.mem.Allocator, device_id: hal.AudioObjectID, selector: u32) ![]u8 {
+    const addr = hal.AudioObjectPropertyAddress{
+        .mSelector = selector,
+        .mScope = comptime fourCC("glob"),
+        .mElement = hal.kAudioObjectPropertyElementMain,
+    };
+    var name_ref: c.CFStringRef = null;
+    var size: hal.UInt32 = @sizeOf(c.CFStringRef);
+    const status = hal.AudioObjectGetPropertyData(
+        device_id,
+        &addr,
+        0,
+        null,
+        &size,
+        @ptrCast(&name_ref),
+    );
+    if (status != 0 or name_ref == null) return error.NoStringProperty;
+    defer c.CFRelease(name_ref.?);
+
+    var buf: [256]u8 = undefined;
+    if (c.CFStringGetCString(name_ref, &buf, buf.len, c.kCFStringEncodingUTF8) == 0) {
+        return error.NameDecode;
+    }
+    const slice = std.mem.sliceTo(&buf, 0);
+    return allocator.dupe(u8, slice);
+}
+
+fn transportKind(device_id: hal.AudioObjectID) capture.DeviceKind {
+    const addr = hal.AudioObjectPropertyAddress{
+        .mSelector = comptime fourCC("tran"),
+        .mScope = comptime fourCC("glob"),
+        .mElement = hal.kAudioObjectPropertyElementMain,
+    };
+    var transport: hal.UInt32 = 0;
+    var size: hal.UInt32 = @sizeOf(hal.UInt32);
+    const status = hal.AudioObjectGetPropertyData(
+        device_id,
+        &addr,
+        0,
+        null,
+        &size,
+        @ptrCast(&transport),
+    );
+    if (status != 0) return .unknown;
+
+    return switch (transport) {
+        comptime fourCC("bltn") => .internal,
+        comptime fourCC("blue"), comptime fourCC("blea") => .bluetooth,
+        comptime fourCC("usb ") => .usb,
+        else => .unknown,
+    };
+}
+
+test "lists at least one input device" {
     const devices = try listDevices(std.testing.allocator);
     defer capture.freeDevices(std.testing.allocator, devices);
     try std.testing.expect(devices.len >= 1);
-    try std.testing.expect(devices[0].is_default);
+    for (devices) |device| {
+        try std.testing.expect(device.name.len > 0);
+    }
+}
+
+test "downmixFramesToMono handles stereo and multi-channel input" {
+    const stereo = [_]f32{ 1.0, 0.0, 0.5, 0.5, -1.0, 1.0 };
+    var mono: [3]f32 = undefined;
+    downmixFramesToMono(&stereo, 2, &mono);
+    try std.testing.expectEqualSlices(f32, &[_]f32{ 0.5, 0.5, 0.0 }, &mono);
+
+    const quad = [_]f32{ 0.2, 0.4, 0.6, 0.8, 1.0, 1.0, -1.0, -1.0 };
+    var mono2: [2]f32 = undefined;
+    downmixFramesToMono(&quad, 4, &mono2);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), mono2[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), mono2[1], 1e-6);
 }
 
 // Opening an AudioQueue is not tested: it needs a real device and, on macOS, a

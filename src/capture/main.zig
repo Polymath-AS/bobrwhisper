@@ -49,6 +49,9 @@ pub const Options = struct {
     buffer_ms: u32 = 5000,
     /// Backend-specific device identifier; null selects the default input.
     device_id: ?[]const u8 = null,
+    /// When true, a backend that cannot bind `device_id` falls back to the
+    /// system default input instead of failing with `DeviceNotFound`.
+    allow_default_fallback: bool = false,
 };
 
 /// A capture backend, behind a vtable so tests can substitute a fake and so a
@@ -61,6 +64,7 @@ pub const Backend = struct {
         start: *const fn (ptr: *anyopaque) Error!void,
         stop: *const fn (ptr: *anyopaque) void,
         destroy: *const fn (ptr: *anyopaque, allocator: std.mem.Allocator) void,
+        fell_back_to_default: ?*const fn (ptr: *anyopaque) bool = null,
     };
 };
 
@@ -156,9 +160,38 @@ pub const Stream = struct {
         return self.ring.droppedCount();
     }
 
+    /// RMS level of the most recently captured buffer, or 0 when stopped.
+    pub fn level(self: *Stream) f32 {
+        if (!self.running) return 0;
+        return self.ring.level();
+    }
+
+    /// Trailing count of bit-exact-zero samples delivered by the backend.
+    pub fn consecutiveZeroSamples(self: *Stream) usize {
+        return self.ring.consecutiveZeroSamples();
+    }
+
+    /// True when `allow_default_fallback` was enabled, the requested `device_id`
+    /// was rejected by the backend, and capture fell back to the default input.
+    pub fn didFallbackToDefault(self: *const Stream) bool {
+        return if (self.impl.vtable.fell_back_to_default) |f| f(self.impl.ptr) else false;
+    }
+
     fn ringCapacity(options: Options) usize {
         const per_ms = @as(usize, options.sample_rate) / 1000;
         return @max(1024, per_ms * @max(1, options.buffer_ms));
+    }
+};
+
+/// Coarse hardware transport classification for input devices.
+pub const DeviceKind = enum {
+    internal,
+    bluetooth,
+    usb,
+    unknown,
+
+    pub fn fromString(s: []const u8) ?DeviceKind {
+        return std.meta.stringToEnum(DeviceKind, s);
     }
 };
 
@@ -169,11 +202,42 @@ pub fn listDevices(allocator: std.mem.Allocator) Error![]Device {
 }
 
 pub fn freeDevices(allocator: std.mem.Allocator, devices: []Device) void {
-    for (devices) |device| {
-        allocator.free(device.id);
-        allocator.free(device.name);
-    }
+    for (devices) |device| device.deinit(allocator);
     allocator.free(devices);
+}
+
+/// Best-effort probe of the system default input device. Returns null when the
+/// host does not expose device metadata or has no default input.
+pub fn detectDefaultInput(allocator: std.mem.Allocator) ?Device {
+    if (@hasDecl(backend, "detectDefaultInput")) {
+        return backend.detectDefaultInput(allocator);
+    }
+    return null;
+}
+
+/// Resolve an app-selected input device by ID without changing the system
+/// default. A null or empty ID follows the current system default.
+pub fn detectInput(allocator: std.mem.Allocator, selected_id: ?[]const u8) ?Device {
+    const id = selected_id orelse return detectDefaultInput(allocator);
+    if (id.len == 0) return detectDefaultInput(allocator);
+
+    const devices = listDevices(allocator) catch return null;
+    defer freeDevices(allocator, devices);
+    for (devices) |device| {
+        if (!std.mem.eql(u8, device.id, id)) continue;
+        const id_copy = allocator.dupe(u8, device.id) catch return null;
+        const name_copy = allocator.dupe(u8, device.name) catch {
+            allocator.free(id_copy);
+            return null;
+        };
+        return .{
+            .id = id_copy,
+            .name = name_copy,
+            .is_default = device.is_default,
+            .kind = device.kind,
+        };
+    }
+    return null;
 }
 
 pub const Device = struct {
@@ -181,6 +245,12 @@ pub const Device = struct {
     id: []const u8,
     name: []const u8,
     is_default: bool,
+    kind: DeviceKind = .unknown,
+
+    pub fn deinit(self: Device, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.name);
+    }
 };
 
 test {
@@ -306,4 +376,12 @@ test "a slow consumer loses old audio and can tell" {
     for (0..4) |_| try stream.impl.vtable.start(stream.impl.ptr);
     try std.testing.expect(stream.dropped() > 0);
     try std.testing.expectEqual(@as(usize, 1024), stream.available());
+}
+
+test "DeviceKind.fromString round-trip" {
+    try std.testing.expectEqual(DeviceKind.internal, DeviceKind.fromString("internal").?);
+    try std.testing.expectEqual(DeviceKind.bluetooth, DeviceKind.fromString("bluetooth").?);
+    try std.testing.expectEqual(DeviceKind.usb, DeviceKind.fromString("usb").?);
+    try std.testing.expectEqual(DeviceKind.unknown, DeviceKind.fromString("unknown").?);
+    try std.testing.expectEqual(@as(?DeviceKind, null), DeviceKind.fromString("nope"));
 }

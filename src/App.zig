@@ -1,12 +1,14 @@
-//! Main application state
+//! Main application state and recording-session orchestrator.
 
 const std = @import("std");
 const compat = @import("compat.zig");
-const builtin = @import("builtin");
 const asr = @import("asr");
+const audio_lib = @import("audio");
+const capture = @import("capture");
 const c_api = @import("c_api.zig");
-const AudioCapture = @import("audio/AudioCapture.zig");
-const AudioDevice = @import("audio/AudioDevice.zig");
+const Recorder = @import("Recorder.zig");
+const LlmFormatter = @import("LlmFormatter.zig");
+const TextStitch = @import("TextStitch.zig");
 const SettingsStore = @import("SettingsStore.zig");
 const LogStore = @import("LogStore.zig");
 const DictionaryStore = @import("DictionaryStore.zig");
@@ -15,8 +17,6 @@ const TranscriptSession = @import("TranscriptSession.zig");
 const ContextPack = @import("ContextPack.zig");
 const Postprocess = @import("Postprocess.zig");
 
-const has_llm = builtin.os.tag == .macos;
-const LlamaClient = if (has_llm) @import("llm/LlamaClient.zig") else void;
 const RuntimeAdapter = asr.RuntimeAdapter;
 const RuntimeLoadConfig = asr.RuntimeLoadConfig;
 
@@ -55,9 +55,17 @@ const bluetooth_vad_tuning: VadTuning = .{
 
 const PreparedSegment = struct {
     samples: []const f32,
-    bounds: AudioCapture.TrimBounds,
+    bounds: audio_lib.TrimBounds,
+    gain: f32,
     threshold: f32,
     noise_floor: f32,
+};
+
+const SessionFinalizeOptions = struct {
+    language: []const u8,
+    tone: c_api.Tone,
+    mode: Postprocess.Mode,
+    whisper_mode: bool,
 };
 
 const ClauseCleanupTask = struct {
@@ -89,28 +97,16 @@ const SpinMutex = struct {
     }
 };
 
-const llm_model_candidates = [_][]const u8{
-    "qwen2.5-0.5b-instruct-q4_k_m.gguf",
-    "llama-3.2-1b-q4_k_m.gguf",
-    "llama-3.2-3b-q4_k_m.gguf",
-    "qwen2.5-0.5b-q4_k_m.gguf",
-    "qwen2.5-1.5b-instruct-q4_k_m.gguf",
-    "qwen2.5-1.5b-q4_k_m.gguf",
-    "llama-3.2-1b-q4.gguf",
-};
-
 allocator: std.mem.Allocator,
 config: c_api.RuntimeConfig,
 status: c_api.Status,
 
 transcriber: ?RuntimeAdapter,
 live_transcriber: ?RuntimeAdapter,
-audio: ?AudioCapture,
-llama: if (has_llm) ?LlamaClient else void,
-llm_model_path_override: ?[]u8 = null,
+recorder: ?Recorder,
+llm: LlmFormatter,
 log_store: LogStore,
 dictionary: DictionaryStore,
-custom_prompt: ?[]u8 = null,
 loaded_model_id: ?[:0]const u8 = null,
 selected_input_device: ?[]u8 = null,
 current_session: ?TranscriptSession = null,
@@ -121,7 +117,7 @@ session_whisper_mode: bool = false,
 
 // Live transcription state
 live_thread: ?std.Thread = null,
-live_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+live_stop: std.atomic.Value(bool) = .init(false),
 last_transcribed_len: usize = 0,
 frozen_transcript: std.ArrayListUnmanaged(u8) = .empty,
 frozen_sample_count: usize = 0,
@@ -130,28 +126,20 @@ last_clause_cleanup_input: std.ArrayListUnmanaged(u8) = .empty,
 cached_clause_source: std.ArrayListUnmanaged(u8) = .empty,
 cached_clause_result: std.ArrayListUnmanaged(u8) = .empty,
 clause_cleanup_thread: ?std.Thread = null,
-clause_cleanup_done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+clause_cleanup_done: std.atomic.Value(bool) = .init(false),
 clause_cleanup_mutex: SpinMutex = .{},
 clause_cleanup_result: ?ClauseCleanupResult = null,
-// Stuck-mic warning latch: ensures the user is told once per recording session
-// when CoreAudio has been delivering bit-exact-zero audio for > 5 s. Reset on
-// every fresh start of recording or live transcription.
+
+// Stuck-mic warning latch: resets on every recording start.
 stuck_mic_warned: bool = false,
-// Bluetooth-mic warning latch: ensures the user is told at most once per
-// process lifetime that the current input device is a Bluetooth mic
-// (typically AirPods), which adds latency and degrades accuracy versus the
-// built-in mic.
+// Bluetooth-mic warning latch: fires at most once per process lifetime.
 bluetooth_mic_warned: bool = false,
 
-/// Number of consecutive zero samples that triggers the stuck-mic warning.
-/// 5 s at 16 kHz.
+/// 5 seconds of consecutive bit-exact zero samples at 16 kHz.
 const stuck_mic_threshold_samples: usize = 16000 * 5;
 
 pub fn init(allocator: std.mem.Allocator, config: c_api.RuntimeConfig) !App {
     const log_store = try LogStore.init(allocator, config.getModelsDir());
-    // Best-effort load: missing dictionary.txt is normal and yields an empty
-    // store. We rebuild from disk on every recording start so users can edit
-    // the file between sessions without restarting the app.
     const dictionary = try DictionaryStore.loadFromModelsDir(allocator, config.getModelsDir());
     return .{
         .allocator = allocator,
@@ -159,8 +147,8 @@ pub fn init(allocator: std.mem.Allocator, config: c_api.RuntimeConfig) !App {
         .status = .idle,
         .transcriber = null,
         .live_transcriber = null,
-        .audio = null,
-        .llama = if (has_llm) null else {},
+        .recorder = null,
+        .llm = LlmFormatter.init(allocator),
         .log_store = log_store,
         .dictionary = dictionary,
     };
@@ -181,13 +169,9 @@ pub fn deinit(self: *App) void {
     if (self.session_language) |language| self.allocator.free(language);
     if (self.transcriber) |*t| t.deinit();
     if (self.live_transcriber) |*t| t.deinit();
-    if (self.audio) |*a| a.deinit();
+    if (self.recorder) |*r| r.deinit();
     if (self.selected_input_device) |device_id| self.allocator.free(device_id);
-    if (has_llm) {
-        if (self.llama) |*l| l.deinit();
-    }
-    if (self.llm_model_path_override) |path| self.allocator.free(path);
-    if (self.custom_prompt) |cp| self.allocator.free(cp);
+    self.llm.deinit();
     if (self.loaded_model_id) |id| self.allocator.free(id);
     self.dictionary.deinit();
     self.log_store.deinit();
@@ -209,13 +193,6 @@ fn getModelPathForDescriptor(
     };
 }
 
-fn pathExists(path: []const u8) bool {
-    compat.accessAbsolute(path) catch {
-        return false;
-    };
-    return true;
-}
-
 fn vadTuningForWhisperMode(enabled: bool) VadTuning {
     return if (enabled) whisper_vad_tuning else default_vad_tuning;
 }
@@ -234,186 +211,21 @@ fn makeLoadConfig(model_path: []const u8, n_threads: u32, vad_path: ?[]const u8,
     };
 }
 
-fn prepareSegment(samples: []const f32) PreparedSegment {
+fn prepareSegment(samples: []f32, normalize: bool) PreparedSegment {
     std.debug.assert(samples.len > 0);
-    const noise_floor = AudioCapture.computeNoiseFloor(samples);
-    const threshold = @max(noise_floor * 3.0, 0.0005);
-    const bounds = AudioCapture.trimSilenceBounds(samples, threshold);
-    const trimmed = samples[bounds.start..bounds.end];
+    const prepared = audio_lib.prepareForAsr(samples, .{ .normalize = normalize });
     return .{
-        .samples = if (trimmed.len > 0) trimmed else samples,
-        .bounds = bounds,
-        .threshold = threshold,
-        .noise_floor = noise_floor,
+        .samples = if (prepared.samples.len > 0) prepared.samples else samples,
+        .bounds = prepared.bounds,
+        .gain = prepared.gain,
+        .threshold = prepared.threshold,
+        .noise_floor = prepared.noise_floor,
     };
 }
 
-fn appendDeduplicated(buffer: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, next_raw: []const u8) !void {
-    const next = std.mem.trim(u8, next_raw, " \t\r\n");
-    if (next.len == 0) return;
-    if (buffer.items.len == 0) {
-        try buffer.appendSlice(allocator, next);
-        return;
-    }
-
-    // Compare word spans rather than byte windows. A byte window aligns
-    // " bar" against "bar " and therefore misses the normal Whisper overlap.
-    const WordSpan = struct { start: usize, end: usize };
-    var suffix_words: [16]WordSpan = undefined;
-    var suffix_count: usize = 0;
-    var cursor = buffer.items.len;
-    while (cursor > 0 and suffix_count < suffix_words.len) {
-        while (cursor > 0 and std.ascii.isWhitespace(buffer.items[cursor - 1])) cursor -= 1;
-        if (cursor == 0) break;
-        const end = cursor;
-        while (cursor > 0 and !std.ascii.isWhitespace(buffer.items[cursor - 1])) cursor -= 1;
-        suffix_words[suffix_count] = .{ .start = cursor, .end = end };
-        suffix_count += 1;
-    }
-
-    var prefix_words: [16]WordSpan = undefined;
-    var prefix_count: usize = 0;
-    cursor = 0;
-    while (cursor < next.len and prefix_count < prefix_words.len) {
-        while (cursor < next.len and std.ascii.isWhitespace(next[cursor])) cursor += 1;
-        if (cursor == next.len) break;
-        const start = cursor;
-        while (cursor < next.len and !std.ascii.isWhitespace(next[cursor])) cursor += 1;
-        prefix_words[prefix_count] = .{ .start = start, .end = cursor };
-        prefix_count += 1;
-    }
-
-    var best_words: usize = 0;
-    const max_words = @min(suffix_count, prefix_count);
-    var count: usize = 1;
-    while (count <= max_words) : (count += 1) {
-        var matches = true;
-        for (0..count) |word_index| {
-            const suffix = suffix_words[count - word_index - 1];
-            const prefix = prefix_words[word_index];
-            if (!wordsEqual(
-                buffer.items[suffix.start..suffix.end],
-                next[prefix.start..prefix.end],
-            )) {
-                matches = false;
-                break;
-            }
-        }
-        if (matches) best_words = count;
-    }
-
-    var append_start: usize = 0;
-    if (best_words != 0) {
-        append_start = prefix_words[best_words - 1].end;
-        while (append_start < next.len and std.ascii.isWhitespace(next[append_start])) append_start += 1;
-    }
-    if (append_start == next.len) return;
-    if (buffer.items[buffer.items.len - 1] != ' ') try buffer.append(allocator, ' ');
-    try buffer.appendSlice(allocator, next[append_start..]);
-}
-
-fn wordsEqual(left_raw: []const u8, right_raw: []const u8) bool {
-    const punctuation = ",.;:!?()[]{}<>\"'`—";
-    const left = std.mem.trim(u8, left_raw, punctuation);
-    const right = std.mem.trim(u8, right_raw, punctuation);
-    return left.len != 0 and std.ascii.eqlIgnoreCase(left, right);
-}
-
-test "overlap stitching deduplicates word suffixes with punctuation changes" {
-    var text: std.ArrayListUnmanaged(u8) = .empty;
-    defer text.deinit(std.testing.allocator);
-    try text.appendSlice(std.testing.allocator, "Please schedule the meeting for Friday.");
-    try appendDeduplicated(&text, std.testing.allocator, "for Friday, at noon");
-    try std.testing.expectEqualStrings(
-        "Please schedule the meeting for Friday. at noon",
-        text.items,
-    );
-}
-
-fn resolveLlmModelPath(self: *App, path_buf: *[std.fs.max_path_bytes]u8, report_errors: bool) ![]const u8 {
-    std.debug.assert(has_llm);
-
-    const configured_path = self.llm_model_path_override orelse self.config.getLlmModelPath();
-    if (std.fs.path.isAbsolute(configured_path) and pathExists(configured_path)) {
-        return configured_path;
-    }
-    if (std.mem.startsWith(u8, configured_path, "~/")) {
-        if (compat.getenv("HOME")) |home| {
-            const expanded = std.fmt.bufPrint(path_buf, "{s}/{s}", .{ home, configured_path[2..] }) catch {
-                if (report_errors) self.notifyError("LLM model path too long.");
-                return error.PathTooLong;
-            };
-            if (pathExists(expanded)) return expanded;
-        }
-    }
-
-    const models_dir = self.config.getModelsDir();
-    if (!std.fs.path.isAbsolute(models_dir)) {
-        std.log.err("Models directory is not absolute: {s}", .{models_dir});
-        if (report_errors) self.notifyError("Models directory path is invalid.");
-        return error.InvalidModelsDirectoryPath;
-    }
-
-    for (llm_model_candidates) |filename| {
-        const candidate_path = std.fmt.bufPrint(path_buf, "{s}/{s}", .{ models_dir, filename }) catch {
-            if (report_errors) self.notifyError("LLM model path too long.");
-            return error.PathTooLong;
-        };
-        if (pathExists(candidate_path)) {
-            std.log.info("Using LLM model: {s}", .{candidate_path});
-            return candidate_path;
-        }
-    }
-
-    if (report_errors) {
-        if (std.fs.path.isAbsolute(configured_path) or std.mem.startsWith(u8, configured_path, "~/")) {
-            std.log.warn("Configured LLM model not found: {s}", .{configured_path});
-        } else {
-            std.log.warn("Configured LLM model path is not absolute: {s}", .{configured_path});
-        }
-    }
-    if (report_errors) self.notifyError("LLM model not found. Download a llama or qwen GGUF model.");
-    return error.ModelNotFound;
-}
-
-/// Select the local GGUF used for subsequent cleanup. The path is copied so
-/// platform adapters may release their temporary C string after this call.
-/// Replacing a loaded model is only permitted between recording sessions.
 pub fn setLlmModelPath(self: *App, model_path: []const u8) !void {
     if (self.current_session != null or self.live_thread != null) return error.Busy;
-    if (!std.fs.path.isAbsolute(model_path) or !pathExists(model_path)) return error.ModelNotFound;
-
-    const owned_path = try self.allocator.dupe(u8, model_path);
-    errdefer self.allocator.free(owned_path);
-
-    if (has_llm) {
-        if (self.llama) |*llama| llama.deinit();
-        self.llama = null;
-    }
-    if (self.llm_model_path_override) |old_path| self.allocator.free(old_path);
-    self.llm_model_path_override = owned_path;
-    std.log.info("Selected LLM model: {s}", .{model_path});
-}
-
-fn ensureLlamaLoaded(self: *App, report_errors: bool) !void {
-    if (!has_llm or self.llama != null) {
-        return;
-    }
-
-    var llm_model_path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const llm_model_path = try self.resolveLlmModelPath(&llm_model_path_buf, report_errors);
-
-    self.llama = LlamaClient.init(self.allocator, .{
-        .model_path = llm_model_path,
-        .n_ctx = 512,
-        .n_threads = 4,
-    }) catch |err| {
-        std.log.err("Failed to load LLM model ({s}): {}", .{ llm_model_path, err });
-        if (report_errors) self.notifyError("Failed to load LLM model.");
-        return err;
-    };
-
-    std.log.info("LLM model loaded: {s}", .{llm_model_path});
+    try self.llm.setModelPath(model_path);
 }
 
 pub fn loadModelByID(self: *App, model_id: []const u8) !void {
@@ -474,10 +286,6 @@ pub fn loadModelByID(self: *App, model_id: []const u8) !void {
     self.setStatus(.idle);
 }
 
-pub fn loadModel(self: *App, size: c_api.ModelSize) !void {
-    return self.loadModelByID(size.toModelID());
-}
-
 pub fn unloadModel(self: *App) void {
     if (self.live_transcriber) |*t| {
         t.deinit();
@@ -493,24 +301,14 @@ pub fn unloadModel(self: *App) void {
     }
 }
 
-pub fn isModelLoaded(self: *App) bool {
-    return self.transcriber != null;
-}
-
 pub fn modelExistsByID(self: *App, model_id: []const u8) bool {
     const descriptor = resolveModelDescriptorByID(model_id) catch return false;
 
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const model_path = self.getModelPathForDescriptor(descriptor, &path_buf) catch return false;
 
-    compat.accessAbsolute(model_path) catch {
-        return false;
-    };
+    compat.accessAbsolute(model_path) catch return false;
     return true;
-}
-
-pub fn modelExists(self: *App, size: c_api.ModelSize) bool {
-    return self.modelExistsByID(size.toModelID());
 }
 
 pub fn getModelPathByID(self: *App, model_id: []const u8) !c_api.String {
@@ -519,43 +317,33 @@ pub fn getModelPathByID(self: *App, model_id: []const u8) !c_api.String {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const model_path = try self.getModelPathForDescriptor(descriptor, &path_buf);
 
-    const duped = try self.allocator.dupeZ(u8, model_path);
+    const duped = try self.allocator.dupe(u8, model_path);
     return c_api.String.fromSlice(duped);
 }
 
-pub fn getModelPath(self: *App, size: c_api.ModelSize) !c_api.String {
-    return self.getModelPathByID(size.toModelID());
-}
-
 pub fn inputDeviceCount(self: *App) usize {
-    const devices = AudioDevice.listInputDevices(self.allocator) catch return 0;
-    AudioDevice.freeList(self.allocator, devices);
+    const devices = capture.listDevices(self.allocator) catch return 0;
+    capture.freeDevices(self.allocator, devices);
     return devices.len;
 }
 
-pub fn inputDeviceAt(self: *App, index: usize) ?AudioDevice.Info {
-    const devices = AudioDevice.listInputDevices(self.allocator) catch return null;
-    if (index >= devices.len) {
-        AudioDevice.freeList(self.allocator, devices);
-        return null;
-    }
+pub fn inputDeviceAt(self: *App, index: usize) ?capture.Device {
+    const devices = capture.listDevices(self.allocator) catch return null;
+    defer capture.freeDevices(self.allocator, devices);
+    if (index >= devices.len) return null;
+
     const selected = devices[index];
-    const name = self.allocator.dupe(u8, selected.name) catch {
-        AudioDevice.freeList(self.allocator, devices);
-        return null;
-    };
+    const name = self.allocator.dupe(u8, selected.name) catch return null;
     const id = self.allocator.dupe(u8, selected.id) catch {
         self.allocator.free(name);
-        AudioDevice.freeList(self.allocator, devices);
         return null;
     };
-    const copy = AudioDevice.Info{
+    return .{
         .name = name,
         .id = id,
+        .is_default = selected.is_default,
         .kind = selected.kind,
     };
-    AudioDevice.freeList(self.allocator, devices);
-    return copy;
 }
 
 pub fn setInputDevice(self: *App, device_id: []const u8) !void {
@@ -566,31 +354,18 @@ pub fn setInputDevice(self: *App, device_id: []const u8) !void {
         try self.allocator.dupe(u8, device_id);
     if (self.selected_input_device) |old| self.allocator.free(old);
     self.selected_input_device = copy;
-    if (self.audio) |*audio| {
-        audio.device_uid = self.selected_input_device;
-        audio.device_name = self.selected_input_device;
+    if (self.recorder) |*rec| {
+        rec.device_id = self.selected_input_device;
     }
-}
-
-pub fn startRecording(self: *App) !void {
-    if (self.audio == null) {
-        self.audio = try AudioCapture.initWithConfig(self.allocator, .{
-            .device_uid = self.selected_input_device,
-            .device_name = self.selected_input_device,
-        });
-    }
-
-    self.stuck_mic_warned = false;
-    self.checkInputDevice();
-    self.refreshDictionaryPrompt(null);
-    try self.audio.?.start();
-    self.reportInputFallback();
-    self.setStatus(.recording);
 }
 
 pub fn startRecordingSession(self: *App, options: c_api.RecordingOptions) !u64 {
     if (self.current_session != null or self.live_thread != null) return error.RecordingInProgress;
-    if (self.audio) |*audio| if (audio.isRecording()) return error.RecordingInProgress;
+    if (self.recorder) |*rec| if (rec.isRecording()) return error.RecordingInProgress;
+    if (self.transcriber == null) {
+        self.notifyError("No model loaded");
+        return error.ModelNotLoaded;
+    }
 
     const context_value = options.context orelse &c_api.RecordingContext{
         .bundle_id = null,
@@ -610,6 +385,7 @@ pub fn startRecordingSession(self: *App, options: c_api.RecordingOptions) !u64 {
     const id = self.next_session_id;
     self.next_session_id +%= 1;
     if (self.next_session_id == 0) self.next_session_id = 1;
+
     self.current_session = try TranscriptSession.init(
         self.allocator,
         id,
@@ -628,30 +404,24 @@ pub fn startRecordingSession(self: *App, options: c_api.RecordingOptions) !u64 {
     self.session_tone = options.tone;
     self.session_whisper_mode = options.whisper_mode;
 
-    self.startRecordingWithLiveTranscription(options.getLanguage()) catch |err| {
-        if (self.audio) |*audio| audio.stop();
+    self.startLiveCapture(options.getLanguage()) catch |err| {
+        if (self.recorder) |*rec| rec.stop();
         self.setStatus(.idle);
         return err;
     };
     return id;
 }
 
-pub fn startRecordingWithLiveTranscription(self: *App, language: []const u8) !void {
-    if (self.live_thread != null) return error.RecordingInProgress;
-    if (self.audio) |*audio| if (audio.isRecording()) return error.RecordingInProgress;
-    if (self.transcriber == null) {
-        self.notifyError("No model loaded");
-        return error.ModelNotLoaded;
-    }
-
-    if (self.audio == null) {
-        self.audio = try AudioCapture.initWithConfig(self.allocator, .{
-            .device_uid = self.selected_input_device,
-            .device_name = self.selected_input_device,
+fn startLiveCapture(self: *App, language: []const u8) !void {
+    if (self.recorder == null) {
+        self.recorder = try Recorder.initWithConfig(self.allocator, .{
+            .device_id = self.selected_input_device,
+            .allow_default_fallback = true,
         });
+    } else {
+        self.recorder.?.device_id = self.selected_input_device;
     }
 
-    // Reset state
     self.last_transcribed_len = 0;
     self.frozen_transcript.clearRetainingCapacity();
     self.frozen_sample_count = 0;
@@ -665,20 +435,20 @@ pub fn startRecordingWithLiveTranscription(self: *App, language: []const u8) !vo
     self.checkInputDevice();
     const context = if (self.current_session) |*session| &session.context else null;
     self.refreshDictionaryPrompt(context);
-    try self.audio.?.start();
+    try self.recorder.?.start();
     self.reportInputFallback();
     self.setStatus(.recording);
 
-    // Store language for the thread
     const lang_copy = try self.allocator.dupeZ(u8, language);
-
-    // Start live transcription thread
-    self.live_thread = try std.Thread.spawn(.{}, liveTranscriptionLoop, .{ self, lang_copy });
+    self.live_thread = std.Thread.spawn(.{}, liveTranscriptionLoop, .{ self, lang_copy }) catch |err| {
+        self.allocator.free(lang_copy);
+        return err;
+    };
 }
 
 fn reportInputFallback(self: *App) void {
-    const audio = if (self.audio) |*value| value else return;
-    if (!audio.didFallbackToDefaultDevice()) return;
+    const rec = if (self.recorder) |*value| value else return;
+    if (!rec.didFallbackToDefaultDevice()) return;
     self.notifyWarning("Selected microphone was unavailable. Using the system default input.");
 }
 
@@ -696,7 +466,7 @@ fn endsAtClauseBoundary(text: []const u8) bool {
 }
 
 fn scheduleClauseCleanup(self: *App, repeated_hypothesis: bool) void {
-    if (!has_llm or self.clause_cleanup_thread != null) return;
+    if (!LlmFormatter.has_llm or self.clause_cleanup_thread != null) return;
     const session = if (self.current_session) |*value| value else return;
     if (session.lifecycle != .capturing or session.mode == .literal) return;
 
@@ -707,8 +477,12 @@ fn scheduleClauseCleanup(self: *App, repeated_hypothesis: bool) void {
     if (!repeated_hypothesis and !endsAtClauseBoundary(source.items)) return;
     if (source.items.len == 0 or std.mem.eql(u8, source.items, self.last_clause_cleanup_input.items)) return;
 
-    const tail_start = boundedTailStart(source.items, 24);
-    const prompt = self.buildContextualFormattingPrompt(source.items[tail_start..], self.session_tone) catch return;
+    const tail_start = LlmFormatter.boundedTailStart(source.items, 24);
+    const prompt = self.llm.buildContextualPrompt(
+        &session.context,
+        source.items[tail_start..],
+        self.session_tone.toPromptSuffix(),
+    ) catch return;
     const owned_source = source.toOwnedSlice(self.allocator) catch {
         self.allocator.free(prompt);
         return;
@@ -752,18 +526,15 @@ fn clauseCleanupWorker(task: *ClauseCleanupTask) void {
     defer self.allocator.free(task.source_text);
     defer self.allocator.destroy(task);
 
-    self.ensureLlamaLoaded(false) catch |err| {
-        std.log.info("Clause cleanup fallback: LLM unavailable ({})", .{err});
-        return;
-    };
-
     const started = compat.nanoTimestamp();
-    const formatted = self.llama.?.generateWithin(
+    const formatted = self.llm.generateWithin(
+        self.config.getModelsDir(),
+        self.config.getLlmModelPath(),
         task.prompt,
         256,
         Postprocess.clause_llm_deadline_ms,
     ) catch |err| {
-        std.log.info("Clause cleanup fallback: generation failed ({})", .{err});
+        std.log.info("Clause cleanup fallback: {}", .{err});
         return;
     };
     defer self.allocator.free(formatted);
@@ -771,7 +542,12 @@ fn clauseCleanupWorker(task: *ClauseCleanupTask) void {
     const elapsed_ms = @divTrunc(compat.nanoTimestamp() - started, std.time.ns_per_ms);
     const input_tail = task.source_text[task.tail_start..];
     const output_is_valid = Postprocess.validateLlmOutputForMode(input_tail, formatted, task.mode);
-    const outcome = Postprocess.evaluateLlm(elapsed_ms, true, output_is_valid);
+    const outcome = Postprocess.evaluateLlmWithDeadline(
+        elapsed_ms,
+        Postprocess.clause_llm_deadline_ms,
+        true,
+        output_is_valid,
+    );
     if (outcome != .accepted) {
         std.log.info("Clause cleanup: outcome={s}, latency_ms={d}", .{ @tagName(outcome), elapsed_ms });
         return;
@@ -842,9 +618,9 @@ fn liveTranscriptionLoop(self: *App, language: [:0]const u8) void {
     defer self.allocator.free(language);
 
     const interval_ms: u64 = 200;
-    const min_new_samples: usize = 8000; // At least 0.5s of new audio (16kHz)
+    const min_new_samples: usize = 8000; // 0.5s at 16 kHz
     const chunk_duration: usize = 16000 * 5; // 5s per chunk
-    const overlap: usize = 16000 / 2; // retain 500 ms across frozen boundaries
+    const overlap: usize = 16000 / 2; // 500 ms overlap across frozen boundaries
     const chunk_advance = chunk_duration - overlap;
 
     while (!self.live_stop.load(.seq_cst)) {
@@ -854,21 +630,19 @@ fn liveTranscriptionLoop(self: *App, language: [:0]const u8) void {
 
         if (self.live_stop.load(.seq_cst)) break;
 
-        const audio: *AudioCapture = if (self.audio) |*a| a else continue;
+        const rec: *Recorder = if (self.recorder) |*r| r else continue;
 
-        self.checkStuckMic(audio);
+        self.checkStuckMic(rec);
 
-        const total_samples = audio.getSampleCount();
+        const total_samples = rec.getSampleCount();
         if (total_samples < self.last_transcribed_len + min_new_samples) continue;
 
-        // Only copy unfrozen audio instead of the entire buffer
-        const result = audio.copySamplesFrom(self.allocator, self.frozen_sample_count) catch continue;
+        const result = rec.copySamplesFrom(self.allocator, self.frozen_sample_count) catch continue;
         defer self.allocator.free(result.samples);
         const tail_samples = result.samples;
 
         var transcriber = if (self.transcriber) |*loaded_transcriber| loaded_transcriber else continue;
 
-        // Finalize completed chunks: transcribe each once, freeze text
         var local_offset: usize = 0;
         while (tail_samples.len - local_offset > chunk_duration) {
             const chunk_end = local_offset + chunk_duration;
@@ -881,14 +655,13 @@ fn liveTranscriptionLoop(self: *App, language: [:0]const u8) void {
             };
             defer self.allocator.free(chunk_text);
 
-            appendDeduplicated(&self.frozen_transcript, self.allocator, chunk_text) catch break;
+            TextStitch.appendDeduplicated(&self.frozen_transcript, self.allocator, chunk_text) catch break;
             local_offset += chunk_advance;
             self.frozen_sample_count += chunk_advance;
         }
 
         self.last_transcribed_len = result.total;
 
-        // Transcribe only the trailing unfrozen audio with live-optimized params
         const tail = tail_samples[local_offset..];
         if (tail.len == 0) {
             if (self.frozen_transcript.items.len > 0) {
@@ -908,12 +681,10 @@ fn liveTranscriptionLoop(self: *App, language: [:0]const u8) void {
         };
         defer self.allocator.free(tail_text);
 
-        // Build a temporary projection so the retained audio overlap is
-        // reconciled without mutating the append-only frozen transcript.
         var combined: std.ArrayListUnmanaged(u8) = .empty;
         defer combined.deinit(self.allocator);
         combined.appendSlice(self.allocator, self.frozen_transcript.items) catch continue;
-        appendDeduplicated(&combined, self.allocator, tail_text) catch continue;
+        TextStitch.appendDeduplicated(&combined, self.allocator, tail_text) catch continue;
         const repeated = self.rememberLiveHypothesis(combined.items) catch false;
         self.notifyTranscript(combined.items, false) catch |err| {
             std.log.warn("Transcript update failed: {}", .{err});
@@ -922,7 +693,7 @@ fn liveTranscriptionLoop(self: *App, language: [:0]const u8) void {
     }
 }
 
-pub fn stopLiveTranscription(self: *App) void {
+fn stopLiveTranscription(self: *App) void {
     self.live_stop.store(true, .seq_cst);
     if (self.live_thread) |thread| {
         thread.join();
@@ -931,54 +702,28 @@ pub fn stopLiveTranscription(self: *App) void {
     self.finishClauseCleanup(true);
 }
 
-pub fn stopRecording(self: *App) void {
-    if (self.audio) |*a| {
-        a.stop();
-    }
-    self.setStatus(.idle);
-}
-
-pub fn stopRecordingAndTranscribe(self: *App, options: c_api.TranscribeOptions) !void {
-    // Stop live transcription first
-    self.stopLiveTranscription();
-
-    if (self.audio) |*a| {
-        a.stop();
-    }
-
-    // Reuse frozen transcript: only re-transcribe the unfrozen tail with full-quality params
-    const has_frozen = self.frozen_transcript.items.len > 0;
-    if (has_frozen) {
-        try self.transcribeTail(options);
-    } else {
-        try self.transcribe(options);
-    }
-}
-
 pub fn stopRecordingSession(self: *App, session_id: u64) !void {
     const session = if (self.current_session) |*value| value else return error.NoActiveSession;
     if (session.id != session_id or !session.isActive()) return error.StaleSession;
-    const options: c_api.TranscribeOptions = .{
-        .language = if (self.session_language) |language| language.ptr else null,
+    const options: SessionFinalizeOptions = .{
+        .language = if (self.session_language) |language| language else "en",
         .tone = self.session_tone,
-        .remove_filler_words = session.mode != .literal,
-        .auto_punctuate = session.mode != .literal,
-        .use_llm_formatting = session.mode != .literal,
+        .mode = session.mode,
         .whisper_mode = self.session_whisper_mode,
     };
 
-    // Join every producer before changing the session lifecycle. This avoids
-    // racing the live and clause-cleanup workers against `beginDraining`.
+    // Join every producer before transitioning lifecycle so live/clause workers
+    // cannot race with `beginDraining`.
     self.stopLiveTranscription();
     const draining_session = if (self.current_session) |*value| value else return error.NoActiveSession;
     if (draining_session.id != session_id) return error.StaleSession;
     draining_session.beginDraining();
-    if (self.audio) |*audio| audio.stop();
+    if (self.recorder) |*rec| rec.stop();
 
     if (self.frozen_transcript.items.len > 0) {
         try self.transcribeTail(options);
     } else {
-        try self.transcribe(options);
+        try self.transcribeFull(options);
     }
 }
 
@@ -987,7 +732,7 @@ pub fn cancelRecordingSession(self: *App, session_id: u64) void {
         if (session.id != session_id) return;
     } else return;
     self.stopLiveTranscription();
-    if (self.audio) |*audio| audio.stop();
+    if (self.recorder) |*rec| rec.stop();
     if (self.current_session) |*session| {
         session.cancel();
         session.deinit();
@@ -998,21 +743,19 @@ pub fn cancelRecordingSession(self: *App, session_id: u64) void {
     self.setStatus(.idle);
 }
 
-/// Transcribe only the unfrozen tail and combine with frozen transcript for the final result.
-fn transcribeTail(self: *App, options: c_api.TranscribeOptions) !void {
+fn transcribeTail(self: *App, options: SessionFinalizeOptions) !void {
     var transcriber = if (self.transcriber) |*loaded_transcriber| loaded_transcriber else {
         self.notifyError("No model loaded");
         return error.ModelNotLoaded;
     };
-
-    const audio: *AudioCapture = if (self.audio) |*a| a else {
+    const rec: *Recorder = if (self.recorder) |*r| r else {
         self.notifyError("No audio recorded");
         return error.NoAudioData;
     };
 
     self.setStatus(.transcribing);
 
-    const samples = audio.getSamples();
+    const samples = rec.getSamplesMut();
     if (samples.len == 0) {
         self.setStatus(.@"error");
         self.notifyError("No audio data recorded");
@@ -1020,65 +763,45 @@ fn transcribeTail(self: *App, options: c_api.TranscribeOptions) !void {
     }
 
     const tail = samples[self.frozen_sample_count..];
-
     if (tail.len > 0) {
-        const segment = prepareSegment(tail);
+        const segment = prepareSegment(tail, false);
         std.log.info("Tail trim threshold: {d:.6} (noise floor: {d:.6}, whisper_mode: {})", .{ segment.threshold, segment.noise_floor, options.whisper_mode });
         std.log.info("Tail trim bounds: start={d}, end={d}, total={d}", .{ segment.bounds.start, segment.bounds.end, tail.len });
 
-        const tail_text = try transcriber.transcribeWithLanguage(segment.samples, options.getLanguage());
+        const tail_text = try transcriber.transcribeWithLanguage(segment.samples, options.language);
         defer self.allocator.free(tail_text);
-        try appendDeduplicated(&self.frozen_transcript, self.allocator, tail_text);
+        try TextStitch.appendDeduplicated(&self.frozen_transcript, self.allocator, tail_text);
     }
 
     const final_text = try self.allocator.dupe(u8, self.frozen_transcript.items);
     defer self.allocator.free(final_text);
 
     std.log.info("Transcription complete, text length: {d}", .{final_text.len});
-
-    // No confidence is passed on purpose. This text is stitched from the frozen
-    // live chunks plus the tail, each decoded separately, so there is no single
-    // number that describes it — and a tail-only metric would be evidence about
-    // the wrong span. Absent evidence keeps the strict text-only verdict, which
-    // is the behaviour this path already had. It also barely matters here: a
-    // transcript long enough to have frozen chunks does not exactly equal a
-    // short filler phrase.
     try self.finalizeTranscript(final_text, options, null);
 }
 
-pub fn isRecording(self: *App) bool {
-    return self.status == .recording;
-}
-
-pub fn transcribe(self: *App, options: c_api.TranscribeOptions) !void {
+fn transcribeFull(self: *App, options: SessionFinalizeOptions) !void {
     var transcriber = if (self.transcriber) |*loaded_transcriber| loaded_transcriber else {
         self.notifyError("No model loaded");
         return error.ModelNotLoaded;
     };
-
-    const audio: *AudioCapture = if (self.audio) |*a| a else {
+    const rec: *Recorder = if (self.recorder) |*r| r else {
         self.notifyError("No audio recorded");
         return error.NoAudioData;
     };
 
     self.setStatus(.transcribing);
 
-    const samples_mut = audio.getSamplesMut();
+    const samples_mut = rec.getSamplesMut();
     if (samples_mut.len == 0) {
         self.setStatus(.@"error");
         self.notifyError("No audio data recorded");
         return error.NoAudioData;
     }
 
-    // Peak-normalize so quiet speech (esp. whispers) is at a similar level to
-    // normal voice. Tuning experiments showed this drops avg WER from 0.42 to
-    // 0.06 on whispered audio with no degradation on normal voice.
-    const applied_gain = AudioCapture.peakNormalize(samples_mut, 0.95);
-    std.log.info("Peak-normalize gain: {d:.2}x", .{applied_gain});
-
+    const segment = prepareSegment(samples_mut, true);
     const samples: []const f32 = samples_mut;
-
-    const segment = prepareSegment(samples);
+    std.log.info("Peak-normalize gain: {d:.2}x", .{segment.gain});
     std.log.info("Trim threshold: {d:.6} (noise floor: {d:.6}, whisper_mode: {})", .{ segment.threshold, segment.noise_floor, options.whisper_mode });
     std.log.info("Trim bounds: start={d}, end={d}, total={d}, trimmed_pct={d:.1}%", .{
         segment.bounds.start,
@@ -1095,11 +818,8 @@ pub fn transcribe(self: *App, options: c_api.TranscribeOptions) !void {
         }
     }
 
-    // The detailed call, not the text-only one: this is the single-utterance
-    // path, so the decoder's confidence covers the whole final transcript and
-    // can be used to tell a user saying "okay" from silence decoded as it.
     var recognition = try transcriber.transcribeDetailed(segment.samples, .{
-        .language = options.getLanguage(),
+        .language = options.language,
     });
     defer recognition.deinit();
     const raw_text = recognition.text;
@@ -1116,84 +836,31 @@ pub fn transcribe(self: *App, options: c_api.TranscribeOptions) !void {
     });
 }
 
-pub fn formatText(
-    self: *App,
-    input: []const u8,
-    tone: c_api.Tone,
-    callback: ?c_api.TranscriptCallback,
-    userdata: ?*anyopaque,
-) !void {
-    if (!has_llm) {
-        // On iOS, just return raw text (no LLM support yet)
-        if (callback) |cb| {
-            cb(userdata, c_api.String.fromSlice(input), true);
-        }
-        self.setStatus(.ready);
-        return;
-    }
-
-    try self.ensureLlamaLoaded(true);
-
-    self.setStatus(.formatting);
-
-    const prompt = try self.buildFormattingPrompt(input, tone);
-    defer self.allocator.free(prompt);
-
-    const formatted = self.llama.?.generateWithin(prompt, 256, Postprocess.llm_deadline_ms) catch |err| {
-        std.log.warn("LLM formatting failed: {}, returning raw text", .{err});
-        if (callback) |cb| {
-            cb(userdata, c_api.String.fromSlice(input), true);
-        }
-        self.setStatus(.ready);
-        return;
-    };
-    defer self.allocator.free(formatted);
-
-    if (callback) |cb| {
-        cb(userdata, c_api.String.fromSlice(formatted), true);
-    }
-
-    self.setStatus(.ready);
-}
-
-/// Shared finalization for transcribe() and transcribeTail().
-/// Sends raw text as a preview, runs LLM formatting if enabled,
-/// delivers the final result, and persists both texts to the log store.
 fn finalizeTranscript(
     self: *App,
     raw_text: []const u8,
-    options: c_api.TranscribeOptions,
+    options: SessionFinalizeOptions,
     confidence: ?Sensibility.Confidence,
 ) !void {
     defer self.releaseCompletedSession();
-    // Drop Whisper hallucinations on silence/non-speech (looped tokens,
-    // "Thanks for watching!", etc.) before doing anything else. We deliver an
-    // empty final transcript to clear the UI, skip persistence, skip the
-    // (expensive) LLM formatting call, and return to .ready. This cheap local
-    // check catches the common failure modes without another model call.
-    //
-    // `confidence` is what stops it eating real dictation: a short phrase like
-    // "okay" is both a known silence-filler and a plausible thing to say, so
-    // the decision needs the decoder's evidence, not just the text.
+
     if (Sensibility.shouldDrop(raw_text, confidence)) {
         std.log.warn("Sensibility: dropping transcript ({d} bytes, verdict {t}, avg logprob {?d:.3})", .{
             raw_text.len,
             Sensibility.classify(raw_text),
             if (confidence) |value| value.average_log_probability else null,
         });
-        try self.notifyTranscript("", true);
+        self.notifyDroppedTranscript();
         self.setStatus(.ready);
         return;
     }
 
-    const mode: Postprocess.Mode = if (self.current_session) |session| session.mode else if (options.use_llm_formatting) .conservative else .literal;
+    const mode = options.mode;
     const cleanup = try Postprocess.deterministicDetailed(self.allocator, raw_text, mode);
     const deterministic = cleanup.text;
     defer self.allocator.free(deterministic);
 
-    // Reuse a revision-checked clause result when the final deterministic
-    // transcript exactly matches the source cleaned during capture. This keeps
-    // model latency off the release-to-final path without applying stale text.
+    // Reuse revision-checked clause cleanup when the deterministic text matches.
     if (self.cached_clause_result.items.len != 0 and
         std.mem.eql(u8, deterministic, self.cached_clause_source.items))
     {
@@ -1207,7 +874,7 @@ fn finalizeTranscript(
         return;
     }
 
-    if (mode == .literal or !options.use_llm_formatting or !has_llm) {
+    if (mode == .literal or !LlmFormatter.has_llm) {
         try self.notifyTranscript(deterministic, true);
         self.log_store.appendTranscript(self.allocator, raw_text, self.deliveredFinal(deterministic)) catch |err| {
             std.log.warn("Failed to persist transcript: {}", .{err});
@@ -1216,9 +883,6 @@ fn finalizeTranscript(
         return;
     }
 
-    // Explicit self-corrections are already resolved by the deterministic
-    // pass. Finalize immediately rather than spending the LLM latency budget
-    // on a result that conservative validation is not allowed to paraphrase.
     if (mode == .conservative and cleanup.resolved_correction) {
         try self.notifyTranscript(deterministic, true);
         self.log_store.appendTranscript(self.allocator, raw_text, self.deliveredFinal(deterministic)) catch |err| {
@@ -1228,27 +892,27 @@ fn finalizeTranscript(
         return;
     }
 
-    // Deterministic output is immediately available as the cleaning preview.
     self.notifyCleaning(deterministic);
-
     self.setStatus(.formatting);
 
-    self.ensureLlamaLoaded(false) catch |err| {
-        std.log.info("Postprocess fallback: LLM unavailable ({})", .{err});
-        try self.notifyTranscript(deterministic, true);
-        self.log_store.appendTranscript(self.allocator, raw_text, self.deliveredFinal(deterministic)) catch {};
-        self.setStatus(.ready);
-        return;
-    };
-
-    const tail_start = boundedTailStart(deterministic, 24);
+    const tail_start = LlmFormatter.boundedTailStart(deterministic, 24);
     const cleanup_tail = deterministic[tail_start..];
-    const prompt = try self.buildContextualFormattingPrompt(cleanup_tail, options.tone);
+    const context = if (self.current_session) |*session| &session.context else null;
+    const prompt = try self.llm.buildContextualPrompt(context, cleanup_tail, options.tone.toPromptSuffix());
     defer self.allocator.free(prompt);
+
     const input_revision = if (self.current_session) |session| session.revision else 0;
     const started = compat.nanoTimestamp();
-    const formatted = self.llama.?.generateWithin(prompt, 256, Postprocess.llm_deadline_ms) catch |err| {
-        std.log.info("Postprocess fallback: generation failed ({})", .{err});
+    const formatted = self.llm.generateWithin(
+        self.config.getModelsDir(),
+        self.config.getLlmModelPath(),
+        prompt,
+        256,
+        Postprocess.llm_deadline_ms,
+    ) catch |err| blk: {
+        std.log.info("Postprocess fallback: {}", .{err});
+        break :blk null;
+    } orelse {
         try self.notifyTranscript(deterministic, true);
         self.log_store.appendTranscript(self.allocator, raw_text, self.deliveredFinal(deterministic)) catch {};
         self.setStatus(.ready);
@@ -1260,14 +924,13 @@ fn finalizeTranscript(
     const revision_is_current = if (self.current_session) |session| session.revision == input_revision else input_revision == 0;
     const output_is_valid = Postprocess.validateLlmOutputForMode(cleanup_tail, formatted, mode);
     const outcome = Postprocess.evaluateLlm(elapsed_ms, revision_is_current, output_is_valid);
-    const accepted = outcome == .accepted;
     const formatted_tail = std.mem.trim(u8, formatted, " \t\r\n\"`");
-    const accepted_text = if (accepted)
+    const final_text = if (outcome == .accepted)
         try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ deterministic[0..tail_start], formatted_tail })
     else
         try self.allocator.dupe(u8, deterministic);
-    defer self.allocator.free(accepted_text);
-    const final_text = accepted_text;
+    defer self.allocator.free(final_text);
+
     std.log.info("Postprocess: outcome={s}, latency_ms={d}", .{ @tagName(outcome), elapsed_ms });
     try self.notifyTranscript(final_text, true);
     self.log_store.appendTranscript(self.allocator, raw_text, self.deliveredFinal(final_text)) catch |err| {
@@ -1276,113 +939,27 @@ fn finalizeTranscript(
     self.setStatus(.ready);
 }
 
-fn boundedTailStart(text: []const u8, max_words: usize) usize {
-    if (max_words == 0) return text.len;
-    var words: usize = 0;
-    var i = text.len;
-    var in_word = false;
-    while (i > 0) {
-        i -= 1;
-        if (std.ascii.isWhitespace(text[i])) {
-            if (in_word) {
-                words += 1;
-                if (words == max_words) {
-                    while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
-                    return i;
-                }
-            }
-            in_word = false;
-        } else in_word = true;
-    }
-    return 0;
+pub fn isRecording(self: *const App) bool {
+    return self.status == .recording;
 }
 
-fn buildContextualFormattingPrompt(self: *App, input: []const u8, tone: c_api.Tone) ![]u8 {
-    const base = try self.buildFormattingPrompt(input, tone);
-    defer self.allocator.free(base);
-    const context = if (self.current_session) |*session|
-        try session.context.buildStructuredBlock(self.allocator)
-    else
-        try self.allocator.dupe(u8, "No focused-field context was supplied.");
-    defer self.allocator.free(context);
-    return std.fmt.allocPrint(self.allocator, "{s}\n\n{s}", .{ context, base });
-}
-
-fn buildFormattingPrompt(self: *App, input: []const u8, tone: c_api.Tone) ![]u8 {
-    if (self.custom_prompt) |cp| {
-        return try std.fmt.allocPrint(
-            self.allocator,
-            "{s}\n\nInput: {s}\n\nOutput:",
-            .{ cp, input },
-        );
-    }
-
-    // Two-stage prompt selection. With small local LLMs (1B–3B) the combined
-    // "cleanup AND change tone" prompt drives hallucination on short
-    // utterances: the model fills the unused style budget with extra
-    // commentary or rewords aggressively. For the default neutral tone we use
-    // a tighter cleanup-only prompt; for explicit tones we keep the combined
-    // prompt.
-    if (tone == .neutral) {
-        const cleanup_prompt =
-            \\Rewrite the transcribed speech below verbatim with two changes only:
-            \\remove disfluencies (um, uh, like, you know) and fix obvious grammar
-            \\or punctuation mistakes. Do NOT rephrase, summarize, expand, or
-            \\add commentary. Preserve every meaningful word.
-            \\
-            \\Input: {s}
-            \\
-            \\Output:
-        ;
-        return try std.fmt.allocPrint(self.allocator, cleanup_prompt, .{input});
-    }
-
-    const polish_prompt =
-        \\Rewrite the transcribed speech below. Remove disfluencies
-        \\(um, uh, like, you know), fix grammar and punctuation, and adjust
-        \\style.{s} Preserve the speaker's meaning. Output only the rewritten
-        \\text with no commentary.
-        \\
-        \\Input: {s}
-        \\
-        \\Output:
-    ;
-
-    return try std.fmt.allocPrint(
-        self.allocator,
-        polish_prompt,
-        .{ tone.toPromptSuffix(), input },
-    );
-}
-
-pub fn getStatus(self: *App) c_api.Status {
+pub fn getStatus(self: *const App) c_api.Status {
     return self.status;
 }
 
-pub fn getAudioLevel(self: *App) f32 {
-    const audio = if (self.audio) |*a| a else return 0;
-    return audio.getAudioLevel();
+pub fn getAudioLevel(self: *const App) f32 {
+    const rec = if (self.recorder) |*r| r else return 0;
+    return rec.getAudioLevel();
 }
 
 pub fn writeSettings(self: *App, settings: c_api.Settings) !void {
     std.debug.assert(self.config.getConfigDomain().len > 0);
     try SettingsStore.write(self.config, settings);
-
-    if (self.custom_prompt) |cp| {
-        self.allocator.free(cp);
-        self.custom_prompt = null;
-    }
-    if (settings.getCustomPrompt()) |prompt| {
-        self.custom_prompt = try self.allocator.dupe(u8, prompt);
-    }
+    try self.llm.setCustomPrompt(settings.getCustomPrompt());
 }
 
 pub fn clearTranscriptLog(self: *App) !void {
     try self.log_store.clear();
-}
-
-pub fn appendTranscriptLog(self: *App, transcript: []const u8, formatted_text: ?[]const u8) !void {
-    try self.log_store.appendTranscript(self.allocator, transcript, formatted_text);
 }
 
 pub fn getTranscriptLogRecentJson(self: *App, limit: usize) !c_api.String {
@@ -1418,23 +995,21 @@ fn setStatus(self: *App, status: c_api.Status) void {
 }
 
 fn notifyTranscript(self: *App, text: []const u8, is_final: bool) !void {
-    if (self.current_session) |*session| {
-        const update = if (is_final) blk: {
-            session.beginFinalizing();
-            break :blk try session.final(text);
-        } else try session.updateHypothesis(text);
-        if (update) |snapshot| {
-            self.emitTranscriptSnapshot(snapshot);
-            if (self.config.on_transcript) |legacy| {
-                var combined: std.ArrayListUnmanaged(u8) = .empty;
-                defer combined.deinit(self.allocator);
-                try combined.appendSlice(self.allocator, snapshot.stable_text);
-                try combined.appendSlice(self.allocator, snapshot.unstable_text);
-                legacy(self.config.userdata, c_api.String.fromSlice(combined.items), is_final);
-            }
-        }
-    } else if (self.config.on_transcript) |cb| {
-        cb(self.config.userdata, c_api.String.fromSlice(text), is_final);
+    const session = if (self.current_session) |*s| s else return;
+    const update = if (is_final) blk: {
+        session.beginFinalizing();
+        break :blk try session.final(text);
+    } else try session.updateHypothesis(text);
+    if (update) |snapshot| {
+        self.emitTranscriptSnapshot(snapshot);
+    }
+}
+
+fn notifyDroppedTranscript(self: *App) void {
+    const session = if (self.current_session) |*s| s else return;
+    session.beginFinalizing();
+    if (session.drop()) |snapshot| {
+        self.emitTranscriptSnapshot(snapshot);
     }
 }
 
@@ -1466,23 +1041,13 @@ fn releaseCompletedSession(self: *App) void {
 }
 
 fn notifyCleaning(self: *App, text: []const u8) void {
-    const session = if (self.current_session) |*value| value else {
-        self.notifyTranscript(text, false) catch |err| {
-            std.log.warn("Transcript cleaning preview failed: {}", .{err});
-        };
-        return;
-    };
+    const session = if (self.current_session) |*value| value else return;
     session.beginFinalizing();
     const maybe_snapshot = session.updateCleaning(text) catch return;
     const snapshot = maybe_snapshot orelse return;
     self.emitTranscriptSnapshot(snapshot);
 }
 
-/// Reload `dictionary.txt` from disk and push the resulting initial-prompt
-/// string into the loaded transcribers. Best-effort: failures are logged and
-/// transcription continues with whatever prompt was last set (or none). Runs
-/// at the start of every recording so the user can edit the dictionary file
-/// without restarting the app.
 fn refreshDictionaryPrompt(self: *App, context: ?*const ContextPack) void {
     const fresh = DictionaryStore.loadFromModelsDir(self.allocator, self.config.getModelsDir()) catch |err| {
         std.log.warn("DictionaryStore reload failed: {}", .{err});
@@ -1515,26 +1080,17 @@ fn refreshDictionaryPrompt(self: *App, context: ?*const ContextPack) void {
     }
 }
 
-/// Inspect the app-selected input device (or the system default in follow
-/// mode) via CoreAudio and surface a
-/// one-shot warning when it is a Bluetooth mic (typically AirPods). Uses the
-/// OS-reported `kAudioDevicePropertyTransportType`, which is more robust than
-/// substring matching the device name (no false negatives across locales or
-/// rebadged BT mics, no false positives on devices that happen to contain
-/// "airpods" in their label). Latched via `bluetooth_mic_warned` so the
-/// notification fires at most once per process.
-///
-/// Also pushes a BT-friendly VAD bucket into the loaded transcribers when
-/// the device is Bluetooth. BT codec compression smears speech onsets and
-/// inflates background noise, which makes the default Silero threshold
-/// (0.5) overshoot — speech is detected late and trimmed early. Relaxed
-/// thresholds + larger pad reduce that. The tuning is applied on every
-/// recording start (not latched) so a user who switches to a BT device
-/// after launch picks up the new params without restarting.
 fn checkInputDevice(self: *App) void {
-    const info = AudioDevice.detectInput(self.allocator, self.selected_input_device) orelse return;
+    const base_tuning = vadTuningForWhisperMode(self.session_whisper_mode or self.config.whisper_mode);
+    const info = capture.detectInput(self.allocator, self.selected_input_device) orelse {
+        self.applyVadTuning(base_tuning, "default");
+        return;
+    };
     defer info.deinit(self.allocator);
-    if (info.kind != .bluetooth) return;
+    if (info.kind != .bluetooth) {
+        self.applyVadTuning(base_tuning, "default");
+        return;
+    }
 
     if (!self.bluetooth_mic_warned) {
         self.bluetooth_mic_warned = true;
@@ -1547,19 +1103,12 @@ fn checkInputDevice(self: *App) void {
         );
     }
 
-    self.applyBluetoothVadTuning();
+    self.applyVadTuning(bluetooth_vad_tuning, "bluetooth");
 }
 
-/// VAD bucket for Bluetooth input. Threshold is dropped from 0.5/0.3 to
-/// 0.25 to avoid clipping the start of utterances; speech_pad_ms is
-/// doubled to keep the codec's onset smear inside the speech window;
-/// min_silence_ms is raised so the brief micro-gaps inside BT audio don't
-/// fragment a single utterance into several. Whisper's own VAD sample-set
-/// confirms BT recordings need ~2x the pad of built-in mics.
-fn applyBluetoothVadTuning(self: *App) void {
+fn applyVadTuning(self: *App, tuning: VadTuning, profile_name: []const u8) void {
     const vad_path = self.config.getVadModelPath();
     const enabled = vad_path != null;
-    const tuning = bluetooth_vad_tuning;
 
     if (self.transcriber) |*t| {
         t.setVadParams(enabled, tuning.threshold, tuning.min_speech_ms, tuning.min_silence_ms, tuning.speech_pad_ms);
@@ -1568,19 +1117,14 @@ fn applyBluetoothVadTuning(self: *App) void {
         t.setVadParams(enabled, tuning.threshold, tuning.min_speech_ms, tuning.min_silence_ms, tuning.speech_pad_ms);
     }
     std.log.info(
-        "VAD: applied Bluetooth tuning (threshold={d:.2}, min_speech={d}ms, min_silence={d}ms, pad={d}ms)",
-        .{ tuning.threshold, tuning.min_speech_ms, tuning.min_silence_ms, tuning.speech_pad_ms },
+        "VAD: applied {s} tuning (threshold={d:.2}, min_speech={d}ms, min_silence={d}ms, pad={d}ms)",
+        .{ profile_name, tuning.threshold, tuning.min_speech_ms, tuning.min_silence_ms, tuning.speech_pad_ms },
     );
 }
 
-/// Notify the user once per recording session if CoreAudio has stopped
-/// delivering real audio. Counts the trailing run of bit-exact-zero samples
-/// reported by `AudioCapture` and fires the existing `on_error` callback when
-/// it crosses `stuck_mic_threshold_samples`. The latch (`stuck_mic_warned`)
-/// prevents the message from spamming every poll.
-fn checkStuckMic(self: *App, audio: *AudioCapture) void {
+fn checkStuckMic(self: *App, rec: *const Recorder) void {
     if (self.stuck_mic_warned) return;
-    const zero_run = audio.getConsecutiveZeroSamples();
+    const zero_run = rec.getConsecutiveZeroSamples();
     if (zero_run < stuck_mic_threshold_samples) return;
     self.stuck_mic_warned = true;
     std.log.warn(
@@ -1592,16 +1136,11 @@ fn checkStuckMic(self: *App, audio: *AudioCapture) void {
     );
 }
 
-/// Deliver a non-fatal advisory through the warning channel. Unlike
-/// `notifyError`, this does NOT flip status to .error and does NOT take over
-/// the status text, so a recording in progress keeps showing as recording.
 fn notifyWarning(self: *App, message: []const u8) void {
     std.debug.assert(message.len > 0);
     if (self.config.on_warning) |cb| {
         cb(self.config.userdata, c_api.String.fromSlice(message));
     } else if (self.config.on_error) |cb| {
-        // Backwards-compat: hosts that haven't wired on_warning still see the
-        // text via on_error, just without the status hijack.
         cb(self.config.userdata, c_api.String.fromSlice(message));
     }
 }

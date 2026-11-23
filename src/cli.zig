@@ -4,78 +4,52 @@ const std = @import("std");
 const compat = @import("compat.zig");
 const builtin = @import("builtin");
 const asr = @import("asr");
-const AudioCapture = @import("audio/AudioCapture.zig");
+const audio_lib = @import("audio");
+const Recorder = @import("Recorder.zig");
+const LlmFormatter = @import("LlmFormatter.zig");
+const Sensibility = @import("Sensibility.zig");
 const snippet = @import("snippet.zig");
 const tune = @import("tune.zig");
-const simd = @import("simd.zig");
 
-const has_llm = builtin.os.tag == .macos;
+const has_llm = LlmFormatter.has_llm;
 const LlamaClient = if (has_llm) @import("llm/LlamaClient.zig") else void;
 const WhisperCppAdapter = asr.WhisperCppAdapter;
 
-pub const WhisperModel = enum {
-    tiny,
-    base,
-    small,
-    medium,
-    large,
-    large_turbo,
+pub fn resolveWhisperModel(name: []const u8) ?asr.ModelDescriptor {
+    const id = asr.ModelRegistry.resolveStoredID(name) orelse return null;
+    return asr.ModelRegistry.findByID(id);
+}
 
-    pub fn filename(self: WhisperModel) []const u8 {
-        return switch (self) {
-            .tiny => "ggml-tiny.bin",
-            .base => "ggml-base.bin",
-            .small => "ggml-small.bin",
-            .medium => "ggml-medium.bin",
-            .large => "ggml-large-v3.bin",
-            .large_turbo => "ggml-large-v3-turbo.bin",
-        };
-    }
+pub fn ensureWhisperModelDownloaded(
+    allocator: std.mem.Allocator,
+    descriptor: asr.ModelDescriptor,
+) ![]u8 {
+    const home = compat.getenv("HOME") orelse "/tmp";
+    const path = try std.fmt.allocPrint(allocator, "{s}/.bobrwhisper/models/{s}", .{ home, descriptor.local_filename });
+    errdefer allocator.free(path);
 
-    pub fn url(self: WhisperModel) []const u8 {
-        const base = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/";
-        return switch (self) {
-            .tiny => base ++ "ggml-tiny.bin",
-            .base => base ++ "ggml-base.bin",
-            .small => base ++ "ggml-small.bin",
-            .medium => base ++ "ggml-medium.bin",
-            .large => base ++ "ggml-large-v3.bin",
-            .large_turbo => base ++ "ggml-large-v3-turbo.bin",
-        };
-    }
+    compat.accessAbsolute(path) catch {
+        const url = descriptor.download_url orelse return error.ModelNotDownloadable;
+        std.debug.print("Model '{s}' not found. Downloading ({s})...\n", .{ descriptor.id, descriptor.display_name });
+        try downloadFile(url, path);
+    };
+    return path;
+}
 
-    pub fn sizeDesc(self: WhisperModel) []const u8 {
-        return switch (self) {
-            .tiny => "75 MB",
-            .base => "142 MB",
-            .small => "466 MB",
-            .medium => "1.5 GB",
-            .large => "3.1 GB",
-            .large_turbo => "809 MB",
-        };
-    }
+fn ensureLlmModelDownloaded(
+    allocator: std.mem.Allocator,
+    spec: LlmFormatter.ModelSpec,
+) ![]u8 {
+    const home = compat.getenv("HOME") orelse "/tmp";
+    const path = try std.fmt.allocPrint(allocator, "{s}/.bobrwhisper/models/{s}", .{ home, spec.filename });
+    errdefer allocator.free(path);
 
-    pub fn fromString(s: []const u8) ?WhisperModel {
-        return std.meta.stringToEnum(WhisperModel, s);
-    }
-
-    pub fn getPath(self: WhisperModel, allocator: std.mem.Allocator) ![]const u8 {
-        const home = compat.getenv("HOME") orelse "/tmp";
-        return std.fmt.allocPrint(allocator, "{s}/.bobrwhisper/models/{s}", .{ home, self.filename() });
-    }
-
-    pub fn ensureDownloaded(self: WhisperModel, allocator: std.mem.Allocator) ![]const u8 {
-        const path = try self.getPath(allocator);
-        errdefer allocator.free(path);
-
-        compat.accessAbsolute(path) catch {
-            std.debug.print("Model '{s}' not found. Downloading ({s})...\n", .{ @tagName(self), self.sizeDesc() });
-            try downloadWhisperModel(self, path);
-        };
-
-        return path;
-    }
-};
+    compat.accessAbsolute(path) catch {
+        std.debug.print("LLM '{s}' not found. Downloading ({s})...\n", .{ spec.id, spec.size_desc });
+        try downloadFile(spec.url, path);
+    };
+    return path;
+}
 
 pub fn getVadModelPath(allocator: std.mem.Allocator) ?[]const u8 {
     const home = compat.getenv("HOME") orelse return null;
@@ -89,74 +63,9 @@ pub fn getVadModelPath(allocator: std.mem.Allocator) ?[]const u8 {
     return path;
 }
 
-pub const LlamaModel = enum {
-    @"llama3.2-1b",
-    @"llama3.2-3b",
-    @"qwen2.5-0.5b",
-    @"qwen2.5-1.5b",
-
-    pub fn filename(self: LlamaModel) []const u8 {
-        return switch (self) {
-            .@"llama3.2-1b" => "llama-3.2-1b-q4_k_m.gguf",
-            .@"llama3.2-3b" => "llama-3.2-3b-q4_k_m.gguf",
-            .@"qwen2.5-0.5b" => "qwen2.5-0.5b-instruct-q4_k_m.gguf",
-            .@"qwen2.5-1.5b" => "qwen2.5-1.5b-instruct-q4_k_m.gguf",
-        };
-    }
-
-    pub fn url(self: LlamaModel) []const u8 {
-        return switch (self) {
-            .@"llama3.2-1b" => "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
-            .@"llama3.2-3b" => "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf",
-            .@"qwen2.5-0.5b" => "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
-            .@"qwen2.5-1.5b" => "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
-        };
-    }
-
-    pub fn sizeDesc(self: LlamaModel) []const u8 {
-        return switch (self) {
-            .@"llama3.2-1b" => "700 MB",
-            .@"llama3.2-3b" => "2.0 GB",
-            .@"qwen2.5-0.5b" => "400 MB",
-            .@"qwen2.5-1.5b" => "1.1 GB",
-        };
-    }
-
-    pub fn fromString(s: []const u8) ?LlamaModel {
-        return std.meta.stringToEnum(LlamaModel, s);
-    }
-
-    pub fn getPath(self: LlamaModel, allocator: std.mem.Allocator) ![]const u8 {
-        const home = compat.getenv("HOME") orelse "/tmp";
-        return std.fmt.allocPrint(allocator, "{s}/.bobrwhisper/models/{s}", .{ home, self.filename() });
-    }
-
-    pub fn ensureDownloaded(self: LlamaModel, allocator: std.mem.Allocator) ![]const u8 {
-        const path = try self.getPath(allocator);
-        errdefer allocator.free(path);
-
-        compat.accessAbsolute(path) catch {
-            std.debug.print("LLM '{s}' not found. Downloading ({s})...\n", .{ @tagName(self), self.sizeDesc() });
-            try downloadLlamaModel(self, path);
-        };
-
-        return path;
-    }
-};
-
-fn downloadWhisperModel(model: WhisperModel, dest_path: []const u8) !void {
-    try downloadFile(model.url(), dest_path);
-}
-
-fn downloadLlamaModel(model: LlamaModel, dest_path: []const u8) !void {
-    try downloadFile(model.url(), dest_path);
-}
-
 fn setupMetalResources(allocator: std.mem.Allocator) void {
-    // Skip if already set
     if (compat.getenv("GGML_METAL_PATH_RESOURCES") != null) return;
 
-    // Get executable path and derive ../share from it
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const exe_path = buf[0..(std.process.executablePath(compat.io(), &buf) catch return)];
 
@@ -165,13 +74,10 @@ fn setupMetalResources(allocator: std.mem.Allocator) void {
     defer allocator.free(share_path_slice);
     const share_path: [*:0]const u8 = @ptrCast(share_path_slice.ptr);
 
-    // Verify the shader file exists
     const metal_path = std.fmt.allocPrint(allocator, "{s}/ggml-metal.metal", .{share_path_slice[0 .. share_path_slice.len - 1]}) catch return;
     defer allocator.free(metal_path);
 
     compat.accessAbsolute(metal_path) catch return;
-
-    // Set env var for ggml via extern C
     _ = setenv("GGML_METAL_PATH_RESOURCES", share_path, 0);
 }
 
@@ -193,20 +99,23 @@ fn downloadFile(url: []const u8, dest_path: []const u8) !void {
     var child = try std.process.spawn(compat.io(), .{
         .argv = &.{
             "curl",
-            "-L",
+            "-fsSL",
             "--progress-bar",
             "-o",
             dest_path,
             url,
         },
     });
-    _ = try child.wait(compat.io());
+    const term = try child.wait(compat.io());
+    switch (term) {
+        .exited => |code| if (code != 0) return error.DownloadFailed,
+        else => return error.DownloadFailed,
+    }
 }
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
 
-    // Auto-detect Metal shader path if not set
     setupMetalResources(allocator);
 
     const args = try init.minimal.args.toSlice(allocator);
@@ -232,7 +141,7 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, command, "live")) {
         try liveCommand(allocator, args[2..]);
     } else if (std.mem.eql(u8, command, "models")) {
-        try modelsCommand(allocator);
+        modelsCommand();
     } else if (std.mem.eql(u8, command, "languages")) {
         languagesCommand();
     } else if (std.mem.eql(u8, command, "test-whisper")) {
@@ -252,39 +161,26 @@ fn printUsage() void {
         \\Usage: bobrwhisper-cli <command> [options]
         \\
         \\Commands:
-        \\  live [--format] [model]         Live transcription (auto-downloads model)
+        \\  live [--format [llm]] [model]   Live transcription (auto-downloads model)
         \\  transcribe <model> <audio.wav>  Transcribe a WAV file
         \\  transcribe-raw <model> <file>   Transcribe raw f32 audio
         \\  record <duration_secs>          Record audio from microphone
         \\  snippet [options]               Record a labeled snippet for the test corpus (no transcription)
         \\  tune [options]                  Run snippets through VAD presets, report WER vs. ground truth
         \\  test-whisper [model] [--whisper-mode]  Record until 'q', then transcribe (debug)
-        \\  models                          List available models
+        \\  models                          List available Whisper and LLM models
         \\  languages                       List supported languages
         \\  help                            Show this help
-        \\
-        \\Whisper Models (auto-downloaded on first use):
-        \\  tiny   (75 MB)   - Fastest, lower accuracy
-        \\  base   (142 MB)  - Fast, decent accuracy
-        \\  small  (466 MB)  - Good balance (default, recommended)
-        \\  medium (1.5 GB)  - High accuracy
-        \\  large       (3.1 GB)  - Best accuracy
-        \\  large_turbo (809 MB)  - Near-large accuracy, ~4x faster
-        \\
-        \\LLM Models (for --format, auto-downloaded):
-        \\  llama3.2-1b  (700 MB)  - Fast, good quality (default, recommended)
-        \\  llama3.2-3b  (2.0 GB)  - Better quality
-        \\  qwen2.5-0.5b (400 MB)  - Fastest, basic formatting
-        \\  qwen2.5-1.5b (1.1 GB)  - Balanced
         \\
         \\Options:
         \\  --format [llm-model]            Clean up transcription with local LLM
         \\
         \\Examples:
-        \\  bobrwhisper-cli live            # Uses small whisper model
-        \\  bobrwhisper-cli live tiny       # Uses tiny model (faster, less accurate)
-        \\  bobrwhisper-cli live --format   # With LLM formatting (llama3.2-1b)
-        \\  bobrwhisper-cli live --format qwen2.5-0.5b  # Faster LLM
+        \\  bobrwhisper-cli live                          # Uses whisper-small
+        \\  bobrwhisper-cli live tiny                     # Short alias or canonical ID (whisper-tiny)
+        \\  bobrwhisper-cli live --format                 # With LLM formatting (llama3.2-1b)
+        \\  bobrwhisper-cli live --format qwen2.5-0.5b    # Faster LLM
+        \\  bobrwhisper-cli models                        # List all model IDs & download URLs
         \\
     ;
     std.debug.print("{s}", .{usage});
@@ -315,8 +211,6 @@ fn transcribeCommand(allocator: std.mem.Allocator, args: []const []const u8) !vo
     defer transcriber.deinit();
 
     std.debug.print("Loading audio: {s}\n", .{audio_path});
-
-    // Load WAV file
     const samples = try loadWavFile(allocator, audio_path);
     defer allocator.free(samples);
 
@@ -386,16 +280,14 @@ fn recordCommand(allocator: std.mem.Allocator, args: []const []const u8) !void {
     std.debug.print("Recording for {d} seconds...\n", .{duration_secs});
     std.debug.print("(Press Ctrl+C to stop early)\n", .{});
 
-    var audio = try AudioCapture.init(allocator);
-    defer audio.deinit();
+    var rec = try Recorder.init(allocator);
+    defer rec.deinit();
 
-    try audio.start();
-
+    try rec.start();
     compat.sleepNanoseconds(duration_secs * std.time.ns_per_s);
+    rec.stop();
 
-    audio.stop();
-
-    const samples = audio.getSamples();
+    const samples = rec.getSamples();
     std.debug.print("Recorded {d} samples ({d:.2}s)\n", .{
         samples.len,
         @as(f64, @floatFromInt(samples.len)) / 16000.0,
@@ -405,34 +297,36 @@ fn recordCommand(allocator: std.mem.Allocator, args: []const []const u8) !void {
     const file = try std.Io.Dir.cwd().createFile(compat.io(), output_path, .{});
     defer file.close(compat.io());
 
-    const bytes = std.mem.sliceAsBytes(samples);
-    try file.writeStreamingAll(compat.io(), bytes);
-
+    try file.writeStreamingAll(compat.io(), std.mem.sliceAsBytes(samples));
     std.debug.print("Saved raw audio to: {s}\n", .{output_path});
 }
 
 fn liveCommand(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    // Parse args - defaults match macOS app
     var use_format = false;
-    var selected_whisper: WhisperModel = .small;
-    var selected_llm: LlamaModel = .@"llama3.2-1b";
+    var selected_whisper = asr.ModelRegistry.findByID(asr.ModelRegistry.defaultModelID()).?;
+    var selected_llm = LlmFormatter.defaultCliModel();
     var expect_llm_model = false;
 
     for (args) |arg| {
         if (expect_llm_model) {
-            selected_llm = LlamaModel.fromString(arg) orelse {
-                std.debug.print("Unknown LLM model: {s}\n", .{arg});
-                std.debug.print("Available: llama3.2-1b, llama3.2-3b, qwen2.5-0.5b, qwen2.5-1.5b\n", .{});
-                return;
-            };
-            expect_llm_model = false;
+            if (LlmFormatter.findModel(arg)) |spec| {
+                selected_llm = spec;
+                expect_llm_model = false;
+                continue;
+            }
+            if (resolveWhisperModel(arg)) |whisper_desc| {
+                selected_whisper = whisper_desc;
+                expect_llm_model = false;
+                continue;
+            }
+            std.debug.print("Unknown LLM model: {s}\nRun `bobrwhisper-cli models` to list available models.\n", .{arg});
+            return;
         } else if (std.mem.eql(u8, arg, "--format")) {
             use_format = true;
             expect_llm_model = true;
         } else if (!std.mem.startsWith(u8, arg, "-")) {
-            selected_whisper = WhisperModel.fromString(arg) orelse {
-                std.debug.print("Unknown model: {s}\n", .{arg});
-                std.debug.print("Available: tiny, base, small, medium, large\n", .{});
+            selected_whisper = resolveWhisperModel(arg) orelse {
+                std.debug.print("Unknown model: {s}\nRun `bobrwhisper-cli models` to list available models.\n", .{arg});
                 return;
             };
         }
@@ -440,10 +334,10 @@ fn liveCommand(allocator: std.mem.Allocator, args: []const []const u8) !void {
 
     std.debug.print("Live transcription mode\n", .{});
     if (use_format) {
-        std.debug.print("LLM formatting: enabled ({s})\n", .{@tagName(selected_llm)});
+        std.debug.print("LLM formatting: enabled ({s})\n", .{selected_llm.id});
     }
 
-    const model_path = selected_whisper.ensureDownloaded(allocator) catch |err| {
+    const model_path = ensureWhisperModelDownloaded(allocator, selected_whisper) catch |err| {
         std.debug.print("Failed to get whisper model: {}\n", .{err});
         return;
     };
@@ -467,10 +361,9 @@ fn liveCommand(allocator: std.mem.Allocator, args: []const []const u8) !void {
     };
     defer transcriber.deinit();
 
-    // Load LLM if formatting enabled
-    var llama: ?if (has_llm) LlamaClient else void = if (has_llm) null else {};
+    var llama: if (has_llm) ?LlamaClient else void = if (has_llm) null else {};
     if (has_llm and use_format) {
-        const llm_model_path = selected_llm.ensureDownloaded(allocator) catch |err| {
+        const llm_model_path = ensureLlmModelDownloaded(allocator, selected_llm) catch |err| {
             std.debug.print("Failed to get LLM model: {} (continuing without formatting)\n", .{err});
             return;
         };
@@ -494,12 +387,11 @@ fn liveCommand(allocator: std.mem.Allocator, args: []const []const u8) !void {
     std.debug.print("Models loaded. Starting audio capture...\n", .{});
     std.debug.print("Speak now! (Ctrl+C to stop)\n\n", .{});
 
-    var audio = try AudioCapture.init(allocator);
-    defer audio.deinit();
+    var rec = try Recorder.init(allocator);
+    defer rec.deinit();
+    try rec.start();
 
-    try audio.start();
-
-    const sample_rate: usize = 16000;
+    const sample_rate: usize = audio_lib.asr_sample_rate;
     const chunk_samples: usize = sample_rate * 2; // 2s chunks
     const overlap_samples: usize = sample_rate / 2; // 0.5s overlap for context
     const stdout_file = std.Io.File.stdout();
@@ -510,12 +402,11 @@ fn liveCommand(allocator: std.mem.Allocator, args: []const []const u8) !void {
     while (true) {
         compat.sleepNanoseconds(100 * std.time.ns_per_ms);
 
-        const sample_count = audio.getSampleCount();
+        const sample_count = rec.getSampleCount();
         if (sample_count < last_end + chunk_samples) continue;
 
-        // Copy only new samples (plus overlap) instead of the entire buffer
         const copy_from = if (last_end > overlap_samples) last_end - overlap_samples else 0;
-        const result = audio.copySamplesFrom(allocator, copy_from) catch continue;
+        const result = rec.copySamplesFrom(allocator, copy_from) catch continue;
         defer allocator.free(result.samples);
 
         const text = transcriber.transcribe(result.samples) catch |err| {
@@ -526,8 +417,7 @@ fn liveCommand(allocator: std.mem.Allocator, args: []const []const u8) !void {
         defer allocator.free(text);
 
         const trimmed = std.mem.trim(u8, text, " \t\n");
-        if (trimmed.len > 0 and !isHallucination(trimmed)) {
-            // Format with LLM if available
+        if (trimmed.len > 0 and !Sensibility.shouldDrop(trimmed, null)) {
             if (has_llm) {
                 if (llama) |*l| {
                     const formatted = l.formatTranscript(trimmed) catch {
@@ -553,24 +443,23 @@ fn liveCommand(allocator: std.mem.Allocator, args: []const []const u8) !void {
 }
 
 fn testWhisperCommand(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    var selected_model: WhisperModel = .small;
+    var selected_model = asr.ModelRegistry.findByID(asr.ModelRegistry.defaultModelID()).?;
     var whisper_mode = false;
 
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "--whisper-mode")) {
             whisper_mode = true;
         } else if (!std.mem.startsWith(u8, arg, "-")) {
-            selected_model = WhisperModel.fromString(arg) orelse {
-                std.debug.print("Unknown model: {s}\n", .{arg});
-                std.debug.print("Available: tiny, base, small, medium, large, large_turbo\n", .{});
+            selected_model = resolveWhisperModel(arg) orelse {
+                std.debug.print("Unknown model: {s}\nRun `bobrwhisper-cli models` to list available models.\n", .{arg});
                 return;
             };
         }
     }
 
-    std.debug.print("test-whisper: model={s}, whisper_mode={}\n", .{ @tagName(selected_model), whisper_mode });
+    std.debug.print("test-whisper: model={s}, whisper_mode={}\n", .{ selected_model.id, whisper_mode });
 
-    const model_path = selected_model.ensureDownloaded(allocator) catch |err| {
+    const model_path = ensureWhisperModelDownloaded(allocator, selected_model) catch |err| {
         std.debug.print("Failed to get model: {}\n", .{err});
         return;
     };
@@ -601,36 +490,33 @@ fn testWhisperCommand(allocator: std.mem.Allocator, args: []const []const u8) !v
     std.debug.print("Model loaded. Starting recording...\n", .{});
     std.debug.print("Press 'q' then Enter to stop and transcribe.\n\n", .{});
 
-    var audio = try AudioCapture.init(allocator);
-    defer audio.deinit();
+    var rec = try Recorder.init(allocator);
+    defer rec.deinit();
 
-    try audio.start();
-    try snippet.recordUntilQ(&audio);
+    try rec.start();
+    try snippet.recordUntilQ(&rec);
 
     std.debug.print("\n\nStopping recording...\n", .{});
-    audio.stop();
+    rec.stop();
 
-    const samples = audio.getSamples();
-    const duration_s = @as(f64, @floatFromInt(samples.len)) / 16000.0;
-    std.debug.print("Recorded {d} samples ({d:.2}s)\n", .{ samples.len, duration_s });
+    const samples_mut = rec.getSamplesMut();
+    const duration_s = @as(f64, @floatFromInt(samples_mut.len)) / 16000.0;
+    std.debug.print("Recorded {d} samples ({d:.2}s)\n", .{ samples_mut.len, duration_s });
 
-    if (samples.len == 0) {
+    if (samples_mut.len == 0) {
         std.debug.print("No audio recorded.\n", .{});
         return;
     }
 
-    // Compute and log noise floor + trim info
-    const noise_floor = AudioCapture.computeNoiseFloor(samples);
-    const trim_threshold = @max(noise_floor * 3.0, 0.0005);
-    std.debug.print("\nDiagnostics:\n", .{});
-    std.debug.print("  noise floor (RMS of first 0.5s): {d:.6}\n", .{noise_floor});
-    std.debug.print("  trim threshold (3x floor, min 0.0005): {d:.6}\n", .{trim_threshold});
-    std.debug.print("  whisper_mode: {}\n", .{whisper_mode});
-
-    const bounds = AudioCapture.trimSilenceBounds(samples, trim_threshold);
-    const trimmed = samples[bounds.start..bounds.end];
+    const prepared = audio_lib.prepareForAsr(samples_mut, .{ .normalize = false });
+    const samples: []const f32 = samples_mut;
+    const trimmed = prepared.samples;
     const trimmed_pct = @as(f32, @floatFromInt(samples.len - trimmed.len)) / @as(f32, @floatFromInt(samples.len)) * 100.0;
-    std.debug.print("  trim bounds: [{d}..{d}] of {d} ({d:.1}% trimmed)\n", .{ bounds.start, bounds.end, samples.len, trimmed_pct });
+    std.debug.print("\nDiagnostics:\n", .{});
+    std.debug.print("  noise floor (RMS of first 0.5s): {d:.6}\n", .{prepared.noise_floor});
+    std.debug.print("  trim threshold (mean-square, 3x amplitude floor): {d:.6}\n", .{prepared.threshold});
+    std.debug.print("  whisper_mode: {}\n", .{whisper_mode});
+    std.debug.print("  trim bounds: [{d}..{d}] of {d} ({d:.1}% trimmed)\n", .{ prepared.bounds.start, prepared.bounds.end, samples.len, trimmed_pct });
 
     const segment = if (trimmed.len > 0) trimmed else samples;
     std.debug.print("  transcribing {d} samples ({d:.2}s)\n\n", .{
@@ -638,14 +524,12 @@ fn testWhisperCommand(allocator: std.mem.Allocator, args: []const []const u8) !v
         @as(f64, @floatFromInt(segment.len)) / 16000.0,
     });
 
-    // Also save raw audio for replay
     const output_path = "test-whisper.raw";
     const file = try std.Io.Dir.cwd().createFile(compat.io(), output_path, .{});
     defer file.close(compat.io());
     try file.writeStreamingAll(compat.io(), std.mem.sliceAsBytes(samples));
     std.debug.print("Raw audio saved to: {s} (replay with: bobrwhisper-cli transcribe-raw <model> {s})\n\n", .{ output_path, output_path });
 
-    // Transcribe
     std.debug.print("Transcribing...\n", .{});
     const text = transcriber.transcribe(segment) catch |err| {
         std.debug.print("Transcription failed: {}\n", .{err});
@@ -661,57 +545,23 @@ fn testWhisperCommand(allocator: std.mem.Allocator, args: []const []const u8) !v
     }
 }
 
-fn isHallucination(text: []const u8) bool {
-    const hallucinations = [_][]const u8{
-        "you",
-        "Thank you.",
-        "Thanks for watching!",
-        "Thanks for watching.",
-        "Thank you for watching.",
-        "Thank you for watching!",
-        "Bye.",
-        "Bye!",
-        "[BLANK_AUDIO]",
-        "(silence)",
-        "...",
-    };
-    for (hallucinations) |h| {
-        if (std.ascii.eqlIgnoreCase(text, h)) return true;
+fn modelsCommand() void {
+    std.debug.print("Whisper Models (stored in ~/.bobrwhisper/models/):\n\n", .{});
+    for (asr.ModelRegistry.list()) |desc| {
+        if (desc.legacy_storage_key) |alias| {
+            std.debug.print("  {s:<24} (alias: {s:<11}) {s}\n", .{ desc.id, alias, desc.display_name });
+        } else {
+            std.debug.print("  {s:<24}                      {s}\n", .{ desc.id, desc.display_name });
+        }
+        if (desc.download_url) |url| {
+            std.debug.print("    {s}\n", .{url});
+        }
     }
-    return false;
-}
 
-fn modelsCommand(allocator: std.mem.Allocator) !void {
-    _ = allocator;
-
-    const models =
-        \\Whisper Models (download to ~/.bobrwhisper/models/):
-        \\
-        \\  tiny    (75 MB)   - Fastest, lower accuracy
-        \\  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin
-        \\
-        \\  base    (142 MB)  - Fast, decent accuracy
-        \\  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin
-        \\
-        \\  small   (466 MB)  - Good balance (recommended)
-        \\  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin
-        \\
-        \\  medium  (1.5 GB)  - High accuracy
-        \\  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin
-        \\
-        \\  large       (3.1 GB)  - Best accuracy
-        \\  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin
-        \\
-        \\  large_turbo (809 MB)  - Near-large accuracy, ~4x faster
-        \\  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin
-        \\
-        \\Download example:
-        \\  mkdir -p ~/.bobrwhisper/models
-        \\  curl -L -o ~/.bobrwhisper/models/ggml-small.bin \
-        \\    https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin
-        \\
-    ;
-    std.debug.print("{s}", .{models});
+    std.debug.print("\nLLM Models (for --format, stored in ~/.bobrwhisper/models/):\n\n", .{});
+    for (LlmFormatter.models) |spec| {
+        std.debug.print("  {s:<16} ({s})\n    {s}\n", .{ spec.id, spec.size_desc, spec.url });
+    }
 }
 
 fn languagesCommand() void {
@@ -729,47 +579,17 @@ fn languagesCommand() void {
 }
 
 fn loadWavFile(allocator: std.mem.Allocator, path: []const u8) ![]f32 {
-    const file = try std.Io.Dir.cwd().openFile(compat.io(), path, .{});
-    defer file.close(compat.io());
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(compat.io(), path, allocator, .limited(512 * 1024 * 1024));
+    defer allocator.free(bytes);
 
-    var header: [44]u8 = undefined;
-    try readFileAll(file, &header);
-
-    if (!std.mem.eql(u8, header[0..4], "RIFF") or !std.mem.eql(u8, header[8..12], "WAVE")) {
-        return error.InvalidWavFile;
+    const decoded = try audio_lib.wav.decode(allocator, bytes, audio_lib.asr_sample_rate);
+    std.debug.print("WAV: {d}Hz, {d}ch, {d}bit\n", .{
+        decoded.source.sample_rate,
+        decoded.source.channels,
+        decoded.source.bits_per_sample,
+    });
+    if (decoded.source.sample_rate != audio_lib.asr_sample_rate) {
+        std.debug.print("Resampled from {d}Hz to {d}Hz\n", .{ decoded.source.sample_rate, audio_lib.asr_sample_rate });
     }
-
-    const channels: u16 = std.mem.readInt(u16, header[22..24], .little);
-    const sample_rate: u32 = std.mem.readInt(u32, header[24..28], .little);
-    const bits_per_sample: u16 = std.mem.readInt(u16, header[34..36], .little);
-
-    std.debug.print("WAV: {d}Hz, {d}ch, {d}bit\n", .{ sample_rate, channels, bits_per_sample });
-
-    if (bits_per_sample != 16) {
-        std.debug.print("Warning: Only 16-bit WAV supported, got {d}-bit\n", .{bits_per_sample});
-        return error.UnsupportedBitDepth;
-    }
-
-    const data_size: u32 = std.mem.readInt(u32, header[40..44], .little);
-    const num_samples = data_size / (@as(u32, channels) * 2);
-    const frame_bytes = @as(usize, channels) * 2;
-
-    // Read entire audio data block at once instead of per-sample
-    const raw = try allocator.alloc(u8, data_size);
-    defer allocator.free(raw);
-    try readFileAll(file, raw);
-
-    var samples = try allocator.alloc(f32, num_samples);
-    errdefer allocator.free(samples);
-
-    simd.dequantizeFromI16(raw, frame_bytes, samples);
-
-    if (sample_rate != 16000) {
-        std.debug.print("Resampling from {d}Hz to 16000Hz\n", .{sample_rate});
-        const resampled = try AudioCapture.resample(allocator, samples, @floatFromInt(sample_rate), 16000.0);
-        allocator.free(samples);
-        return resampled;
-    }
-
-    return samples;
+    return decoded.samples;
 }

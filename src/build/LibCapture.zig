@@ -9,6 +9,50 @@ shared: *std.Build.Step.Compile,
 static: *std.Build.Step.Compile,
 pkg_config: std.Build.LazyPath,
 
+pub const Modules = struct {
+    audio: *std.Build.Module,
+    capture: *std.Build.Module,
+};
+
+/// Create paired `audio` and `capture` Zig modules for any target/optimize.
+/// Used by `BobrWhisperLib`, `BobrWhisperCLI`, and `build.zig` so every target
+/// (including iOS device/simulator cross-compiles) shares one definition.
+pub fn createModules(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) Modules {
+    const audio_module = b.createModule(.{
+        .root_source_file = b.path("src/audio/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const capture_module = b.createModule(.{
+        .root_source_file = b.path("src/capture/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "audio", .module = audio_module }},
+    });
+    linkPlatformDeps(capture_module, target.result.os.tag);
+    return .{
+        .audio = audio_module,
+        .capture = capture_module,
+    };
+}
+
+pub fn linkPlatformDeps(module: *std.Build.Module, os_tag: std.Target.Os.Tag) void {
+    if (os_tag == .linux) {
+        module.linkSystemLibrary("asound", .{});
+    } else if (os_tag.isDarwin()) {
+        module.linkFramework("AudioToolbox", .{});
+        module.linkFramework("CoreFoundation", .{});
+        if (os_tag == .macos) {
+            module.linkFramework("CoreAudio", .{});
+        }
+    }
+}
+
 /// Unlike the audio library this one does link a platform audio API, so it is
 /// not dependency free — but the backend for a host without one reports a runtime
 /// error rather than failing the build, so every target still produces artifacts.
@@ -59,14 +103,15 @@ fn createLibrary(
 
     if (target.result.os.tag.isDarwin()) {
         try AppleSdk.addPaths(b, lib);
-        lib.root_module.linkFramework("AudioToolbox", .{});
-        lib.root_module.linkFramework("CoreFoundation", .{});
     }
+    linkPlatformDeps(lib.root_module, target.result.os.tag);
     return lib;
 }
 
 fn pkgConfig(b: *std.Build, os_tag: std.Target.Os.Tag) std.Build.LazyPath {
-    const private_libs = if (os_tag.isDarwin())
+    const private_libs = if (os_tag == .macos)
+        "-framework AudioToolbox -framework CoreAudio -framework CoreFoundation"
+    else if (os_tag.isDarwin())
         "-framework AudioToolbox -framework CoreFoundation"
     else if (os_tag == .linux)
         "-lasound"
@@ -113,7 +158,7 @@ pub fn addCExample(
     optimize: std.builtin.OptimizeMode,
     source: []const u8,
     name: []const u8,
-) *std.Build.Step.Compile {
+) !*std.Build.Step.Compile {
     const exe = b.addExecutable(.{
         .name = name,
         .root_module = b.createModule(.{
@@ -125,5 +170,8 @@ pub fn addCExample(
     exe.root_module.addCSourceFiles(.{ .files = &.{source} });
     exe.root_module.addIncludePath(b.path("include"));
     exe.root_module.linkLibrary(self.static);
+    if (target.result.os.tag.isDarwin()) {
+        try AppleSdk.addPaths(b, exe);
+    }
     return exe;
 }

@@ -129,6 +129,20 @@ pub fn final(self: *@This(), text: []const u8) !?Snapshot {
     return self.snapshot(.final);
 }
 
+/// Complete the session with an empty final transcript when policy rejects the
+/// decoded text (e.g. silence hallucination). Unlike `final("")`, this clears
+/// any previously frozen prefix so callers can dismiss the overlay cleanly
+/// without hitting `error.StablePrefixConflict`.
+pub fn drop(self: *@This()) ?Snapshot {
+    if (!self.isActive() or self.final_emitted) return null;
+    self.stable.clearRetainingCapacity();
+    self.unstable.clearRetainingCapacity();
+    self.revision += 1;
+    self.final_emitted = true;
+    self.lifecycle = .completed;
+    return self.snapshot(.final);
+}
+
 pub fn snapshot(self: @This(), phase: Phase) Snapshot {
     return .{ .session_id = self.id, .revision = self.revision, .stable_text = self.stable.items, .unstable_text = self.unstable.items, .phase = phase };
 }
@@ -260,4 +274,21 @@ test "asynchronous cleaning applies only to its input revision" {
         initial.revision,
         "Stale rewrite.",
     )) == null);
+}
+
+test "drop clears any frozen prefix and completes the session" {
+    var session = try @This().init(std.testing.allocator, 14, .conservative, .{});
+    defer session.deinit();
+    _ = try session.updateHypothesis("First sentence. Second sentence. changing tail");
+    _ = try session.updateHypothesis("First sentence. Second sentence. changed tail");
+    try std.testing.expect(session.stable.items.len > 0);
+
+    session.beginDraining();
+    const dropped = session.drop() orelse return error.MissingUpdate;
+    try std.testing.expectEqual(Phase.final, dropped.phase);
+    try std.testing.expectEqualStrings("", dropped.stable_text);
+    try std.testing.expectEqualStrings("", dropped.unstable_text);
+    try std.testing.expect(session.final_emitted);
+    try std.testing.expect(!session.isActive());
+    try std.testing.expect(session.drop() == null);
 }

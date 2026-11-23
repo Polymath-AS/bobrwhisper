@@ -9,6 +9,14 @@ const App = @import("App.zig");
 
 pub const version = "0.1.0";
 
+/// Apple's iPhoneOS SDK omits `_dyld_get_image_header_containing_address`,
+/// which Zig 0.16's `std.debug.SelfInfo.MachO` calls for in-process
+/// symbolication. Disabling `SelfInfo` on iOS avoids referencing private dyld
+/// symbols while letting Xcode/CrashReporter symbolicate crashes normally.
+pub const debug = if (builtin.os.tag == .ios) struct {
+    pub const SelfInfo = void;
+} else struct {};
+
 const GPA = std.heap.DebugAllocator(.{});
 var gpa: ?GPA = null;
 var global_allocator: ?std.mem.Allocator = null;
@@ -54,12 +62,15 @@ pub export fn bobrwhisper_app_new(config: ?*const c.RuntimeConfig) ?*App {
     const alloc = global_allocator orelse return null;
     const cfg = config orelse return null;
 
-    const app = App.init(alloc, cfg.*) catch |err| {
+    var app = App.init(alloc, cfg.*) catch |err| {
         std.log.err("Failed to create app: {}", .{err});
         return null;
     };
 
-    const ptr = alloc.create(App) catch return null;
+    const ptr = alloc.create(App) catch {
+        app.deinit();
+        return null;
+    };
     ptr.* = app;
     return ptr;
 }
@@ -69,31 +80,6 @@ pub export fn bobrwhisper_app_free(app: ?*App) void {
     const alloc = global_allocator orelse return;
     a.deinit();
     alloc.destroy(a);
-}
-
-pub export fn bobrwhisper_start_recording(app: ?*App) bool {
-    const a = app orelse return false;
-    a.startRecording() catch return false;
-    return true;
-}
-
-pub export fn bobrwhisper_start_recording_live(app: ?*App, language: ?[*:0]const u8) bool {
-    const a = app orelse return false;
-    const lang = if (language) |l| std.mem.span(l) else "en";
-    a.startRecordingWithLiveTranscription(lang) catch return false;
-    return true;
-}
-
-pub export fn bobrwhisper_stop_recording(app: ?*App) void {
-    const a = app orelse return;
-    a.stopRecording();
-}
-
-pub export fn bobrwhisper_stop_recording_live(app: ?*App, options: ?*const c.TranscribeOptions) bool {
-    const a = app orelse return false;
-    const opts = options orelse return false;
-    a.stopRecordingAndTranscribe(opts.*) catch return false;
-    return true;
 }
 
 pub export fn bobrwhisper_is_recording(app: ?*App) bool {
@@ -155,8 +141,7 @@ pub export fn bobrwhisper_audio_device_at(
         .unknown => "unknown",
     };
     const kind = a.allocator.dupe(u8, kind_text) catch {
-        a.allocator.free(info.id);
-        a.allocator.free(info.name);
+        info.deinit(a.allocator);
         return false;
     };
     out.* = .{
@@ -207,31 +192,15 @@ pub export fn bobrwhisper_model_exists_id(app: ?*App, model_id: ?[*:0]const u8) 
 }
 
 pub export fn bobrwhisper_model_path_id(app: ?*App, model_id: ?[*:0]const u8) c.String {
-    const a = app orelse return c.String.fromSlice("");
-    const id = model_id orelse return c.String.fromSlice("");
-    return a.getModelPathByID(std.mem.span(id)) catch return c.String.fromSlice("");
+    const a = app orelse return c.String.empty;
+    const id = model_id orelse return c.String.empty;
+    return a.getModelPathByID(std.mem.span(id)) catch return c.String.empty;
 }
 
 pub export fn bobrwhisper_model_load_id(app: ?*App, model_id: ?[*:0]const u8) bool {
     const a = app orelse return false;
     const id = model_id orelse return false;
     a.loadModelByID(std.mem.span(id)) catch return false;
-    return true;
-}
-
-pub export fn bobrwhisper_model_exists(app: ?*App, size: c.ModelSize) bool {
-    const a = app orelse return false;
-    return a.modelExists(size);
-}
-
-pub export fn bobrwhisper_model_path(app: ?*App, size: c.ModelSize) c.String {
-    const a = app orelse return c.String.fromSlice("");
-    return a.getModelPath(size) catch return c.String.fromSlice("");
-}
-
-pub export fn bobrwhisper_model_load(app: ?*App, size: c.ModelSize) bool {
-    const a = app orelse return false;
-    a.loadModel(size) catch return false;
     return true;
 }
 
@@ -254,37 +223,9 @@ pub export fn bobrwhisper_settings_write(app: ?*App, settings: ?*const c.Setting
     return true;
 }
 
-pub export fn bobrwhisper_transcribe(
-    app: ?*App,
-    options: ?*const c.TranscribeOptions,
-) bool {
-    const a = app orelse return false;
-    const opts = options orelse return false;
-    a.transcribe(opts.*) catch return false;
-    return true;
-}
-
-pub export fn bobrwhisper_format_text(
-    app: ?*App,
-    input: c.String,
-    tone: c.Tone,
-    callback: c.TranscriptCallback,
-    userdata: ?*anyopaque,
-) bool {
-    const a = app orelse return false;
-    a.formatText(input.toSlice(), tone, callback, userdata) catch return false;
-    return true;
-}
-
-pub export fn bobrwhisper_log_transcript(app: ?*App, transcript: c.String) bool {
-    const a = app orelse return false;
-    a.appendTranscriptLog(transcript.toSlice(), null) catch return false;
-    return true;
-}
-
 pub export fn bobrwhisper_log_recent_json(app: ?*App, limit: usize) c.String {
-    const a = app orelse return c.String.fromSlice("[]");
-    return a.getTranscriptLogRecentJson(limit) catch c.String.fromSlice("[]");
+    const a = app orelse return c.String.empty;
+    return a.getTranscriptLogRecentJson(limit) catch c.String.empty;
 }
 
 pub export fn bobrwhisper_log_clear(app: ?*App) bool {
@@ -298,6 +239,7 @@ pub export fn bobrwhisper_string_free(str: c.String) void {
 }
 
 test "init and deinit" {
+    _ = App;
     const result = bobrwhisper_init();
     try std.testing.expectEqual(@as(c_int, 0), result);
     bobrwhisper_deinit();
@@ -306,4 +248,17 @@ test "init and deinit" {
 test "version" {
     const v = bobrwhisper_version();
     try std.testing.expectEqualStrings("0.1.0", v.toSlice());
+}
+
+test "error returns from string-producing APIs are safe to free" {
+    try std.testing.expectEqual(@as(c_int, 0), bobrwhisper_init());
+    defer bobrwhisper_deinit();
+
+    const p1 = bobrwhisper_model_path_id(null, "whisper-tiny");
+    try std.testing.expect(p1.ptr == null and p1.len == 0);
+    bobrwhisper_string_free(p1);
+
+    const j = bobrwhisper_log_recent_json(null, 10);
+    try std.testing.expect(j.ptr == null and j.len == 0);
+    bobrwhisper_string_free(j);
 }

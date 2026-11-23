@@ -11,6 +11,22 @@ pub fn build(b: *std.Build) !void {
     const deps = try buildpkg.SharedDeps.init(b, &config) orelse return;
     const asr_module = buildpkg.AsrBuild.createModule(b, &deps, config.target, config.optimize);
 
+    // Public audio & capture modules (declared early so tests, libraries, and
+    // benchmarks share a single module graph without duplicate file ownership).
+    const audio_module = b.addModule("bobrwhisper-audio", .{
+        .root_source_file = b.path("src/audio/main.zig"),
+        .target = config.target,
+        .optimize = config.optimize,
+    });
+    const capture_module = b.addModule("bobrwhisper-capture", .{
+        .root_source_file = b.path("src/capture/main.zig"),
+        .target = config.target,
+        .optimize = config.optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "audio", .module = audio_module }},
+    });
+    buildpkg.LibCapture.linkPlatformDeps(capture_module, config.target.result.os.tag);
+
     // Steps
     const run_cli_step = b.step("run-cli", "Run CLI");
     const run_step = b.step("run", "Build and run macOS app");
@@ -19,6 +35,7 @@ pub fn build(b: *std.Build) !void {
     const macos_step = b.step("macos", "Build macOS app via Xcode");
     const ios_step = b.step("ios", "Build iOS app via Xcode");
     const test_step = b.step("test", "Run unit tests");
+    const test_core_step = b.step("test-core", "Run pure-Zig core unit tests (no whisper/llama needed)");
     const test_libwhisper_step = b.step("test-libwhisper", "Run standalone libwhisper tests");
     const test_audio_step = b.step("test-audio", "Run audio processing library tests (no model or device needed)");
     const test_capture_step = b.step("test-capture", "Run capture library tests (no device needed)");
@@ -100,6 +117,8 @@ pub fn build(b: *std.Build) !void {
         .optimize = config.optimize,
     });
     test_root_module.addImport("asr", asr_module);
+    test_root_module.addImport("audio", audio_module);
+    test_root_module.addImport("capture", capture_module);
     const lib_tests = b.addTest(.{
         .root_module = test_root_module,
     });
@@ -107,11 +126,8 @@ pub fn build(b: *std.Build) !void {
     try deps.link(b, lib_tests);
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
 
-    // Sensibility decides whether a transcript ever reaches the user, and it is
-    // pure std — no whisper, no ggml, no model. It gets its own step for the
-    // same reason the audio and capture libraries do, plus a sharper one: the
-    // test binary above currently cannot link on macOS, so routing this policy
-    // only through it would leave it unverified.
+    // Pure-Zig core policy and state-machine tests. None of these need whisper
+    // or llama, so they stay fast and directly testable on every host.
     const sensibility_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/Sensibility.zig"),
@@ -121,7 +137,116 @@ pub fn build(b: *std.Build) !void {
     });
     const run_sensibility_tests = b.addRunArtifact(sensibility_tests);
     test_sensibility_step.dependOn(&run_sensibility_tests.step);
+    test_core_step.dependOn(&run_sensibility_tests.step);
     test_step.dependOn(&run_sensibility_tests.step);
+
+    const pure_core_test_files = [_][]const u8{
+        "src/Postprocess.zig",
+        "src/TranscriptSession.zig",
+        "src/ContextPack.zig",
+        "src/DictionaryStore.zig",
+        "src/TextStitch.zig",
+        "pkg/asr/Recognition.zig",
+    };
+    for (pure_core_test_files) |test_file| {
+        const core_test = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(test_file),
+                .target = config.target,
+                .optimize = config.optimize,
+                .link_libc = true,
+            }),
+        });
+        const run_core_test = b.addRunArtifact(core_test);
+        test_core_step.dependOn(&run_core_test.step);
+        test_step.dependOn(&run_core_test.step);
+    }
+
+    const log_store_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/LogStore.zig"),
+            .target = config.target,
+            .optimize = config.optimize,
+            .link_libc = true,
+        }),
+    });
+    log_store_tests.root_module.linkSystemLibrary("sqlite3", .{});
+    if (config.target.result.os.tag.isDarwin()) {
+        try buildpkg.AppleSdk.addPaths(b, log_store_tests);
+    }
+    const run_log_store_tests = b.addRunArtifact(log_store_tests);
+    test_core_step.dependOn(&run_log_store_tests.step);
+    test_step.dependOn(&run_log_store_tests.step);
+
+    const recorder_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/Recorder.zig"),
+            .target = config.target,
+            .optimize = config.optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "audio", .module = audio_module },
+                .{ .name = "capture", .module = capture_module },
+            },
+        }),
+    });
+    if (config.target.result.os.tag.isDarwin()) {
+        try buildpkg.AppleSdk.addPaths(b, recorder_tests);
+    }
+    const run_recorder_tests = b.addRunArtifact(recorder_tests);
+    test_core_step.dependOn(&run_recorder_tests.step);
+    test_step.dependOn(&run_recorder_tests.step);
+
+    const llm_formatter_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/LlmFormatter.zig"),
+            .target = config.target,
+            .optimize = config.optimize,
+            .link_libc = true,
+        }),
+    });
+    try deps.link(b, llm_formatter_tests);
+    const run_llm_formatter_tests = b.addRunArtifact(llm_formatter_tests);
+    test_core_step.dependOn(&run_llm_formatter_tests.step);
+    test_step.dependOn(&run_llm_formatter_tests.step);
+
+    const snippet_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/snippet.zig"),
+            .target = config.target,
+            .optimize = config.optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "audio", .module = audio_module },
+                .{ .name = "capture", .module = capture_module },
+            },
+        }),
+    });
+    if (config.target.result.os.tag.isDarwin()) {
+        try buildpkg.AppleSdk.addPaths(b, snippet_tests);
+    }
+    const run_snippet_tests = b.addRunArtifact(snippet_tests);
+    test_core_step.dependOn(&run_snippet_tests.step);
+    test_step.dependOn(&run_snippet_tests.step);
+
+    const tune_test_module = b.createModule(.{
+        .root_source_file = b.path("src/tune.zig"),
+        .target = config.target,
+        .optimize = config.optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "asr", .module = asr_module },
+            .{ .name = "audio", .module = audio_module },
+            .{ .name = "capture", .module = capture_module },
+        },
+    });
+    const tune_tests = b.addTest(.{ .root_module = tune_test_module });
+    if (config.target.result.os.tag.isDarwin()) {
+        try buildpkg.AppleSdk.addPaths(b, tune_tests);
+    }
+    const run_tune_tests = b.addRunArtifact(tune_tests);
+    test_core_step.dependOn(&run_tune_tests.step);
+    test_step.dependOn(&run_tune_tests.step);
 
     const libwhisper_test_module = b.createModule(.{
         .root_source_file = b.path("src/libwhisper.zig"),
@@ -138,7 +263,7 @@ pub fn build(b: *std.Build) !void {
 
     // Smoke-test the C ABI from a real C translation unit against the installed
     // static archive. The Zig tests cannot catch header/ABI drift on their own.
-    const c_smoke = libwhisper.addCExample(
+    const c_smoke = try libwhisper.addCExample(
         b,
         &deps,
         "examples/c-smoke/main.c",
@@ -149,41 +274,16 @@ pub fn build(b: *std.Build) !void {
     test_libwhisper_step.dependOn(&run_c_smoke.step);
     test_step.dependOn(&run_c_smoke.step);
 
-    // Audio processing library. It depends on nothing — no whisper, no ggml, no
-    // platform audio API, no model fixture — which is why it has its own test
-    // step: it is the one part of this project that can be worked on and
-    // verified without an Apple toolchain or a microphone.
-    const audio_module = b.addModule("bobrwhisper-audio", .{
-        .root_source_file = b.path("src/audio/main.zig"),
-        .target = config.target,
-        .optimize = config.optimize,
-    });
+    // Audio processing library tests (no whisper, ggml, platform audio, or model fixture).
     const audio_tests = b.addTest(.{ .root_module = audio_module });
     test_audio_step.dependOn(&b.addRunArtifact(audio_tests).step);
     test_step.dependOn(&b.addRunArtifact(audio_tests).step);
 
-    // Capture library. Depends on the audio library for format conversion and on
-    // nothing else; the ASR library is not involved in either direction. Links
-    // the platform audio API, so unlike the audio library it is not dependency
-    // free — but the backend for an unsupported host reports a runtime error
-    // rather than failing to build.
-    const capture_module = b.addModule("bobrwhisper-capture", .{
-        .root_source_file = b.path("src/capture/main.zig"),
-        .target = config.target,
-        .optimize = config.optimize,
-        .link_libc = true,
-        .imports = &.{.{ .name = "audio", .module = audio_module }},
-    });
-    if (config.target.result.os.tag == .linux) {
-        capture_module.linkSystemLibrary("asound", .{});
-    } else if (config.target.result.os.tag.isDarwin()) {
-        // Tests consume the capture module directly rather than through the
-        // LibCapture artifact, so its native framework dependencies must live
-        // on the module as well as on the installed shared/static libraries.
-        capture_module.linkFramework("AudioToolbox", .{});
-        capture_module.linkFramework("CoreFoundation", .{});
-    }
+    // Capture library tests.
     const capture_tests = b.addTest(.{ .root_module = capture_module });
+    if (config.target.result.os.tag.isDarwin()) {
+        try buildpkg.AppleSdk.addPaths(b, capture_tests);
+    }
     test_capture_step.dependOn(&b.addRunArtifact(capture_tests).step);
     test_step.dependOn(&b.addRunArtifact(capture_tests).step);
 
@@ -200,10 +300,13 @@ pub fn build(b: *std.Build) !void {
             .imports = &.{.{ .name = "capture", .module = capture_module }},
         }),
     });
+    if (config.target.result.os.tag.isDarwin()) {
+        try buildpkg.AppleSdk.addPaths(b, libcapture_abi_tests);
+    }
     test_capture_step.dependOn(&b.addRunArtifact(libcapture_abi_tests).step);
     test_step.dependOn(&b.addRunArtifact(libcapture_abi_tests).step);
 
-    const capture_smoke = libcapture.addCExample(
+    const capture_smoke = try libcapture.addCExample(
         b,
         config.target,
         config.optimize,
@@ -294,7 +397,7 @@ pub fn build(b: *std.Build) !void {
     // static archive that `zig build libwhisper` installs. Arguments after `--`
     // are forwarded to the runner, for example:
     //   zig build bench-libwhisper -Doptimize=ReleaseFast -- model.bin audio.wav
-    const bench = libwhisper.addZigExample(
+    const bench = try libwhisper.addZigExample(
         b,
         &deps,
         "examples/bench/main.zig",
