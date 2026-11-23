@@ -31,14 +31,14 @@
 ## Requirements
 
 - macOS 15+ (Apple Silicon recommended)
-- Zig 0.15.0+
+- Zig 0.16.0 (or `nix develop`)
 - Xcode 15+
 
 ## Quick Start
 
 ```bash
 # Clone
-git clone https://github.com/uzaaft/bobrwhisper
+git clone https://github.com/polymath-as/bobrwhisper
 cd bobrwhisper
 
 # Build Zig library + CLI
@@ -231,15 +231,15 @@ Enable signing explicitly for release/distribution builds:
 
 ```bash
 # Signed iOS build (Team ID required)
-zig build ios -Doptimize=Release -Dxcode-sign=true -Dapple-team-id=FCWK5WR45W
+zig build ios -Doptimize=ReleaseFast -Dxcode-sign=true -Dapple-team-id=<YOUR_TEAM_ID>
 
 # Signed macOS build (uses Team ID override; identity optional)
-zig build macos -Doptimize=Release -Dxcode-sign=true -Dapple-team-id=FCWK5WR45W
+zig build macos -Doptimize=ReleaseFast -Dxcode-sign=true -Dapple-team-id=<YOUR_TEAM_ID>
 
 # Optional explicit identity override (Developer ID example)
-zig build macos -Doptimize=Release -Dxcode-sign=true \
-  -Dapple-team-id=FCWK5WR45W \
-  -Dcode-sign-identity="Developer ID Application: Your Name (FCWK5WR45W)"
+zig build macos -Doptimize=ReleaseFast -Dxcode-sign=true \
+  -Dapple-team-id=<YOUR_TEAM_ID> \
+  -Dcode-sign-identity="Developer ID Application: Your Name (<YOUR_TEAM_ID>)"
 ```
 
 If `-Dxcode-sign=true` is set without `-Dapple-team-id`, the build fails fast with a clear error.
@@ -274,14 +274,14 @@ curl -L -o ~/.bobrwhisper/models/llama-3.2-1b-q4_k_m.gguf \
   https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf
 
 # Or Qwen 2.5 0.5B (400 MB) - faster, smaller
-curl -L -o ~/.bobrwhisper/models/qwen2.5-0.5b-q4_k_m.gguf \
+curl -fsSL -o ~/.bobrwhisper/models/qwen2.5-0.5b-instruct-q4_k_m.gguf \
   https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
 ```
 
 ## Usage
 
 1. Launch BobrWhisper (menubar app)
-2. Hold **Fn** key and speak
+2. Hold **Option (⌥) + Space** (configurable in Settings) and speak
 3. Release to transcribe
 4. Text is auto-pasted to active app
 
@@ -306,27 +306,27 @@ curl -L -o ~/.bobrwhisper/models/qwen2.5-0.5b-q4_k_m.gguf \
 
 ```
 bobrwhisper/
-├── build.zig           # Zig build configuration
-├── build.zig.zon       # Dependencies
+├── build.zig               # Zig build configuration
+├── build.zig.zon           # Dependencies (whisper.cpp, llama.cpp)
 ├── include/
-│   ├── bobrwhisper.h   # C API header
+│   ├── bobrwhisper.h       # App C API header
+│   ├── libwhisper.h        # Standalone transcription C API header
+│   ├── bobrwhisper/        # Standalone audio & capture C headers
 │   └── module.modulemap
+├── pkg/
+│   └── asr/                # Whisper.cpp adapter, ModelRegistry, Recognition
 ├── src/
-│   ├── main.zig        # C API exports
-│   ├── c_api.zig       # C type definitions
-│   ├── App.zig         # Main application
-│   ├── Transcriber.zig # Whisper integration
-│   ├── audio/
-│   │   └── AudioCapture.zig
-│   └── build/           # Build helpers (whisper.cpp, llama.cpp)
-└── macos/
-    └── BobrWhisper/
-        ├── App.swift
-        ├── AppDelegate.swift
-        ├── AppState.swift
-        └── Views/
-            ├── MenuBarView.swift
-            └── SettingsView.swift
+│   ├── main.zig            # App C API exports
+│   ├── c_api.zig           # App C ABI types
+│   ├── App.zig             # Session orchestration
+│   ├── Recorder.zig        # Growable session recorder over capture.Stream
+│   ├── LlmFormatter.zig    # Local GGUF catalog, llama.cpp client, prompts
+│   ├── TextStitch.zig      # Overlap-aware transcript stitching
+│   ├── audio/              # Signal processing (SIMD, VAD, level, resample, WAV)
+│   ├── capture/            # Cross-platform mic capture (CoreAudio, ALSA, Ring)
+│   └── build/              # Build helpers (whisper.cpp, llama.cpp, XCFramework)
+├── macos/                  # Native macOS SwiftUI menubar app + tests
+└── ios/                    # Native iOS SwiftUI app + keyboard extension
 ```
 
 ## License

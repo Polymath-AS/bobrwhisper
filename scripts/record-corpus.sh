@@ -79,9 +79,9 @@ record_one() {
     q|Q) printf '  quitting.\n'; exit 0 ;;
   esac
 
-  # The snippet CLI segfaults on shutdown after the WAV+JSON are written;
-  # tolerate the non-zero exit so the script keeps going.
-  "$CLI" snippet --label "$label" "$mode_flag" --tag "$tag" "${DURATION[@]}" || true
+  if ! "$CLI" snippet --label "$label" "$mode_flag" --tag "$tag" "${DURATION[@]}"; then
+    printf '  warning: snippet recording exited non-zero; continuing.\n' >&2
+  fi
 }
 
 run_set() {

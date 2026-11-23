@@ -14,4 +14,4 @@ if [ -f "$RESOURCES_DIR/$MODEL_FILE" ]; then
     exit 0
 fi
 
-curl -L -o "$RESOURCES_DIR/$MODEL_FILE" "$MODEL_URL"
+curl -fsSL -o "$RESOURCES_DIR/$MODEL_FILE" "$MODEL_URL"

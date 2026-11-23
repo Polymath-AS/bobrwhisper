@@ -30,7 +30,7 @@ jobs:
           path: |
             /Users/runner/zig
             .zig-cache
-          key: ${{ runner.os }}-zig-${{ hashFiles('build.zig', 'build.zig.zon', 'build.zig.zon.json', 'src/**/*.zig', 'include/**') }}
+          key: ${{ runner.os }}-zig-${{ hashFiles('build.zig', 'build.zig.zon', 'build.zig.zon.nix', 'src/**/*.zig', 'pkg/**/*.zig', 'include/**') }}
           restore-keys: |
             ${{ runner.os }}-zig-
 
@@ -59,7 +59,7 @@ jobs:
       - name: Build Zig Core XCFramework (with Nix)
         run: |
           nix --extra-experimental-features 'nix-command flakes' \
-            shell nixpkgs#zig -c zig build xcframework -Doptimize=ReleaseFast
+            develop -c zig build xcframework -Doptimize=ReleaseFast
 
       - name: Download VAD Model
         run: |
