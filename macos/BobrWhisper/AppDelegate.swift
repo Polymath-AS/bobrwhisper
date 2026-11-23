@@ -6,7 +6,8 @@ import BobrWhisperKit
 class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     let appState = AppState()
     let permissions = PermissionsCoordinator()
-    private var hotkeyMonitor: Any?
+    private var globalHotkeyMonitor: Any?
+    private var localHotkeyMonitor: Any?
     
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Initialize Zig core
@@ -34,8 +35,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     }
     
     func applicationWillTerminate(_ notification: Notification) {
-        if let monitor = hotkeyMonitor {
+        if let monitor = globalHotkeyMonitor {
             NSEvent.removeMonitor(monitor)
+            globalHotkeyMonitor = nil
+        }
+        if let monitor = localHotkeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            localHotkeyMonitor = nil
         }
         appState.destroyApp()
         bobrwhisper_deinit()
@@ -46,10 +52,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     }
     
     private func setupHotkey() {
-        hotkeyMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.flagsChanged, .keyDown, .keyUp]
-        ) { [weak self] event in
+        let mask: NSEvent.EventTypeMask = [.flagsChanged, .keyDown, .keyUp]
+        globalHotkeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
             self?.handleHotkeyEvent(event)
+        }
+        localHotkeyMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            self?.handleHotkeyEvent(event)
+            return event
         }
     }
     

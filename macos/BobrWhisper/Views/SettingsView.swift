@@ -1,3 +1,4 @@
+import ServiceManagement
 import SwiftUI
 
 struct SettingsView: View {
@@ -90,7 +91,8 @@ struct PermissionStatusRow: View {
 struct GeneralSettingsView: View {
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var permissions: PermissionsCoordinator
-    @AppStorage("launchAtLogin") private var launchAtLogin = false
+    @State private var launchAtLogin = (SMAppService.mainApp.status == .enabled)
+    @State private var launchAtLoginError: String?
     @AppStorage("autoPaste") private var autoPaste = true
     @AppStorage("hotkeyCombo") private var hotkeyCombo = "option+space"
     
@@ -138,7 +140,27 @@ struct GeneralSettingsView: View {
             }
 
             Section("Startup") {
-                Toggle("Launch at login", isOn: $launchAtLogin)
+                Toggle("Launch at login", isOn: Binding(
+                    get: { launchAtLogin },
+                    set: { enabled in
+                        do {
+                            if enabled {
+                                try SMAppService.mainApp.register()
+                            } else {
+                                try SMAppService.mainApp.unregister()
+                            }
+                            launchAtLoginError = nil
+                        } catch {
+                            launchAtLoginError = error.localizedDescription
+                        }
+                        launchAtLogin = (SMAppService.mainApp.status == .enabled)
+                    }
+                ))
+                if let launchAtLoginError {
+                    Text(launchAtLoginError)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             
             Section("Behavior") {
@@ -174,6 +196,7 @@ struct GeneralSettingsView: View {
         .formStyle(.grouped)
         .padding()
         .onAppear {
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
             appState.refreshInputDevices()
         }
     }
@@ -212,10 +235,15 @@ struct ModelsSettingsView: View {
                 }
                 
                 if appState.isDownloading {
-                    HStack {
-                        ProgressView(value: appState.downloadProgress)
+                    HStack(spacing: 8) {
+                        ProgressView(value: appState.downloadProgress, total: 1.0)
                             .progressViewStyle(.linear)
-                        
+
+                        Text("\(Int(appState.downloadProgress * 100))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 36, alignment: .trailing)
+
                         Button("Cancel") {
                             appState.cancelDownload()
                         }
@@ -234,9 +262,14 @@ struct ModelsSettingsView: View {
                 }
 
                 if appState.isDownloadingCleanupModel {
-                    HStack {
-                        ProgressView(value: appState.cleanupModelDownloadProgress)
+                    HStack(spacing: 8) {
+                        ProgressView(value: appState.cleanupModelDownloadProgress, total: 1.0)
                             .progressViewStyle(.linear)
+
+                        Text("\(Int(appState.cleanupModelDownloadProgress * 100))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 36, alignment: .trailing)
 
                         Button("Cancel") {
                             appState.cancelCleanupModelDownload()
@@ -461,7 +494,7 @@ struct AboutView: View {
             
             Spacer()
             
-            Link("GitHub", destination: URL(string: "https://github.com/uzaaft/bobrwhisper")!)
+            Link("GitHub", destination: URL(string: "https://github.com/polymath-as/bobrwhisper")!)
                 .font(.caption)
         }
         .padding()

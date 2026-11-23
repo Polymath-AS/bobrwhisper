@@ -69,7 +69,7 @@ struct SettingsView: View {
                 Text("About BobrWhisper")
             }
             
-            Link(destination: URL(string: "https://github.com/uzaaft/bobrwhisper")!) {
+            Link(destination: URL(string: "https://github.com/polymath-as/bobrwhisper")!) {
                 HStack {
                     Text("GitHub")
                     Spacer()
