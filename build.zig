@@ -37,6 +37,8 @@ pub fn build(b: *std.Build) !void {
     const test_recording_ui_step = b.step("test-recording-ui", "Run live and offline spectrogram UI tests (no device needed)");
     const test_sensibility_step = b.step("test-sensibility", "Run transcript-drop policy tests (no model or device needed)");
     const bench_libwhisper_step = b.step("bench-libwhisper", "Benchmark the standalone libwhisper C API");
+    const bench_suite_step = b.step("bench-suite", "Run unified 4-axis Quality, Latency, RSS & Concurrency benchmark suite");
+    const bench_noise_step = b.step("bench-noise", "Run environmental noise mixing & ASR robustness stress benchmark");
     const bench_simd_step = b.step("bench-simd", "Benchmark the vectorized audio helpers against their scalar originals");
     const bench_downmix_step = b.step("bench-downmix-poop", "Install the fixed-workload downmix benchmark for comparison with poop");
     const libwhisper_step = b.step("libwhisper", "Build and install the standalone libwhisper C library");
@@ -451,4 +453,86 @@ pub fn build(b: *std.Build) !void {
     // or build-wiring drift is caught without requiring a model fixture in CI.
     test_libwhisper_step.dependOn(&bench.step);
     test_step.dependOn(&bench.step);
+
+    // Unified 4-axis Quality + Latency + RSS + Concurrency benchmark suite.
+    // Uses ReleaseFast for realistic inference and postprocessing timings.
+    const suite_opt: std.builtin.OptimizeMode = if (config.optimize == .Debug) .ReleaseFast else config.optimize;
+    const suite_deps = try deps.retargetWithOptimize(b, config.target, suite_opt) orelse return;
+    const suite_asr_module = buildpkg.AsrBuild.createModule(b, &suite_deps, config.target, suite_opt);
+    const suite_audio_module = b.createModule(.{
+        .root_source_file = b.path("src/audio/main.zig"),
+        .target = config.target,
+        .optimize = suite_opt,
+    });
+    const suite_capture_module = b.createModule(.{
+        .root_source_file = b.path("src/capture/main.zig"),
+        .target = config.target,
+        .optimize = suite_opt,
+        .link_libc = true,
+        .imports = &.{.{ .name = "audio", .module = suite_audio_module }},
+    });
+    buildpkg.LibCapture.linkPlatformAudio(suite_capture_module, config.target.result.os.tag);
+    const suite_core_module = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = config.target,
+        .optimize = suite_opt,
+    });
+    suite_core_module.addImport("asr", suite_asr_module);
+    suite_core_module.addImport("audio", suite_audio_module);
+    suite_core_module.addImport("capture", suite_capture_module);
+    suite_core_module.addIncludePath(suite_deps.llama.include_path);
+    suite_core_module.addIncludePath(suite_deps.llama.ggml_include_path);
+    const bench_suite = b.addExecutable(.{
+        .name = "whispy-bench-suite",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/bench-suite/main.zig"),
+            .target = config.target,
+            .optimize = suite_opt,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "asr", .module = suite_asr_module },
+                .{ .name = "whispy_core", .module = suite_core_module },
+            },
+        }),
+    });
+    buildpkg.AsrBuild.addAllBridges(b, bench_suite, &suite_deps, suite_opt);
+    try suite_deps.link(b, bench_suite);
+    const run_bench_suite = b.addRunArtifact(bench_suite);
+    if (b.args) |args| run_bench_suite.addArgs(args);
+    bench_suite_step.dependOn(&run_bench_suite.step);
+    test_step.dependOn(&bench_suite.step);
+
+    // Environmental Noise Mixing & Stress Benchmark Suite (Whisper + TinyASR
+    // across 6 procedural ambient environments + optional real WAVs at Clean/15/10/5/0 dB).
+    const bench_noise = b.addExecutable(.{
+        .name = "whispy-noise-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/noise-bench/main.zig"),
+            .target = config.target,
+            .optimize = suite_opt,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "asr", .module = suite_asr_module },
+                .{ .name = "audio", .module = suite_audio_module },
+                .{ .name = "whispy_core", .module = suite_core_module },
+            },
+        }),
+    });
+    buildpkg.AsrBuild.addAllBridges(b, bench_noise, &suite_deps, suite_opt);
+    try suite_deps.link(b, bench_noise);
+    const run_bench_noise = b.addRunArtifact(bench_noise);
+    if (b.args) |args| run_bench_noise.addArgs(args);
+    bench_noise_step.dependOn(&run_bench_noise.step);
+    test_step.dependOn(&bench_noise.step);
+
+    // Unit tests for the procedural noise generators and active-speech SNR mixer.
+    const noise_gen_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/noise-bench/noise.zig"),
+            .target = config.target,
+            .optimize = config.optimize,
+            .imports = &.{.{ .name = "audio", .module = audio_module }},
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(noise_gen_tests).step);
 }

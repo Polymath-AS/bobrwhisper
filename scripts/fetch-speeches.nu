@@ -36,8 +36,10 @@ def main [
     --title: string # search LibriVox by title instead of using the defaults
     --keep-source # keep the downloaded source audio next to the WAV
 ] {
-    if (which ffmpeg | is-empty) {
-        error make {msg: "ffmpeg is required to resample to 16 kHz mono WAV"}
+    let has_ffmpeg = not (which ffmpeg | is-empty)
+    let has_afconvert = not (which afconvert | is-empty)
+    if (not $has_ffmpeg) and (not $has_afconvert) {
+        error make {msg: "ffmpeg or macOS afconvert is required to resample to 16 kHz mono WAV"}
     }
 
     let books = if ($author | is-not-empty) or ($title | is-not-empty) {
@@ -124,12 +126,27 @@ def fetch-one [book: any, out_dir: string, max_seconds: int, keep_source: bool] 
     }
     if not $downloaded { return null }
 
-    let trim = if $max_seconds > 0 { [-t ($max_seconds | into string)] } else { [] }
-    let result = do {
-        ^ffmpeg -nostdin -loglevel error -y -i $source_path ...$trim -ac 1 -ar 16000 -acodec pcm_s16le $wav_path
-    } | complete
+    let has_ffmpeg = not (which ffmpeg | is-empty)
+    let result = if $has_ffmpeg {
+        let trim = if $max_seconds > 0 { [-t ($max_seconds | into string)] } else { [] }
+        do {
+            ^ffmpeg -nostdin -loglevel error -y -i $source_path ...$trim -ac 1 -ar 16000 -acodec pcm_s16le $wav_path
+        } | complete
+    } else {
+        # macOS fallback using built-in afconvert (+ optional python3 WAV trim)
+        let conv = do {
+            ^afconvert -f WAVE -d LEI16@16000 -c 1 $source_path $wav_path
+        } | complete
+        if $conv.exit_code == 0 and $max_seconds > 0 {
+            do {
+                ^python3 -c 'import sys, wave; p, secs = sys.argv[1], int(sys.argv[2]); r = wave.open(p, "rb"); params = r.getparams(); frames = r.readframes(params.framerate * secs); r.close(); w = wave.open(p, "wb"); w.setparams(params); w.writeframes(frames); w.close()' $wav_path ($max_seconds | into string)
+            } | complete
+        } else {
+            $conv
+        }
+    }
     if $result.exit_code != 0 {
-        print $"warning: ffmpeg failed for ($book.title): ($result.stderr)"
+        print $"warning: audio conversion failed for ($book.title): ($result.stderr)"
         return null
     }
 
