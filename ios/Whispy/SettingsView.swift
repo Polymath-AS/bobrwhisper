@@ -102,10 +102,12 @@ struct SettingsView: View {
             }
             .onAppear {
                 appState.refreshKeyboardInstallationStatus()
+                appState.refreshAppleIntelligenceAvailability()
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
                     appState.refreshKeyboardInstallationStatus()
+                    appState.refreshAppleIntelligenceAvailability()
                 }
             }
         }
@@ -209,6 +211,10 @@ struct SettingsView: View {
                     rowDivider
                 }
 
+                smartFormattingRow
+
+                rowDivider
+
                 Toggle("Quiet speech", isOn: $appState.whisperMode)
                     .font(.system(size: 15, weight: .regular))
                     .foregroundStyle(WhispyTheme.ink)
@@ -218,6 +224,36 @@ struct SettingsView: View {
             }
             .background(groupSurface)
         }
+    }
+
+    private var smartFormattingRow: some View {
+        let availability = appState.appleIntelligenceAvailability
+        let isAvailable = availability.isAvailable
+        let toggleBinding = Binding<Bool>(
+            get: { isAvailable && appState.smartFormattingEnabled },
+            set: { newValue in
+                guard isAvailable else { return }
+                appState.smartFormattingEnabled = newValue
+            }
+        )
+
+        return Toggle(isOn: toggleBinding) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Smart formatting")
+                    .font(.system(size: 15, weight: .regular))
+                    .foregroundStyle(isAvailable ? WhispyTheme.ink : WhispyTheme.inkMuted)
+                Text(availability.settingsSubtitle)
+                    .font(.system(size: 12.5, weight: .regular))
+                    .foregroundStyle(WhispyTheme.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .toggleStyle(InstrumentToggleStyle())
+        .disabled(!isAvailable)
+        .opacity(isAvailable ? 1.0 : 0.65)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .accessibilityLabel("Smart formatting: \(availability.settingsSubtitle)")
     }
 
     // MARK: - KEYBOARD SETUP

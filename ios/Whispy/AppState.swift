@@ -46,6 +46,18 @@ final class AppState: ObservableObject {
             persistSettings()
         }
     }
+    @Published var smartFormattingEnabled: Bool = true {
+        didSet {
+            UserDefaults.standard.set(smartFormattingEnabled, forKey: "smartFormattingEnabled")
+        }
+    }
+    @Published private(set) var appleIntelligenceAvailability: AppleIntelligenceAvailability = AppleIntelligenceFormatter.availabilityStatus()
+
+    var isSmartFormattingAvailable: Bool {
+        appleIntelligenceAvailability.isAvailable
+    }
+
+    var smartFormatter: AppleIntelligenceFormatter = AppleIntelligenceFormatter()
 
     private var app: whispy_app_t?
     private var activeDownloadTask: Task<Void, Never>?
@@ -58,6 +70,9 @@ final class AppState: ObservableObject {
     private var activeSessionID: UInt64 = 0
     private var latestSessionRevision: UInt64 = 0
     private var activeTranscriptPhase: TranscriptPhase = .recognizing
+    private var lastRawStreamingTranscript: String = ""
+    private var activeSmartFormatTask: Task<Void, Never>?
+    private var smartFormattingSessionID: UInt64 = 0
     private var keyboardConsumedActiveSession: Bool = false
     var pendingModelLoadGate = PendingModelLoadRecordingGate()
 
@@ -76,9 +91,11 @@ final class AppState: ObservableObject {
     private var audioSessionObservers: [NSObjectProtocol] = []
 
     /// Optional test seams for deterministic unit tests of Live Activity failure
-    /// fallback and AVAudioSession deactivation without touching system hardware.
+    /// fallback, smart formatting completion, and AVAudioSession deactivation without
+    /// touching system hardware.
     var liveActivityStartOverride: (() -> Bool)?
     var audioSessionDeactivateHook: (() -> Void)?
+    var smartFormatCompletionHook: ((String) -> Void)?
 
     var statusText: String {
         switch status {
@@ -184,6 +201,7 @@ final class AppState: ObservableObject {
 
     init() {
         restoreUserPreferences()
+        refreshAppleIntelligenceAvailability()
         registerAudioSessionObservers()
         registerDarwinObservers()
         registerIntentHandler()
@@ -192,6 +210,7 @@ final class AppState: ObservableObject {
 
     deinit {
         activeDownloadTask?.cancel()
+        activeSmartFormatTask?.cancel()
         endDownloadBackgroundTask()
         WhispyIntentBridge.registerInProcessHandler(nil)
         stopAudioLevelPolling()
@@ -232,7 +251,11 @@ final class AppState: ObservableObject {
             guard let userdata else { return }
             let appState = Unmanaged<AppState>.fromOpaque(userdata).takeUnretainedValue()
             DispatchQueue.main.async {
-                appState.status = Status(cValue: newStatus)
+                let mapped = Status(cValue: newStatus)
+                if appState.smartFormattingSessionID != 0 && (mapped == .ready || mapped == .idle) {
+                    return
+                }
+                appState.status = mapped
                 appState.publishSharedState(notifyTranscript: false)
             }
         }
@@ -244,55 +267,15 @@ final class AppState: ObservableObject {
             let sessionID = update.session_id
             let revision = update.revision
             let phase = AppState.mapTranscriptPhase(update.phase)
-            let isFinal = update.phase == WHISPY_TRANSCRIPT_FINAL
             let appState = Unmanaged<AppState>.fromOpaque(userdata).takeUnretainedValue()
             DispatchQueue.main.async {
-                guard sessionID == appState.activeSessionID,
-                      revision > appState.latestSessionRevision else { return }
-                appState.latestSessionRevision = revision
-                appState.activeTranscriptPhase = phase
-                appState.stableTranscript = stable
-                appState.unstableTranscript = unstable
-                let combined = stable + unstable
-                appState.lastTranscript = combined
-
-                // Publish to App Group BEFORE resetting activeSessionID so the
-                // keyboard receives the exact sessionID + FINAL phase.
-                let finalElapsed = appState.currentElapsedWholeSeconds
-                appState.publishSharedState(
-                    sessionIDOverride: sessionID,
-                    revisionOverride: revision,
-                    phaseOverride: phase,
-                    lastTranscriptOverride: combined,
-                    notifyTranscript: true
+                appState.handleTranscriptUpdate(
+                    sessionID: sessionID,
+                    revision: revision,
+                    phase: phase,
+                    stable: stable,
+                    unstable: unstable
                 )
-
-                if isFinal {
-                    let finalTranscript = combined.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !finalTranscript.isEmpty {
-                        // Zig core owns sqlite persistence; Swift updates in-memory log.
-                        appState.appendTranscriptLogEntry(finalTranscript, persistToStore: false)
-                        if appState.triggeredByActionIntent && !appState.keyboardConsumedActiveSession {
-                            appState.copyToClipboard(finalTranscript)
-                        }
-                    }
-                    appState.triggeredByActionIntent = false
-                    appState.keyboardConsumedActiveSession = false
-                    appState.activeSessionID = 0
-                    appState.liveActivityTranscriptCoalesceWorkItem?.cancel()
-                    appState.liveActivityTranscriptCoalesceWorkItem = nil
-                    // Deactivate AVAudioSession BEFORE ending the Live Activity so we never
-                    // leave an active audio session without an active Live Activity.
-                    appState.deactivateAudioSession()
-                    appState.endLiveActivity(
-                        stable: finalTranscript,
-                        unstable: "",
-                        finalElapsedSeconds: finalElapsed,
-                        immediately: finalTranscript.isEmpty
-                    )
-                } else {
-                    appState.pushLiveActivityTranscriptUpdate()
-                }
             }
         }
         config.on_error = { userdata, error in
@@ -344,6 +327,8 @@ final class AppState: ObservableObject {
 
     func destroyApp() {
         cancelDownload()
+        cancelActiveSmartFormatting()
+        lastRawStreamingTranscript = ""
         stopAudioLevelPolling()
         stopHeartbeat()
         deactivateAudioSession()
@@ -407,7 +392,188 @@ final class AppState: ObservableObject {
 
     func handleSceneActive() {
         refreshKeyboardInstallationStatus()
+        refreshAppleIntelligenceAvailability()
         publishSharedState(notifyTranscript: false)
+    }
+
+    func refreshAppleIntelligenceAvailability() {
+        appleIntelligenceAvailability = smartFormatter.currentAvailability()
+    }
+
+    func beginTranscriptSessionForTesting(_ sessionID: UInt64) {
+        cancelActiveSmartFormatting()
+        activeSessionID = sessionID
+        latestSessionRevision = 0
+        activeTranscriptPhase = .recognizing
+        lastRawStreamingTranscript = ""
+        stableTranscript = ""
+        unstableTranscript = ""
+        lastTranscript = ""
+    }
+
+    private func cancelActiveSmartFormatting() {
+        activeSmartFormatTask?.cancel()
+        activeSmartFormatTask = nil
+        smartFormattingSessionID = 0
+    }
+
+    func handleTranscriptUpdate(
+        sessionID: UInt64,
+        revision: UInt64,
+        phase: TranscriptPhase,
+        stable: String,
+        unstable: String
+    ) {
+        guard sessionID == activeSessionID,
+              revision > latestSessionRevision else { return }
+        latestSessionRevision = revision
+        activeTranscriptPhase = phase
+        stableTranscript = stable
+        unstableTranscript = unstable
+        let combined = stable + unstable
+        lastTranscript = combined
+
+        let isFinal = phase == .final
+        if !isFinal {
+            if !combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                lastRawStreamingTranscript = combined
+            }
+            publishSharedState(
+                sessionIDOverride: sessionID,
+                revisionOverride: revision,
+                phaseOverride: phase,
+                lastTranscriptOverride: combined,
+                notifyTranscript: true
+            )
+            pushLiveActivityTranscriptUpdate()
+            return
+        }
+
+        let finalElapsed = currentElapsedWholeSeconds
+        let finalTranscript = combined.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawCandidate = lastRawStreamingTranscript.isEmpty ? finalTranscript : lastRawStreamingTranscript
+        lastRawStreamingTranscript = ""
+
+        liveActivityTranscriptCoalesceWorkItem?.cancel()
+        liveActivityTranscriptCoalesceWorkItem = nil
+
+        // Deactivate AVAudioSession BEFORE ending the Live Activity or starting async
+        // formatting so we never leave an active audio session open.
+        deactivateAudioSession()
+
+        let formatter = smartFormatter
+        let shouldRunSmartFormat = smartFormattingEnabled
+            && formatter.currentAvailability().isAvailable
+            && !finalTranscript.isEmpty
+            && AppleIntelligenceFormatter.shouldFormat(
+                raw: rawCandidate,
+                cleaned: finalTranscript,
+                mode: tone
+            )
+
+        guard shouldRunSmartFormat else {
+            // Tier 0 bypass or unavailable: 0 ms synchronous finalize.
+            // Publish to App Group BEFORE resetting activeSessionID so the
+            // keyboard receives the exact sessionID + FINAL phase.
+            publishSharedState(
+                sessionIDOverride: sessionID,
+                revisionOverride: revision,
+                phaseOverride: .final,
+                lastTranscriptOverride: combined,
+                notifyTranscript: true
+            )
+            finalizeTranscriptSession(
+                finalTranscript: finalTranscript,
+                finalElapsed: finalElapsed
+            )
+            return
+        }
+
+        // Immediately surface deterministic Clean text to the app, keyboard (as `.cleaning`
+        // so LiveInsertionTracker stays attached to `sessionID`), and Live Activity while
+        // on-device Apple Intelligence polishes asynchronously (hard timeout 1.5s).
+        let capturedTone = tone
+        let capturedTriggeredByIntent = triggeredByActionIntent
+        let capturedKeyboardConsumed = keyboardConsumedActiveSession
+
+        activeTranscriptPhase = .cleaning
+        status = .formatting
+        smartFormattingSessionID = sessionID
+
+        publishSharedState(
+            sessionIDOverride: sessionID,
+            revisionOverride: revision,
+            phaseOverride: .cleaning,
+            lastTranscriptOverride: finalTranscript,
+            notifyTranscript: true
+        )
+        pushLiveActivityLifecycleUpdate(finalElapsedSeconds: finalElapsed)
+
+        activeSmartFormatTask?.cancel()
+        activeSmartFormatTask = Task { [weak self] in
+            let polished = await formatter.format(
+                raw: rawCandidate,
+                cleaned: finalTranscript,
+                mode: capturedTone
+            )
+            await MainActor.run {
+                guard let self,
+                      !Task.isCancelled,
+                      self.smartFormattingSessionID == sessionID else { return }
+                self.activeSmartFormatTask = nil
+                self.smartFormattingSessionID = 0
+
+                let finalRevision = revision + 1
+                self.latestSessionRevision = finalRevision
+                self.activeTranscriptPhase = .final
+                self.stableTranscript = polished
+                self.unstableTranscript = ""
+                self.lastTranscript = polished
+                self.status = .ready
+
+                let shouldCopyToClipboard = (capturedTriggeredByIntent || self.triggeredByActionIntent)
+                    && !(capturedKeyboardConsumed || self.keyboardConsumedActiveSession)
+
+                self.publishSharedState(
+                    sessionIDOverride: sessionID,
+                    revisionOverride: finalRevision,
+                    phaseOverride: .final,
+                    lastTranscriptOverride: polished,
+                    notifyTranscript: true
+                )
+                self.finalizeTranscriptSession(
+                    finalTranscript: polished,
+                    finalElapsed: finalElapsed,
+                    copyToClipboardOverride: shouldCopyToClipboard
+                )
+                self.smartFormatCompletionHook?(polished)
+            }
+        }
+    }
+
+    private func finalizeTranscriptSession(
+        finalTranscript: String,
+        finalElapsed: Int,
+        copyToClipboardOverride: Bool? = nil
+    ) {
+        if !finalTranscript.isEmpty {
+            // Zig core owns sqlite persistence; Swift updates in-memory log.
+            appendTranscriptLogEntry(finalTranscript, persistToStore: false)
+            let shouldCopy = copyToClipboardOverride
+                ?? (triggeredByActionIntent && !keyboardConsumedActiveSession)
+            if shouldCopy {
+                copyToClipboard(finalTranscript)
+            }
+        }
+        triggeredByActionIntent = false
+        keyboardConsumedActiveSession = false
+        activeSessionID = 0
+        endLiveActivity(
+            stable: finalTranscript,
+            unstable: "",
+            finalElapsedSeconds: finalElapsed,
+            immediately: finalTranscript.isEmpty
+        )
     }
 
     func dismissKeyboardBanner() {
@@ -486,6 +652,8 @@ final class AppState: ObservableObject {
 
         let sessionID = whispy_recording_start(app, &options)
         if sessionID != 0 {
+            cancelActiveSmartFormatting()
+            lastRawStreamingTranscript = ""
             activeSessionID = sessionID
             latestSessionRevision = 0
             activeTranscriptPhase = .recognizing
@@ -584,7 +752,22 @@ final class AppState: ObservableObject {
         pendingModelLoadGate.clear()
         liveActivityTranscriptCoalesceWorkItem?.cancel()
         liveActivityTranscriptCoalesceWorkItem = nil
+        let wasSmartFormatting = smartFormattingSessionID != 0
+        cancelActiveSmartFormatting()
+        lastRawStreamingTranscript = ""
         guard let app, isRecording else {
+            if wasSmartFormatting {
+                activeSessionID = 0
+                triggeredByActionIntent = false
+                keyboardConsumedActiveSession = false
+                status = .idle
+                publishSharedState(
+                    sessionIDOverride: 0,
+                    revisionOverride: 0,
+                    phaseOverride: .final,
+                    notifyTranscript: true
+                )
+            }
             if isAudioSessionActive {
                 deactivateAudioSession()
             }
@@ -1092,6 +1275,9 @@ final class AppState: ObservableObject {
         if defaults.object(forKey: "whisperMode") != nil {
             whisperMode = defaults.bool(forKey: "whisperMode")
         }
+        if defaults.object(forKey: "smartFormattingEnabled") != nil {
+            smartFormattingEnabled = defaults.bool(forKey: "smartFormattingEnabled")
+        }
     }
 
     private func persistSettings() {
@@ -1410,6 +1596,8 @@ final class AppState: ObservableObject {
     }
 
     func clearTranscript() {
+        cancelActiveSmartFormatting()
+        lastRawStreamingTranscript = ""
         if let app {
             _ = whispy_log_clear(app)
         }

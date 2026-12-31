@@ -52,6 +52,8 @@
 		B100000000000066 /* OnboardingProgressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000053 /* OnboardingProgressionTests.swift */; };
 		B100000000000067 /* ModelDownloadHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000054 /* ModelDownloadHelper.swift */; };
 		B100000000000068 /* ModelDownloadHelperTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000055 /* ModelDownloadHelperTests.swift */; };
+		B100000000000069 /* AppleIntelligenceFormatter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000056 /* AppleIntelligenceFormatter.swift */; };
+		B100000000000070 /* SmartFormattingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000057 /* SmartFormattingTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -131,6 +133,8 @@
 		B200000000000053 /* OnboardingProgressionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingProgressionTests.swift; sourceTree = "<group>"; };
 		B200000000000054 /* ModelDownloadHelper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelDownloadHelper.swift; sourceTree = "<group>"; };
 		B200000000000055 /* ModelDownloadHelperTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelDownloadHelperTests.swift; sourceTree = "<group>"; };
+		B200000000000056 /* AppleIntelligenceFormatter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleIntelligenceFormatter.swift; sourceTree = "<group>"; };
+		B200000000000057 /* SmartFormattingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SmartFormattingTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -184,6 +188,7 @@
 			children = (
 				B200000000000001 /* App.swift */,
 				B200000000000002 /* AppState.swift */,
+				B200000000000056 /* AppleIntelligenceFormatter.swift */,
 				B200000000000003 /* ContentView.swift */,
 				B200000000000052 /* OnboardingFlowView.swift */,
 				B200000000000004 /* SettingsView.swift */,
@@ -263,6 +268,7 @@
 				B200000000000051 /* KeyboardDictationGestureTests.swift */,
 				B200000000000053 /* OnboardingProgressionTests.swift */,
 				B200000000000055 /* ModelDownloadHelperTests.swift */,
+				B200000000000057 /* SmartFormattingTests.swift */,
 			);
 			path = WhispyTests;
 			sourceTree = "<group>";
@@ -412,6 +418,7 @@
 			files = (
 				B100000000000001 /* App.swift in Sources */,
 				B100000000000002 /* AppState.swift in Sources */,
+				B100000000000069 /* AppleIntelligenceFormatter.swift in Sources */,
 				B100000000000003 /* ContentView.swift in Sources */,
 				B100000000000065 /* OnboardingFlowView.swift in Sources */,
 				B100000000000004 /* SettingsView.swift in Sources */,
@@ -454,6 +461,7 @@
 				B100000000000064 /* KeyboardDictationGestureTests.swift in Sources */,
 				B100000000000066 /* OnboardingProgressionTests.swift in Sources */,
 				B100000000000068 /* ModelDownloadHelperTests.swift in Sources */,
+				B100000000000070 /* SmartFormattingTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
