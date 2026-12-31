@@ -816,16 +816,76 @@ pub fn isModelLoaded(self: *App) bool {
     return self.transcriber != null;
 }
 
+const min_binary_model_bytes: u64 = 1024;
+
+fn openAndReadModelHeader(path: []const u8, header_buf: *[32]u8) ?struct { size: u64, n: usize } {
+    const file = std.Io.Dir.cwd().openFile(compat.io(), path, .{}) catch return null;
+    defer file.close(compat.io());
+
+    const stat = file.stat(compat.io()) catch return null;
+    if (stat.kind != .file or stat.size == 0) return null;
+
+    const want: usize = @intCast(@min(stat.size, header_buf.len));
+    var io_buf: [64]u8 = undefined;
+    var reader = file.readerStreaming(compat.io(), &io_buf);
+    reader.interface.readSliceAll(header_buf[0..want]) catch return null;
+    return .{ .size = stat.size, .n = want };
+}
+
+fn hasGzipMagic(bytes: []const u8) bool {
+    return bytes.len >= 2 and bytes[0] == 0x1f and bytes[1] == 0x8b;
+}
+
+fn startsWithHtml(bytes: []const u8) bool {
+    const trimmed = std.mem.trimStart(u8, bytes, " \t\r\n");
+    return trimmed.len > 0 and trimmed[0] == '<';
+}
+
+fn isValidTinyAsrModelFile(path: []const u8) bool {
+    var header: [32]u8 = undefined;
+    const info = openAndReadModelHeader(path, &header) orelse return false;
+    if (info.n < 4) return false;
+    return header[0] == 'T' and
+        header[1] == 'Z' and
+        header[2] == 'F' and
+        header[3] >= '1' and header[3] <= '7';
+}
+
+fn isValidBinaryModelFile(path: []const u8) bool {
+    var header: [32]u8 = undefined;
+    const info = openAndReadModelHeader(path, &header) orelse return false;
+    if (info.size <= min_binary_model_bytes or info.n == 0) return false;
+    const prefix = header[0..info.n];
+    if (hasGzipMagic(prefix) or startsWithHtml(prefix)) return false;
+    return true;
+}
+
+fn validateModelDescriptorFiles(
+    models_dir: []const u8,
+    descriptor: asr.ModelDescriptor,
+    model_path: []const u8,
+) bool {
+    return switch (descriptor.runtime) {
+        .tinyasr => blk: {
+            if (!isValidTinyAsrModelFile(model_path)) break :blk false;
+            if (descriptor.vad_filename) |vad_filename| {
+                var vad_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const vad_path = std.fmt.bufPrintZ(&vad_path_buf, "{s}/{s}", .{ models_dir, vad_filename }) catch break :blk false;
+                if (!isValidBinaryModelFile(vad_path)) break :blk false;
+            }
+            break :blk true;
+        },
+        .whisper_cpp, .coreml, .onnx, .server => isValidBinaryModelFile(model_path),
+    };
+}
+
 pub fn modelExistsByID(self: *App, model_id: []const u8) bool {
     const descriptor = resolveModelDescriptorByID(model_id) catch return false;
 
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const model_path = self.getModelPathForDescriptor(descriptor, &path_buf) catch return false;
 
-    compat.accessAbsolute(model_path) catch {
-        return false;
-    };
-    return true;
+    return validateModelDescriptorFiles(self.config.getModelsDir(), descriptor, model_path);
 }
 
 pub fn modelExists(self: *App, size: c_api.ModelSize) bool {
@@ -2967,4 +3027,169 @@ test "App applies dictionary replacements and snippets across live and final pat
         "First Whispy sentence. Second sentence. book https://cal.com/uzair.",
         cap.final_text.?,
     );
+}
+
+test "modelExistsByID validates TinyASR TZF header and silero_vad.onnx integrity" {
+    const allocator = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const rel_dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
+    defer allocator.free(rel_dir);
+    const models_dir_z = try allocator.dupeZ(u8, rel_dir);
+    defer allocator.free(models_dir_z);
+
+    var app = try App.init(allocator, .{
+        .userdata = null,
+        .on_status_change = null,
+        .on_transcript = null,
+        .on_error = null,
+        .on_warning = null,
+        .models_dir = models_dir_z.ptr,
+        .config_path = null,
+        .llm_model_path = null,
+        .vad_model_path = null,
+        .whisper_mode = false,
+        .on_transcript_update = null,
+    });
+    defer app.deinit();
+
+    // Missing files -> false.
+    try std.testing.expect(!app.modelExistsByID("tinyasr-en"));
+
+    var valid_vad: [2048]u8 = @splat(0x42);
+    valid_vad[0] = 0x08;
+    valid_vad[1] = 0x07;
+
+    // 1. Raw gzip magic in en-ru-uk.tzf (even with a valid VAD file) -> false.
+    try tmp_dir.dir.writeFile(compat.io(), .{
+        .sub_path = "silero_vad.onnx",
+        .data = &valid_vad,
+    });
+    try tmp_dir.dir.writeFile(compat.io(), .{
+        .sub_path = "en-ru-uk.tzf",
+        .data = &[_]u8{ 0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00 },
+    });
+    try std.testing.expect(!app.modelExistsByID("tinyasr-en"));
+
+    // Invalid TZF version or truncated header -> false.
+    try tmp_dir.dir.writeFile(compat.io(), .{
+        .sub_path = "en-ru-uk.tzf",
+        .data = "TZF8payload",
+    });
+    try std.testing.expect(!app.modelExistsByID("tinyasr-en"));
+    try tmp_dir.dir.writeFile(compat.io(), .{
+        .sub_path = "en-ru-uk.tzf",
+        .data = "TZF",
+    });
+    try std.testing.expect(!app.modelExistsByID("tinyasr-en"));
+
+    // 2. Valid TZF3 header with missing silero_vad.onnx -> false.
+    try tmp_dir.dir.deleteFile(compat.io(), "silero_vad.onnx");
+    try tmp_dir.dir.writeFile(compat.io(), .{
+        .sub_path = "en-ru-uk.tzf",
+        .data = "TZF3\x00\x01\x02\x03",
+    });
+    try std.testing.expect(!app.modelExistsByID("tinyasr-en"));
+
+    // 3. Valid TZF3 header + gzip-poisoned silero_vad.onnx -> false.
+    var gzip_vad: [2048]u8 = @splat(0x00);
+    gzip_vad[0] = 0x1f;
+    gzip_vad[1] = 0x8b;
+    gzip_vad[2] = 0x08;
+    try tmp_dir.dir.writeFile(compat.io(), .{
+        .sub_path = "silero_vad.onnx",
+        .data = &gzip_vad,
+    });
+    try std.testing.expect(!app.modelExistsByID("tinyasr-en"));
+
+    // Valid TZF3 header + HTML or too-small silero_vad.onnx -> false.
+    var html_vad: [2048]u8 = @splat(' ');
+    @memcpy(html_vad[0..15], "<!DOCTYPE html>");
+    try tmp_dir.dir.writeFile(compat.io(), .{
+        .sub_path = "silero_vad.onnx",
+        .data = &html_vad,
+    });
+    try std.testing.expect(!app.modelExistsByID("tinyasr-en"));
+
+    const tiny_vad: [512]u8 = @splat(0x08);
+    try tmp_dir.dir.writeFile(compat.io(), .{
+        .sub_path = "silero_vad.onnx",
+        .data = &tiny_vad,
+    });
+    try std.testing.expect(!app.modelExistsByID("tinyasr-en"));
+
+    // 4. Valid TZF3 header + valid non-gzip silero_vad.onnx (> 1024 B) -> true.
+    try tmp_dir.dir.writeFile(compat.io(), .{
+        .sub_path = "silero_vad.onnx",
+        .data = &valid_vad,
+    });
+    try std.testing.expect(app.modelExistsByID("tinyasr-en"));
+}
+
+test "modelExistsByID rejects HTML, gzip, and truncated Whisper model files" {
+    const allocator = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const rel_dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
+    defer allocator.free(rel_dir);
+    const models_dir_z = try allocator.dupeZ(u8, rel_dir);
+    defer allocator.free(models_dir_z);
+
+    var app = try App.init(allocator, .{
+        .userdata = null,
+        .on_status_change = null,
+        .on_transcript = null,
+        .on_error = null,
+        .on_warning = null,
+        .models_dir = models_dir_z.ptr,
+        .config_path = null,
+        .llm_model_path = null,
+        .vad_model_path = null,
+        .whisper_mode = false,
+        .on_transcript_update = null,
+    });
+    defer app.deinit();
+
+    // Missing file -> false.
+    try std.testing.expect(!app.modelExistsByID("whisper-tiny"));
+
+    // HTML error page > 1024 bytes -> false.
+    var html_bin: [2048]u8 = @splat(' ');
+    @memcpy(html_bin[0..25], "  <html>404 Not Found</html>"[0..25]);
+    try tmp_dir.dir.writeFile(compat.io(), .{
+        .sub_path = "ggml-tiny.bin",
+        .data = &html_bin,
+    });
+    try std.testing.expect(!app.modelExistsByID("whisper-tiny"));
+
+    // Gzip bytes > 1024 bytes -> false.
+    var gzip_bin: [2048]u8 = @splat(0x00);
+    gzip_bin[0] = 0x1f;
+    gzip_bin[1] = 0x8b;
+    gzip_bin[2] = 0x08;
+    try tmp_dir.dir.writeFile(compat.io(), .{
+        .sub_path = "ggml-tiny.bin",
+        .data = &gzip_bin,
+    });
+    try std.testing.expect(!app.modelExistsByID("whisper-tiny"));
+
+    // Too small (<= 1024 bytes) -> false.
+    var small_bin: [1024]u8 = @splat(0x67);
+    @memcpy(small_bin[0..4], "lmgg");
+    try tmp_dir.dir.writeFile(compat.io(), .{
+        .sub_path = "ggml-tiny.bin",
+        .data = &small_bin,
+    });
+    try std.testing.expect(!app.modelExistsByID("whisper-tiny"));
+
+    // Valid non-HTML/non-gzip binary > 1024 bytes -> true.
+    var valid_bin: [2048]u8 = @splat(0x00);
+    @memcpy(valid_bin[0..4], "lmgg");
+    try tmp_dir.dir.writeFile(compat.io(), .{
+        .sub_path = "ggml-tiny.bin",
+        .data = &valid_bin,
+    });
+    try std.testing.expect(app.modelExistsByID("whisper-tiny"));
 }
