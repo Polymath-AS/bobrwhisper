@@ -13,6 +13,8 @@ public struct WhispyActivityAttributes: ActivityAttributes {
         public var isRecording: Bool
         public var isFinalizing: Bool
         public var audioLevel: Float
+        public var wavePhase: Double
+        public var finalElapsedSeconds: Int?
 
         public init(
             committedTail: String = "",
@@ -21,7 +23,9 @@ public struct WhispyActivityAttributes: ActivityAttributes {
             wordCount: Int = 0,
             isRecording: Bool = true,
             isFinalizing: Bool = false,
-            audioLevel: Float = 0
+            audioLevel: Float = 0,
+            wavePhase: Double = 0,
+            finalElapsedSeconds: Int? = nil
         ) {
             self.committedTail = committedTail
             self.partialTail = partialTail
@@ -30,6 +34,8 @@ public struct WhispyActivityAttributes: ActivityAttributes {
             self.isRecording = isRecording
             self.isFinalizing = isFinalizing
             self.audioLevel = audioLevel
+            self.wavePhase = wavePhase
+            self.finalElapsedSeconds = finalElapsedSeconds
         }
 
         public static func from(
@@ -38,6 +44,8 @@ public struct WhispyActivityAttributes: ActivityAttributes {
             isRecording: Bool,
             isFinalizing: Bool,
             audioLevel: Float,
+            wavePhase: Double = 0,
+            finalElapsedSeconds: Int? = nil,
             maxCharacters: Int = 44
         ) -> ContentState {
             let window = LiveTickerFormatter.format(
@@ -52,7 +60,9 @@ public struct WhispyActivityAttributes: ActivityAttributes {
                 wordCount: window.wordCount,
                 isRecording: isRecording,
                 isFinalizing: isFinalizing,
-                audioLevel: audioLevel
+                audioLevel: audioLevel,
+                wavePhase: wavePhase,
+                finalElapsedSeconds: finalElapsedSeconds
             )
         }
     }

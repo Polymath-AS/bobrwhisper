@@ -1,25 +1,34 @@
 import AppIntents
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 public enum WhispyIntentAction: Equatable, Sendable {
     case toggleDictation
     case stopDictation
+    case cancelDictation
+    case copyLastTranscript
 }
 
 public enum WhispyIntentOutcome: Equatable, Sendable {
     case started
     case stopped
+    case cancelled
+    case copied(String)
     case forwardedStart
     case forwardedStop
+    case forwardedCancel
     case unavailable(String)
 }
 
 /// Process-local and cross-process bridge for Whispy AppIntents
-/// (`ToggleWhispyDictationIntent` and `StopWhispyDictationIntent`).
+/// (`ToggleWhispyDictationIntent`, `StopWhispyDictationIntent`,
+/// `CancelWhispyDictationIntent`, and `CopyLastTranscriptIntent`).
 /// - When executed inside the Whispy host app (e.g. Action Button / Shortcuts /
 ///   Back Tap), calls the live `AppState` handler directly.
 /// - When executed from the Live Activity widget extension process, reads the
-///   shared App Group snapshot (for toggle) and posts the matching Darwin command.
+///   shared App Group snapshot (for toggle/copy) and posts the matching Darwin command.
 public enum WhispyIntentBridge {
     private static let lock = NSLock()
     private static var _inProcessHandler: (@Sendable (WhispyIntentAction) -> WhispyIntentOutcome)?
@@ -29,6 +38,11 @@ public enum WhispyIntentBridge {
     }
     private static var _snapshotReader: @Sendable () -> SharedLiveSnapshot = {
         KeyboardSharedState.readSnapshot()
+    }
+    private static var _pasteboardWriter: @Sendable (String) -> Void = { text in
+        #if canImport(UIKit)
+        UIPasteboard.general.string = text
+        #endif
     }
 
     public static func registerInProcessHandler(
@@ -52,12 +66,16 @@ public enum WhispyIntentBridge {
     /// Test seam allowing deterministic unit tests of cross-process fallback behavior.
     public static func setCrossProcessHooks(
         snapshotReader: @escaping @Sendable () -> SharedLiveSnapshot,
-        darwinPoster: @escaping @Sendable (DarwinNotificationName) -> Void
+        darwinPoster: @escaping @Sendable (DarwinNotificationName) -> Void,
+        pasteboardWriter: (@Sendable (String) -> Void)? = nil
     ) {
         lock.lock()
         defer { lock.unlock() }
         _snapshotReader = snapshotReader
         _darwinPoster = darwinPoster
+        if let pasteboardWriter {
+            _pasteboardWriter = pasteboardWriter
+        }
     }
 
     public static func resetCrossProcessHooks() {
@@ -65,6 +83,11 @@ public enum WhispyIntentBridge {
         defer { lock.unlock() }
         _snapshotReader = { KeyboardSharedState.readSnapshot() }
         _darwinPoster = { DarwinNotifier.post($0) }
+        _pasteboardWriter = { text in
+            #if canImport(UIKit)
+            UIPasteboard.general.string = text
+            #endif
+        }
     }
 
     @discardableResult
@@ -73,13 +96,19 @@ public enum WhispyIntentBridge {
         let handler = _inProcessHandler
         let readSnapshot = _snapshotReader
         let postDarwin = _darwinPoster
+        let writePasteboard = _pasteboardWriter
         lock.unlock()
 
         if let handler {
             return handler(action)
         }
 
-        return forwardCrossProcess(action, readSnapshot: readSnapshot, postDarwin: postDarwin)
+        return forwardCrossProcess(
+            action,
+            readSnapshot: readSnapshot,
+            postDarwin: postDarwin,
+            writePasteboard: writePasteboard
+        )
     }
 
     @discardableResult
@@ -89,6 +118,7 @@ public enum WhispyIntentBridge {
         let syncHandler = _inProcessHandler
         let readSnapshot = _snapshotReader
         let postDarwin = _darwinPoster
+        let writePasteboard = _pasteboardWriter
         lock.unlock()
 
         if let asyncHandler {
@@ -98,18 +128,34 @@ public enum WhispyIntentBridge {
             return syncHandler(action)
         }
 
-        return forwardCrossProcess(action, readSnapshot: readSnapshot, postDarwin: postDarwin)
+        return forwardCrossProcess(
+            action,
+            readSnapshot: readSnapshot,
+            postDarwin: postDarwin,
+            writePasteboard: writePasteboard
+        )
     }
 
     private static func forwardCrossProcess(
         _ action: WhispyIntentAction,
         readSnapshot: @Sendable () -> SharedLiveSnapshot,
-        postDarwin: @Sendable (DarwinNotificationName) -> Void
+        postDarwin: @Sendable (DarwinNotificationName) -> Void,
+        writePasteboard: @Sendable (String) -> Void
     ) -> WhispyIntentOutcome {
         switch action {
         case .stopDictation:
             postDarwin(.cmdStop)
             return .forwardedStop
+        case .cancelDictation:
+            postDarwin(.cmdCancel)
+            return .forwardedCancel
+        case .copyLastTranscript:
+            let text = readSnapshot().bestTranscriptText
+            guard !text.isEmpty else {
+                return .unavailable("No transcript available")
+            }
+            writePasteboard(text)
+            return .copied(text)
         case .toggleDictation:
             let snapshot = readSnapshot()
             if snapshot.isRecording {
@@ -137,6 +183,42 @@ public struct StopWhispyDictationIntent: AppIntent, LiveActivityIntent {
 
     public func perform() async throws -> some IntentResult {
         _ = await WhispyIntentBridge.dispatchAsync(.stopDictation)
+        return .result()
+    }
+}
+
+/// Dedicated Cancel intent bound to Live Activity and Dynamic Island interactive Cancel controls.
+/// Intentionally conforms to `LiveActivityIntent` ONLY (NOT `AudioRecordingIntent`).
+public struct CancelWhispyDictationIntent: AppIntent, LiveActivityIntent {
+    public static var title: LocalizedStringResource = "Cancel Whispy Dictation"
+    public static var description = IntentDescription(
+        "Cancel an active Whispy dictation session without saving."
+    )
+    public static var openAppWhenRun: Bool = false
+
+    public init() {}
+
+    public func perform() async throws -> some IntentResult {
+        _ = await WhispyIntentBridge.dispatchAsync(.cancelDictation)
+        return .result()
+    }
+}
+
+/// Dedicated Copy intent bound to the finalized Live Activity / Dynamic Island Copy control.
+/// Intentionally conforms to `LiveActivityIntent` ONLY (NOT `AudioRecordingIntent`).
+/// Reads the latest finalized transcript from `SharedStateStore` when run in the widget
+/// extension process and copies it directly to `UIPasteboard.general`.
+public struct CopyLastTranscriptIntent: AppIntent, LiveActivityIntent {
+    public static var title: LocalizedStringResource = "Copy Last Whispy Transcript"
+    public static var description = IntentDescription(
+        "Copy the latest Whispy transcript to the clipboard."
+    )
+    public static var openAppWhenRun: Bool = false
+
+    public init() {}
+
+    public func perform() async throws -> some IntentResult {
+        _ = await WhispyIntentBridge.dispatchAsync(.copyLastTranscript)
         return .result()
     }
 }

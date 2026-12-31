@@ -67,7 +67,7 @@ struct ContentView: View {
                 hasAppliedLaunchArguments = true
                 let args = ProcessInfo.processInfo.arguments
                 if args.contains("-open-settings") {
-                    DispatchQueue.main.async {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
                         appState.shouldPresentSettings = true
                     }
                 }
@@ -92,6 +92,8 @@ struct ContentView: View {
                     }
                 } else if args.contains("-preview-keyboard-live") {
                     debugShowcaseSurface = .keyboardLive
+                } else if args.contains("-preview-live-activity-showcase") {
+                    debugShowcaseSurface = .liveActivityShowcase
                 } else if args.contains("-preview-live-activity-lockscreen") {
                     debugShowcaseSurface = .lockScreenLiveActivity
                 } else if args.contains("-preview-dynamic-island-expanded") {
@@ -494,7 +496,7 @@ struct ContentView: View {
         if appState.launchedFromKeyboard && appState.isRecording {
             return "\(stamp) · KEYBOARD"
         }
-        return "\(stamp) · \(appState.tone.rawValue.uppercased())"
+        return stamp
     }
 
     private var displayedTranscriptText: String {
@@ -588,7 +590,7 @@ struct ContentView: View {
                         toneSelectorMenu
                     }
                 }
-                .frame(width: 92, alignment: .leading)
+                .frame(width: 104, alignment: .leading)
 
                 Spacer(minLength: 8)
 
@@ -597,7 +599,7 @@ struct ContentView: View {
                 Spacer(minLength: 8)
 
                 Color.clear
-                    .frame(width: 92, height: 1)
+                    .frame(width: 104, height: 1)
             }
             .padding(.horizontal, 24)
             .animation(.easeOut(duration: 0.14), value: thumbGesture.phase)
@@ -605,10 +607,16 @@ struct ContentView: View {
             // Mono instrument readout
             VStack(spacing: 4) {
                 Text(primaryReadoutLine)
-                    .monoSilkscreen(size: 10.5, weight: .medium, color: WhispyTheme.ink)
+                    .monoSilkscreen(
+                        size: 10.5,
+                        weight: .medium,
+                        color: appState.status == .error ? WhispyTheme.danger : WhispyTheme.ink
+                    )
                     .monospacedDigit()
-                Text(secondaryReadoutLine)
-                    .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
+                if !secondaryReadoutLine.isEmpty {
+                    Text(secondaryReadoutLine)
+                        .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
+                }
             }
         }
         .padding(.top, 10)
@@ -746,27 +754,36 @@ struct ContentView: View {
 
     private var toneSelectorMenu: some View {
         Menu {
-            ForEach(Tone.allCases) { option in
-                Button {
-                    appState.tone = option
-                } label: {
-                    if appState.tone == option {
-                        Label(option.rawValue, systemImage: "checkmark")
-                    } else {
-                        Text(option.rawValue)
+            Section("Text Formatting") {
+                ForEach(Tone.allCases) { option in
+                    Button {
+                        appState.tone = option
+                    } label: {
+                        Text(option.displayName)
+                        Text(option.description)
+                        if appState.tone == option {
+                            Image(systemName: "checkmark")
+                        }
                     }
                 }
             }
         } label: {
-            HStack(spacing: 4) {
-                Text(appState.tone.rawValue)
-                    .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.ink)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(WhispyTheme.inkMuted)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("FORMAT")
+                    .monoSilkscreen(size: 8, weight: .medium, color: WhispyTheme.inkMuted)
+                HStack(spacing: 4) {
+                    Image(systemName: appState.tone.icon)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(WhispyTheme.ink)
+                    Text(appState.tone.displayName)
+                        .monoSilkscreen(size: 10, weight: .semibold, color: WhispyTheme.ink)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(WhispyTheme.inkMuted)
+                }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.vertical, 7)
             .background(WhispyTheme.surfaceMuted)
             .overlay(
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
@@ -774,31 +791,26 @@ struct ContentView: View {
             )
             .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
         }
-        .accessibilityLabel("Dictation tone: \(appState.tone.rawValue)")
+        .accessibilityLabel("Text formatting: \(appState.tone.displayName)")
+        .accessibilityHint(appState.tone.description)
     }
 
     private var primaryReadoutLine: String {
-        if appState.isRecording {
-            let words = appState.liveWordCount
-            let wordLabel = words == 1 ? "WORD" : "WORDS"
-            return "\(appState.formattedElapsedDuration) · \(words) \(wordLabel) · \(appState.activeModelMonoLabel)"
-        }
-        if appState.status == .transcribing {
-            return "TRANSCRIBING · \(appState.activeModelMonoLabel)"
-        }
-        if appState.status == .formatting {
-            return "POLISHING · \(appState.activeModelMonoLabel)"
-        }
-        return "READY · \(appState.activeModelMonoLabel)"
+        RecorderReadoutFormatter.primaryLine(
+            isRecording: appState.isRecording,
+            status: appState.status,
+            formattedElapsedDuration: appState.formattedElapsedDuration,
+            liveWordCount: appState.liveWordCount,
+            modelLabel: appState.activeModelMonoLabel
+        )
     }
 
     private var secondaryReadoutLine: String {
-        if appState.isRecording {
-            return thumbGesture.isHolding
-                ? "RELEASE TO STOP · SLIDE LEFT TO LOCK"
-                : "LOCKED · TAP TO STOP"
-        }
-        return "HOLD TO TALK · SLIDE LEFT TO LOCK"
+        RecorderReadoutFormatter.secondaryLine(
+            isRecording: appState.isRecording,
+            isHoldingThumb: thumbGesture.isHolding,
+            status: appState.status
+        )
     }
 
     // MARK: - Strips
@@ -957,6 +969,53 @@ struct ContentView: View {
                     copiedLatest = false
                 }
             }
+        }
+    }
+}
+
+// MARK: - Recorder Instrument Readout Formatter
+
+enum RecorderReadoutFormatter {
+    static func primaryLine(
+        isRecording: Bool,
+        status: Status,
+        formattedElapsedDuration: String,
+        liveWordCount: Int,
+        modelLabel: String
+    ) -> String {
+        if isRecording {
+            let wordLabel = liveWordCount == 1 ? "WORD" : "WORDS"
+            return "\(formattedElapsedDuration) · \(liveWordCount) \(wordLabel) · \(modelLabel)"
+        }
+        switch status {
+        case .transcribing:
+            return "TRANSCRIBING · \(modelLabel)"
+        case .formatting:
+            return "POLISHING · \(modelLabel)"
+        case .error:
+            return "ERROR · \(modelLabel)"
+        case .idle, .ready, .recording:
+            return modelLabel
+        }
+    }
+
+    static func secondaryLine(
+        isRecording: Bool,
+        isHoldingThumb: Bool,
+        status: Status
+    ) -> String {
+        if isRecording {
+            return isHoldingThumb
+                ? "RELEASE TO STOP · SLIDE LEFT TO LOCK"
+                : "LOCKED · TAP TO STOP"
+        }
+        switch status {
+        case .transcribing, .formatting:
+            return "FINALIZING..."
+        case .error:
+            return ""
+        case .idle, .ready, .recording:
+            return "HOLD TO TALK · SLIDE LEFT TO LOCK"
         }
     }
 }
@@ -1247,6 +1306,7 @@ private enum DebugShowcaseSurface {
     case lockScreenLiveActivity
     case dynamicIslandExpanded
     case dynamicIslandCompact
+    case liveActivityShowcase
 }
 
 private struct DebugShowcaseHostView: View {
@@ -1277,6 +1337,8 @@ private struct DebugShowcaseHostView: View {
     private let previewStartedAt = Date().addingTimeInterval(-7)
     private let previewCommitted = "Thursday: move the design review to ten, "
     private let previewPartial = "and ask"
+    private let previewAudioLevel: Float = 0.095
+    private let previewWavePhase: Double = 1.7
 
     var body: some View {
         switch surface {
@@ -1358,7 +1420,8 @@ private struct DebugShowcaseHostView: View {
                         partial: previewPartial,
                         isRecording: true,
                         isFinalizing: false,
-                        audioLevel: 0.09
+                        audioLevel: previewAudioLevel,
+                        wavePhase: previewWavePhase
                     )
                     .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
                     .overlay(
@@ -1389,31 +1452,9 @@ private struct DebugShowcaseHostView: View {
                 .padding(.horizontal, 24)
                 .padding(.top, 232)
 
-                VStack(spacing: 10) {
-                    HStack {
-                        DynamicIslandExpandedLeadingView()
-                        Spacer()
-                        DynamicIslandExpandedTrailingView(startedAt: previewStartedAt)
-                    }
-                    LiveWordTickerView(
-                        committed: previewCommitted,
-                        partial: previewPartial,
-                        isFinalizing: false,
-                        fontSize: 19
-                    )
-                    .padding(.horizontal, 4)
-                    DynamicIslandExpandedBottomView(modelShortName: "TinyASR")
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 16)
-                .background(WhispyTheme.liveBlack)
-                .clipShape(RoundedRectangle(cornerRadius: 36, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 36, style: .continuous)
-                        .strokeBorder(WhispyTheme.liveEmber.opacity(0.32), lineWidth: 1)
-                )
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
+                expandedDynamicIslandPreviewCard
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
             }
 
         case .dynamicIslandCompact:
@@ -1422,28 +1463,13 @@ private struct DebugShowcaseHostView: View {
                     .ignoresSafeArea()
 
                 VStack(spacing: 28) {
-                    // Compact Dynamic Island pill matching real iPhone 17 Pro geometry
-                    HStack(spacing: 0) {
-                        DynamicIslandCompactLeadingView()
-                            .padding(.leading, 14)
-                        Spacer(minLength: 88)
-                        DynamicIslandCompactTrailingView(startedAt: previewStartedAt)
-                            .padding(.trailing, 14)
-                    }
-                    .frame(height: 37)
-                    .frame(width: 238)
-                    .background(WhispyTheme.liveBlack)
-                    .clipShape(Capsule())
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(WhispyTheme.liveEmber.opacity(0.32), lineWidth: 0.75)
-                    )
-                    .padding(.top, 2)
+                    compactDynamicIslandPreviewPill
+                        .padding(.top, 2)
 
                     VStack(alignment: .leading, spacing: 10) {
                         Text("COMPACT · DYNAMIC ISLAND")
                             .monoSilkscreen(size: 10, weight: .medium, color: WhispyTheme.inkMuted)
-                        Text("Live Breath + Ember LED leading; auto-ticking mono timer trailing.")
+                        Text("Audio-reactive Breath + Ember LED leading; auto-ticking mono timer trailing.")
                             .font(.system(size: 14))
                             .foregroundStyle(WhispyTheme.inkMuted)
                     }
@@ -1453,7 +1479,139 @@ private struct DebugShowcaseHostView: View {
                     Spacer()
                 }
             }
+
+        case .liveActivityShowcase:
+            ZStack(alignment: .top) {
+                WhispyTheme.surface
+                    .ignoresSafeArea()
+
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 20) {
+                        // 1. Compact Dynamic Island Pill
+                        VStack(spacing: 8) {
+                            compactDynamicIslandPreviewPill
+                            Text("COMPACT DYNAMIC ISLAND · TAP TO OPEN")
+                                .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 4)
+
+                        // 2. Expanded Dynamic Island (Full-width bottom-region ticker + Cancel & Stop)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("EXPANDED DYNAMIC ISLAND · LIVE RECORDING")
+                                .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
+                                .padding(.horizontal, 4)
+                            expandedDynamicIslandPreviewCard
+                        }
+
+                        // 3. Lock Screen Card (Recording with live Breath + Cancel & Stop)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("LOCK SCREEN · LIVE RECORDING")
+                                .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
+                                .padding(.horizontal, 4)
+                            LockScreenLiveActivityCardView(
+                                startedAt: previewStartedAt,
+                                committed: previewCommitted,
+                                partial: previewPartial,
+                                isRecording: true,
+                                isFinalizing: false,
+                                audioLevel: previewAudioLevel,
+                                wavePhase: previewWavePhase
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+                            )
+                        }
+
+                        // 4. Lock Screen Card (Finalized with frozen timer + interactive Copy button)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("LOCK SCREEN · FINALIZED (4S COPY WINDOW)")
+                                .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
+                                .padding(.horizontal, 4)
+                            LockScreenLiveActivityCardView(
+                                startedAt: previewStartedAt,
+                                committed: "Move the design review to ten and ask the team.",
+                                partial: "",
+                                isRecording: false,
+                                isFinalizing: false,
+                                audioLevel: 0,
+                                wavePhase: 2.55,
+                                finalElapsedSeconds: 9
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                                    .strokeBorder(WhispyTheme.ready.opacity(0.32), lineWidth: 1)
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 28)
+                }
+            }
         }
+    }
+
+    private var compactDynamicIslandPreviewPill: some View {
+        HStack(spacing: 0) {
+            DynamicIslandCompactLeadingView(
+                audioLevel: previewAudioLevel,
+                isRecording: true,
+                wavePhase: previewWavePhase
+            )
+            .padding(.leading, 14)
+            Spacer(minLength: 88)
+            DynamicIslandCompactTrailingView(
+                startedAt: previewStartedAt,
+                isRecording: true
+            )
+            .padding(.trailing, 14)
+        }
+        .frame(height: 37)
+        .frame(width: 238)
+        .background(WhispyTheme.liveBlack)
+        .clipShape(Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(WhispyTheme.liveEmber.opacity(0.35), lineWidth: 0.75)
+        )
+    }
+
+    private var expandedDynamicIslandPreviewCard: some View {
+        VStack(spacing: 10) {
+            HStack {
+                DynamicIslandExpandedLeadingView(
+                    audioLevel: previewAudioLevel,
+                    isRecording: true,
+                    wavePhase: previewWavePhase
+                )
+                Spacer()
+                DynamicIslandExpandedTrailingView(
+                    startedAt: previewStartedAt,
+                    isRecording: true
+                )
+            }
+
+            DynamicIslandExpandedBottomView(
+                modelShortName: "TinyASR",
+                committed: previewCommitted,
+                partial: previewPartial,
+                isRecording: true,
+                isFinalizing: false,
+                audioLevel: previewAudioLevel,
+                wavePhase: previewWavePhase
+            )
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .background(WhispyTheme.liveBlack)
+        .clipShape(RoundedRectangle(cornerRadius: 36, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 36, style: .continuous)
+                .strokeBorder(WhispyTheme.liveEmber.opacity(0.35), lineWidth: 1)
+        )
     }
 }
 #endif

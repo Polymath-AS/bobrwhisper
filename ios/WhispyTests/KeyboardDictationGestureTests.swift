@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreGraphics
+import WhispyKit
 import XCTest
 @testable import Whispy
 
@@ -348,5 +349,108 @@ final class KeyboardDictationGestureTests: XCTestCase {
         XCTAssertTrue(usTime.contains("9:26"), "Expected 12-hour clock for en_US, got: \(usTime)")
         XCTAssertTrue(noTime.contains("21:26"), "Expected 24-hour clock for nb_NO, got: \(noTime)")
         XCTAssertNotEqual(usTime, noTime)
+    }
+
+    // MARK: - Formatting Modes & Legacy Preference Migration
+
+    func testFormattingModesAreHonestCleanAndRawWithLegacyCodeMigration() {
+        XCTAssertEqual(Tone.allCases, [.standard, .raw])
+
+        XCTAssertEqual(Tone.standard.rawValue, "Standard")
+        XCTAssertEqual(Tone.standard.displayName, "Clean")
+        XCTAssertEqual(Tone.standard.description, "Removes filler words & cleans punctuation")
+        XCTAssertEqual(Tone.standard.postprocessMode, WHISPY_POSTPROCESS_CONSERVATIVE)
+
+        XCTAssertEqual(Tone.raw.rawValue, "Raw")
+        XCTAssertEqual(Tone.raw.displayName, "Raw")
+        XCTAssertEqual(Tone.raw.description, "Exact verbatim transcript, no edits")
+        XCTAssertEqual(Tone.raw.postprocessMode, WHISPY_POSTPROCESS_LITERAL)
+
+        // Legacy stored raw values migrate without breaking saved user prefs.
+        XCTAssertEqual(Tone(storedRawValue: "Standard"), .standard)
+        XCTAssertEqual(Tone(storedRawValue: "Clean"), .standard)
+        XCTAssertEqual(Tone(storedRawValue: "Code"), .standard)
+        XCTAssertEqual(Tone(storedRawValue: "Raw"), .raw)
+        XCTAssertEqual(Tone(storedRawValue: "UnknownLegacy"), .standard)
+    }
+
+    // MARK: - Recorder Readout Lines (No Redundant READY, Honest Transcribing/Error)
+
+    func testRecorderReadoutDropsReadyAndFixesTranscribingAndErrorStates() {
+        // Idle & ready: show only the active model label (no "READY · ").
+        let idlePrimary = RecorderReadoutFormatter.primaryLine(
+            isRecording: false,
+            status: .idle,
+            formattedElapsedDuration: "00:00",
+            liveWordCount: 0,
+            modelLabel: "TINYASR EN"
+        )
+        XCTAssertEqual(idlePrimary, "TINYASR EN")
+        XCTAssertFalse(idlePrimary.contains("READY"))
+
+        let readyPrimary = RecorderReadoutFormatter.primaryLine(
+            isRecording: false,
+            status: .ready,
+            formattedElapsedDuration: "00:00",
+            liveWordCount: 0,
+            modelLabel: "TINYASR EN"
+        )
+        XCTAssertEqual(readyPrimary, "TINYASR EN")
+        XCTAssertEqual(
+            RecorderReadoutFormatter.secondaryLine(isRecording: false, isHoldingThumb: false, status: .ready),
+            "HOLD TO TALK · SLIDE LEFT TO LOCK"
+        )
+
+        // Transcribing: shows FINALIZING... instead of stale HOLD TO TALK hint.
+        XCTAssertEqual(
+            RecorderReadoutFormatter.primaryLine(
+                isRecording: false,
+                status: .transcribing,
+                formattedElapsedDuration: "00:05",
+                liveWordCount: 8,
+                modelLabel: "TINYASR EN"
+            ),
+            "TRANSCRIBING · TINYASR EN"
+        )
+        XCTAssertEqual(
+            RecorderReadoutFormatter.secondaryLine(isRecording: false, isHoldingThumb: false, status: .transcribing),
+            "FINALIZING..."
+        )
+
+        // Error: does not show idle ready copy.
+        XCTAssertEqual(
+            RecorderReadoutFormatter.primaryLine(
+                isRecording: false,
+                status: .error,
+                formattedElapsedDuration: "00:00",
+                liveWordCount: 0,
+                modelLabel: "TINYASR EN"
+            ),
+            "ERROR · TINYASR EN"
+        )
+        XCTAssertEqual(
+            RecorderReadoutFormatter.secondaryLine(isRecording: false, isHoldingThumb: false, status: .error),
+            ""
+        )
+
+        // Recording: shows elapsed duration, word count, and gesture-appropriate hint.
+        XCTAssertEqual(
+            RecorderReadoutFormatter.primaryLine(
+                isRecording: true,
+                status: .recording,
+                formattedElapsedDuration: "00:07",
+                liveWordCount: 1,
+                modelLabel: "TINYASR EN"
+            ),
+            "00:07 · 1 WORD · TINYASR EN"
+        )
+        XCTAssertEqual(
+            RecorderReadoutFormatter.secondaryLine(isRecording: true, isHoldingThumb: true, status: .recording),
+            "RELEASE TO STOP · SLIDE LEFT TO LOCK"
+        )
+        XCTAssertEqual(
+            RecorderReadoutFormatter.secondaryLine(isRecording: true, isHoldingThumb: false, status: .recording),
+            "LOCKED · TAP TO STOP"
+        )
     }
 }

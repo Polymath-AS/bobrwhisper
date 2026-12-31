@@ -32,6 +32,7 @@ public struct SharedLiveSnapshot: Codable, Equatable, Sendable {
     public var isModelLoaded: Bool
     public var keyboardFullAccessGranted: Bool
     public var keyboardLastSeenUnixMs: Int64
+    public var lastTranscript: String
     public var updatedAtUnixMs: Int64
 
     private enum CodingKeys: String, CodingKey {
@@ -49,6 +50,7 @@ public struct SharedLiveSnapshot: Codable, Equatable, Sendable {
         case isModelLoaded
         case keyboardFullAccessGranted
         case keyboardLastSeenUnixMs
+        case lastTranscript
         case updatedAtUnixMs
     }
 
@@ -67,6 +69,7 @@ public struct SharedLiveSnapshot: Codable, Equatable, Sendable {
         isModelLoaded: Bool = false,
         keyboardFullAccessGranted: Bool = false,
         keyboardLastSeenUnixMs: Int64 = 0,
+        lastTranscript: String = "",
         updatedAtUnixMs: Int64 = SharedLiveSnapshot.nowUnixMs()
     ) {
         self.sessionID = sessionID
@@ -83,6 +86,7 @@ public struct SharedLiveSnapshot: Codable, Equatable, Sendable {
         self.isModelLoaded = isModelLoaded
         self.keyboardFullAccessGranted = keyboardFullAccessGranted
         self.keyboardLastSeenUnixMs = keyboardLastSeenUnixMs
+        self.lastTranscript = lastTranscript
         self.updatedAtUnixMs = updatedAtUnixMs
     }
 
@@ -102,11 +106,20 @@ public struct SharedLiveSnapshot: Codable, Equatable, Sendable {
         isModelLoaded = try container.decodeIfPresent(Bool.self, forKey: .isModelLoaded) ?? false
         keyboardFullAccessGranted = try container.decodeIfPresent(Bool.self, forKey: .keyboardFullAccessGranted) ?? false
         keyboardLastSeenUnixMs = try container.decodeIfPresent(Int64.self, forKey: .keyboardLastSeenUnixMs) ?? 0
+        lastTranscript = try container.decodeIfPresent(String.self, forKey: .lastTranscript) ?? ""
         updatedAtUnixMs = try container.decodeIfPresent(Int64.self, forKey: .updatedAtUnixMs) ?? SharedLiveSnapshot.nowUnixMs()
     }
 
     public var fullText: String {
         stableText + unstableText
+    }
+
+    public var bestTranscriptText: String {
+        let trimmedLast = lastTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedLast.isEmpty {
+            return trimmedLast
+        }
+        return fullText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public var status: KeyboardStatus {

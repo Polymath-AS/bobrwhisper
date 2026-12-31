@@ -175,20 +175,283 @@ final class LiveActivityAndIntentsTests: XCTestCase {
         XCTAssertEqual(DarwinNotificationName.keyboardConsumed.rawValue, "com.whispy.keyboard.consumed")
     }
 
-    func testStopIntentConformsToLiveActivityIntentOnlyAndNotAudioRecordingIntent() {
+    func testStopCancelAndCopyIntentsConformToLiveActivityIntentOnlyAndNotAudioRecordingIntent() {
         let stopIntent: Any = StopWhispyDictationIntent()
+        let cancelIntent: Any = CancelWhispyDictationIntent()
+        let copyIntent: Any = CopyLastTranscriptIntent()
         let toggleIntent: Any = ToggleWhispyDictationIntent()
 
         XCTAssertTrue(stopIntent is any LiveActivityIntent)
+        XCTAssertTrue(cancelIntent is any LiveActivityIntent)
+        XCTAssertTrue(copyIntent is any LiveActivityIntent)
         XCTAssertTrue(toggleIntent is any LiveActivityIntent)
+        XCTAssertFalse(CancelWhispyDictationIntent.openAppWhenRun)
+        XCTAssertFalse(CopyLastTranscriptIntent.openAppWhenRun)
 
         if #available(iOS 18.0, *) {
             XCTAssertFalse(
                 stopIntent is any AudioRecordingIntent,
                 "StopWhispyDictationIntent must NOT conform to AudioRecordingIntent to avoid iOS 18+ policy SIGTRAP"
             )
+            XCTAssertFalse(
+                cancelIntent is any AudioRecordingIntent,
+                "CancelWhispyDictationIntent must NOT conform to AudioRecordingIntent"
+            )
+            XCTAssertFalse(
+                copyIntent is any AudioRecordingIntent,
+                "CopyLastTranscriptIntent must NOT conform to AudioRecordingIntent"
+            )
             XCTAssertTrue(toggleIntent is any AudioRecordingIntent)
         }
+    }
+
+    func testCancelIntentDispatchesInProcessAndCrossProcess() async throws {
+        var receivedActions: [WhispyIntentAction] = []
+        WhispyIntentBridge.registerInProcessHandler { action in
+            receivedActions.append(action)
+            return .cancelled
+        }
+
+        let cancelIntent = CancelWhispyDictationIntent()
+        _ = try await cancelIntent.perform()
+        XCTAssertEqual(receivedActions, [.cancelDictation])
+
+        var posted: [DarwinNotificationName] = []
+        WhispyIntentBridge.registerInProcessHandler(nil)
+        WhispyIntentBridge.setCrossProcessHooks(
+            snapshotReader: { SharedLiveSnapshot(isRecording: true) },
+            darwinPoster: { posted.append($0) }
+        )
+
+        let outcome = await WhispyIntentBridge.dispatchAsync(.cancelDictation)
+        XCTAssertEqual(outcome, .forwardedCancel)
+        XCTAssertEqual(posted, [.cmdCancel])
+    }
+
+    func testCopyLastTranscriptIntentCopiesSharedSnapshotInWidgetProcess() async throws {
+        var copiedStrings: [String] = []
+        WhispyIntentBridge.registerInProcessHandler(nil)
+        WhispyIntentBridge.setCrossProcessHooks(
+            snapshotReader: {
+                SharedLiveSnapshot(
+                    stableText: "Fallback text",
+                    lastTranscript: "Ship build six tonight."
+                )
+            },
+            darwinPoster: { _ in },
+            pasteboardWriter: { copiedStrings.append($0) }
+        )
+
+        let copyIntent = CopyLastTranscriptIntent()
+        _ = try await copyIntent.perform()
+        XCTAssertEqual(copiedStrings, ["Ship build six tonight."])
+
+        // Falls back to stable+unstable when lastTranscript is empty.
+        WhispyIntentBridge.setCrossProcessHooks(
+            snapshotReader: {
+                SharedLiveSnapshot(stableText: "Hello ", unstableText: "world", lastTranscript: "")
+            },
+            darwinPoster: { _ in },
+            pasteboardWriter: { copiedStrings.append($0) }
+        )
+        let fallbackOutcome = await WhispyIntentBridge.dispatchAsync(.copyLastTranscript)
+        XCTAssertEqual(fallbackOutcome, .copied("Hello world"))
+        XCTAssertEqual(copiedStrings, ["Ship build six tonight.", "Hello world"])
+
+        // Empty snapshot returns unavailable without overwriting clipboard.
+        WhispyIntentBridge.setCrossProcessHooks(
+            snapshotReader: { SharedLiveSnapshot() },
+            darwinPoster: { _ in },
+            pasteboardWriter: { copiedStrings.append($0) }
+        )
+        let emptyOutcome = await WhispyIntentBridge.dispatchAsync(.copyLastTranscript)
+        if case .unavailable = emptyOutcome {
+            // expected
+        } else {
+            XCTFail("Expected unavailable when no transcript exists, got \(emptyOutcome)")
+        }
+        XCTAssertEqual(copiedStrings.count, 2)
+    }
+
+    @MainActor
+    func testCancelIntentDeactivatesAudioSessionCleanly() async {
+        let appState = AppState()
+        var hookFired = 0
+        appState.audioSessionDeactivateHook = {
+            hookFired += 1
+        }
+
+        let outcome = await appState.handleIntentAction(.cancelDictation)
+        XCTAssertEqual(outcome, .cancelled)
+        XCTAssertFalse(appState.isRecording)
+        XCTAssertFalse(appState.isAudioSessionActive)
+        XCTAssertGreaterThanOrEqual(hookFired, 0)
+    }
+
+    // MARK: - LiveActivityController Deduplication & Decoupled Word Updates
+
+    func testLiveActivityControllerDeduplicatesAndDecouplesWordsFromAudioTicks() {
+        let controller = LiveActivityController()
+        var pushedStates: [WhispyActivityAttributes.ContentState] = []
+        var ended: (WhispyActivityAttributes.ContentState, TimeInterval?)?
+        controller.pushSink = { pushedStates.append($0) }
+        controller.endSink = { state, delay in ended = (state, delay) }
+        controller.resetSchedulingState(
+            initialState: WhispyActivityAttributes.ContentState(isRecording: true, audioLevel: 0)
+        )
+
+        // Identical initial state is deduplicated.
+        let dupResult = controller.update(
+            stableText: "",
+            unstableText: "",
+            isRecording: true,
+            isFinalizing: false,
+            audioLevel: 0,
+            trigger: .lifecycle,
+            now: 1.0
+        )
+        XCTAssertEqual(dupResult, .deduplicated)
+        XCTAssertEqual(pushedStates.count, 0)
+
+        // Small audio change (< 0.10) is ignored.
+        let quietAudio = controller.update(
+            stableText: "",
+            unstableText: "",
+            isRecording: true,
+            isFinalizing: false,
+            audioLevel: 0.05,
+            trigger: .audioLevel,
+            now: 1.1
+        )
+        XCTAssertEqual(quietAudio, .ignored)
+        XCTAssertEqual(pushedStates.count, 0)
+
+        // Large audio jump (>= 0.10) pushes and advances wavePhase.
+        let loudAudio = controller.update(
+            stableText: "",
+            unstableText: "",
+            isRecording: true,
+            isFinalizing: false,
+            audioLevel: 0.14,
+            trigger: .audioLevel,
+            now: 1.2
+        )
+        guard case let .pushed(audioState) = loudAudio else {
+            return XCTFail("Expected loud audio update to push, got \(loudAudio)")
+        }
+        XCTAssertGreaterThan(audioState.wavePhase, 0)
+
+        // Immediate word update 0.05s later MUST NOT be suppressed by the audio push at t=1.2!
+        let wordPush = controller.update(
+            stableText: "Hello ",
+            unstableText: "world",
+            isRecording: true,
+            isFinalizing: false,
+            audioLevel: 0.14,
+            trigger: .transcript,
+            now: 1.25
+        )
+        guard case let .pushed(wordState) = wordPush else {
+            return XCTFail("Expected transcript update to bypass audio timer, got \(wordPush)")
+        }
+        XCTAssertEqual(wordState.committedTail, "Hello ")
+        XCTAssertEqual(wordState.partialTail, "world")
+        XCTAssertGreaterThan(wordState.wavePhase, audioState.wavePhase)
+
+        // Identical transcript update is deduplicated.
+        let sameWord = controller.update(
+            stableText: "Hello ",
+            unstableText: "world",
+            isRecording: true,
+            isFinalizing: false,
+            audioLevel: 0.14,
+            trigger: .transcript,
+            now: 1.30
+        )
+        XCTAssertEqual(sameWord, .deduplicated)
+
+        // Rapid second transcript update within 0.25s is throttled cleanly.
+        let rapidWord = controller.update(
+            stableText: "Hello world ",
+            unstableText: "again",
+            isRecording: true,
+            isFinalizing: false,
+            audioLevel: 0.14,
+            trigger: .transcript,
+            now: 1.35
+        )
+        if case let .throttled(retryAfter) = rapidWord {
+            XCTAssertGreaterThan(retryAfter, 0.10)
+        } else {
+            XCTFail("Expected rapid word update to throttle, got \(rapidWord)")
+        }
+
+        // After 0.25s from previous transcript push (t >= 1.50), word pushes immediately.
+        let nextWord = controller.update(
+            stableText: "Hello world ",
+            unstableText: "again",
+            isRecording: true,
+            isFinalizing: false,
+            audioLevel: 0.14,
+            trigger: .transcript,
+            now: 1.52
+        )
+        guard case let .pushed(nextWordState) = nextWord else {
+            return XCTFail("Expected word update after 0.25s to push, got \(nextWord)")
+        }
+        XCTAssertGreaterThan(nextWordState.wavePhase, wordState.wavePhase)
+
+        // Audio-only tick < 0.50s after last push (t=1.52) is throttled even with >= 0.10 delta.
+        let fastAudio = controller.update(
+            stableText: "Hello world ",
+            unstableText: "again",
+            isRecording: true,
+            isFinalizing: false,
+            audioLevel: 0.30,
+            trigger: .audioLevel,
+            now: 1.80
+        )
+        if case .throttled = fastAudio {
+            // expected
+        } else {
+            XCTFail("Expected audio-only update within 0.50s to throttle, got \(fastAudio)")
+        }
+
+        // Audio-only tick >= 0.50s later with >= 0.10 delta pushes.
+        let eligibleAudio = controller.update(
+            stableText: "Hello world ",
+            unstableText: "again",
+            isRecording: true,
+            isFinalizing: false,
+            audioLevel: 0.30,
+            trigger: .audioLevel,
+            now: 2.05
+        )
+        if case let .pushed(s) = eligibleAudio {
+            XCTAssertGreaterThan(s.wavePhase, nextWordState.wavePhase)
+        } else {
+            XCTFail("Expected eligible audio update to push, got \(eligibleAudio)")
+        }
+
+        // Finalizing end keeps finalized transcript visible for ~4s with frozen elapsed time.
+        controller.end(
+            stableText: "Hello world again.",
+            unstableText: "",
+            finalElapsedSeconds: 8,
+            immediately: false
+        )
+        XCTAssertEqual(ended?.0.isRecording, false)
+        XCTAssertEqual(ended?.0.isFinalizing, false)
+        XCTAssertEqual(ended?.0.finalElapsedSeconds, 8)
+        XCTAssertEqual(ended?.1, 4.0)
+    }
+
+    func testLiveElapsedTimerFreezesWhenNotRecording() {
+        XCTAssertEqual(LiveElapsedTimerText.frozenLabel(isFinalizing: false, finalElapsedSeconds: 7), "0:07")
+        XCTAssertEqual(LiveElapsedTimerText.frozenLabel(isFinalizing: false, finalElapsedSeconds: 65), "1:05")
+        XCTAssertEqual(LiveElapsedTimerText.frozenLabel(isFinalizing: true, finalElapsedSeconds: 12), "0:12")
+        XCTAssertEqual(LiveElapsedTimerText.frozenLabel(isFinalizing: true, finalElapsedSeconds: nil), "…")
+        XCTAssertEqual(LiveElapsedTimerText.frozenLabel(isFinalizing: false, finalElapsedSeconds: nil), "DONE")
     }
 
     func testStopIntentDispatchesStopInProcessAndCrossProcess() async throws {

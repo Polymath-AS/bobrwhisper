@@ -4,6 +4,8 @@ import SwiftUI
 import WidgetKit
 
 struct WhispyLiveActivityWidget: Widget {
+    private static let openAppURL = URL(string: "whispy://open")
+
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: WhispyActivityAttributes.self) { context in
             LockScreenLiveActivityCardView(
@@ -12,41 +14,65 @@ struct WhispyLiveActivityWidget: Widget {
                 partial: context.state.partialTail,
                 isRecording: context.state.isRecording,
                 isFinalizing: context.state.isFinalizing,
-                audioLevel: context.state.audioLevel
+                audioLevel: context.state.audioLevel,
+                wavePhase: context.state.wavePhase,
+                finalElapsedSeconds: context.state.finalElapsedSeconds
             )
+            .widgetURL(Self.openAppURL)
             .activityBackgroundTint(WhispyTheme.liveBlack)
             .activitySystemActionForegroundColor(WhispyTheme.liveBone)
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    DynamicIslandExpandedLeadingView()
+                    DynamicIslandExpandedLeadingView(
+                        audioLevel: context.state.audioLevel,
+                        isRecording: context.state.isRecording,
+                        wavePhase: context.state.wavePhase
+                    )
                 }
 
                 DynamicIslandExpandedRegion(.trailing) {
-                    DynamicIslandExpandedTrailingView(startedAt: context.attributes.startedAt)
-                }
-
-                DynamicIslandExpandedRegion(.center) {
-                    LiveWordTickerView(
-                        committed: context.state.committedTail,
-                        partial: context.state.partialTail,
+                    DynamicIslandExpandedTrailingView(
+                        startedAt: context.attributes.startedAt,
+                        isRecording: context.state.isRecording,
                         isFinalizing: context.state.isFinalizing,
-                        fontSize: 19
+                        finalElapsedSeconds: context.state.finalElapsedSeconds
                     )
-                    .padding(.horizontal, 4)
                 }
 
                 DynamicIslandExpandedRegion(.bottom) {
-                    DynamicIslandExpandedBottomView(modelShortName: context.attributes.modelShortName)
+                    DynamicIslandExpandedBottomView(
+                        modelShortName: context.attributes.modelShortName,
+                        committed: context.state.committedTail,
+                        partial: context.state.partialTail,
+                        isRecording: context.state.isRecording,
+                        isFinalizing: context.state.isFinalizing,
+                        audioLevel: context.state.audioLevel,
+                        wavePhase: context.state.wavePhase
+                    )
                 }
             } compactLeading: {
-                DynamicIslandCompactLeadingView()
+                DynamicIslandCompactLeadingView(
+                    audioLevel: context.state.audioLevel,
+                    isRecording: context.state.isRecording,
+                    wavePhase: context.state.wavePhase
+                )
             } compactTrailing: {
-                DynamicIslandCompactTrailingView(startedAt: context.attributes.startedAt)
+                DynamicIslandCompactTrailingView(
+                    startedAt: context.attributes.startedAt,
+                    isRecording: context.state.isRecording,
+                    isFinalizing: context.state.isFinalizing,
+                    finalElapsedSeconds: context.state.finalElapsedSeconds
+                )
             } minimal: {
-                DynamicIslandMinimalGlyphView()
+                DynamicIslandMinimalGlyphView(
+                    audioLevel: context.state.audioLevel,
+                    isRecording: context.state.isRecording,
+                    wavePhase: context.state.wavePhase
+                )
             }
-            .keylineTint(WhispyTheme.liveEmber)
+            .widgetURL(Self.openAppURL)
+            .keylineTint(context.state.isRecording ? WhispyTheme.liveEmber : WhispyTheme.ready)
         }
     }
 }

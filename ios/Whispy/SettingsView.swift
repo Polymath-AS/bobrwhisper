@@ -167,58 +167,47 @@ struct SettingsView: View {
             Text("DICTATION")
                 .monoSilkscreen(size: 10, weight: .medium, color: WhispyTheme.inkMuted)
 
-            VStack(spacing: 0) {
-                // Tone picker row
-                HStack {
-                    Text("Tone")
-                        .font(.system(size: 15, weight: .regular))
-                        .foregroundStyle(WhispyTheme.ink)
-                    Spacer()
-                    Menu {
-                        ForEach(Tone.allCases) { option in
-                            Button {
-                                appState.tone = option
-                            } label: {
-                                if appState.tone == option {
-                                    Label(option.rawValue, systemImage: "checkmark")
-                                } else {
-                                    Text(option.rawValue)
+            VStack(alignment: .leading, spacing: 0) {
+                Text("TEXT FORMATTING")
+                    .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 12)
+                    .padding(.bottom, 4)
+
+                ForEach(Tone.allCases) { option in
+                    let isSelected = appState.tone == option
+                    Button {
+                        appState.tone = option
+                    } label: {
+                        HStack(alignment: .center, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(option.displayName)
+                                    .font(.system(size: 15, weight: isSelected ? .semibold : .regular))
+                                    .foregroundStyle(WhispyTheme.ink)
+                                Text(option.description)
+                                    .font(.system(size: 12.5, weight: .regular))
+                                    .foregroundStyle(WhispyTheme.inkMuted)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            if isSelected {
+                                HStack(spacing: 6) {
+                                    SignalLED(color: WhispyTheme.accent, size: 6.5)
+                                    Text("ACTIVE")
+                                        .monoSilkscreen(size: 9.5, weight: .semibold, color: WhispyTheme.ink)
                                 }
                             }
                         }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(appState.tone.rawValue)
-                                .font(.system(size: 14.5, weight: .regular))
-                                .foregroundStyle(WhispyTheme.inkMuted)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(WhispyTheme.inkMuted)
-                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(option.displayName): \(option.description)")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+
+                    rowDivider
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 13)
-
-                rowDivider
-
-                Toggle("Auto-punctuate", isOn: $appState.autoPunctuate)
-                    .font(.system(size: 15, weight: .regular))
-                    .foregroundStyle(WhispyTheme.ink)
-                    .toggleStyle(InstrumentToggleStyle())
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
-
-                rowDivider
-
-                Toggle("Remove filler words", isOn: $appState.removeFillerWords)
-                    .font(.system(size: 15, weight: .regular))
-                    .foregroundStyle(WhispyTheme.ink)
-                    .toggleStyle(InstrumentToggleStyle())
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
-
-                rowDivider
 
                 Toggle("Quiet speech", isOn: $appState.whisperMode)
                     .font(.system(size: 15, weight: .regular))

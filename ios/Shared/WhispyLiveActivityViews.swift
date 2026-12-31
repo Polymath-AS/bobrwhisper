@@ -1,6 +1,30 @@
 import AppIntents
 import SwiftUI
 
+// MARK: - Live Activity Presentation Helpers
+
+public enum LiveActivityPresentation {
+    public static func breathAmplitude(for audioLevel: Float, isRecording: Bool) -> CGFloat {
+        guard isRecording else { return 0.35 }
+        return CGFloat(min(max(audioLevel / 0.10, 0.45), 1.25))
+    }
+
+    public static func formatElapsed(_ seconds: Int) -> String {
+        let clamped = max(0, seconds)
+        return String(format: "%d:%02d", clamped / 60, clamped % 60)
+    }
+
+    public static func statusColor(isRecording: Bool, isFinalizing: Bool) -> Color {
+        if isRecording {
+            return WhispyTheme.liveEmber
+        }
+        if isFinalizing {
+            return WhispyTheme.liveMuted
+        }
+        return WhispyTheme.ready
+    }
+}
+
 // MARK: - Shared Lock Screen & Dynamic Island Presentation Views
 
 public struct LockScreenLiveActivityCardView: View {
@@ -10,6 +34,8 @@ public struct LockScreenLiveActivityCardView: View {
     public let isRecording: Bool
     public let isFinalizing: Bool
     public let audioLevel: Float
+    public let wavePhase: Double
+    public let finalElapsedSeconds: Int?
 
     public init(
         startedAt: Date,
@@ -17,7 +43,9 @@ public struct LockScreenLiveActivityCardView: View {
         partial: String,
         isRecording: Bool,
         isFinalizing: Bool,
-        audioLevel: Float
+        audioLevel: Float,
+        wavePhase: Double = 0,
+        finalElapsedSeconds: Int? = nil
     ) {
         self.startedAt = startedAt
         self.committed = committed
@@ -25,6 +53,12 @@ public struct LockScreenLiveActivityCardView: View {
         self.isRecording = isRecording
         self.isFinalizing = isFinalizing
         self.audioLevel = audioLevel
+        self.wavePhase = wavePhase
+        self.finalElapsedSeconds = finalElapsedSeconds
+    }
+
+    private var hasText: Bool {
+        !committed.isEmpty || !partial.isEmpty
     }
 
     public var body: some View {
@@ -42,11 +76,17 @@ public struct LockScreenLiveActivityCardView: View {
 
                 HStack(spacing: 5) {
                     SignalLED(
-                        color: isRecording ? WhispyTheme.liveEmber : WhispyTheme.ready,
+                        color: LiveActivityPresentation.statusColor(
+                            isRecording: isRecording,
+                            isFinalizing: isFinalizing
+                        ),
                         size: 6
                     )
                     LiveElapsedTimerText(
                         startedAt: startedAt,
+                        isRecording: isRecording,
+                        isFinalizing: isFinalizing,
+                        finalElapsedSeconds: finalElapsedSeconds,
                         color: WhispyTheme.liveBone
                     )
                 }
@@ -55,23 +95,47 @@ public struct LockScreenLiveActivityCardView: View {
             LiveWordTickerView(
                 committed: committed,
                 partial: partial,
+                isRecording: isRecording,
                 isFinalizing: isFinalizing,
                 fontSize: 21
             )
 
-            HStack(spacing: 14) {
-                let amp = CGFloat(min(max(audioLevel / 0.12, 0.55), 1.15))
-                BreathGlyphView(
-                    strokeColor: WhispyTheme.liveBone,
-                    dotColor: WhispyTheme.liveEmber,
-                    lineWidth: 1.6,
-                    dotSize: 4.5,
-                    amplitudeScale: amp
-                )
-                .frame(maxWidth: .infinity)
-                .frame(height: 18)
+            HStack(spacing: 12) {
+                if isRecording {
+                    BreathGlyphView(
+                        strokeColor: WhispyTheme.liveBone,
+                        dotColor: WhispyTheme.liveEmber,
+                        lineWidth: 1.6,
+                        dotSize: 4.5,
+                        amplitudeScale: LiveActivityPresentation.breathAmplitude(
+                            for: audioLevel,
+                            isRecording: true
+                        ),
+                        phase: CGFloat(wavePhase)
+                    )
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 18)
 
-                LiveActivityStopButton(size: 32)
+                    HStack(spacing: 8) {
+                        LiveActivityCancelButton(size: 32)
+                        LiveActivityStopButton(size: 32)
+                    }
+                } else if isFinalizing {
+                    Text("FINALIZING TRANSCRIPT…")
+                        .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.liveMuted)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                } else {
+                    Text(hasText ? "TRANSCRIPT READY · ON-DEVICE" : "DONE")
+                        .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.liveMuted)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 8)
+
+                    if hasText {
+                        LiveActivityCopyButton()
+                    }
+                }
             }
         }
         .padding(.horizontal, 16)
@@ -81,15 +145,32 @@ public struct LockScreenLiveActivityCardView: View {
 }
 
 public struct DynamicIslandExpandedLeadingView: View {
-    public init() {}
+    public let audioLevel: Float
+    public let isRecording: Bool
+    public let wavePhase: Double
+
+    public init(
+        audioLevel: Float = 0,
+        isRecording: Bool = true,
+        wavePhase: Double = 0
+    ) {
+        self.audioLevel = audioLevel
+        self.isRecording = isRecording
+        self.wavePhase = wavePhase
+    }
 
     public var body: some View {
         HStack(spacing: 6) {
             BreathGlyphView(
                 strokeColor: WhispyTheme.liveBone,
-                dotColor: WhispyTheme.liveEmber,
+                dotColor: isRecording ? WhispyTheme.liveEmber : WhispyTheme.ready,
                 lineWidth: 1.6,
-                dotSize: 3.5
+                dotSize: 3.5,
+                amplitudeScale: LiveActivityPresentation.breathAmplitude(
+                    for: audioLevel,
+                    isRecording: isRecording
+                ),
+                phase: CGFloat(wavePhase)
             )
             .frame(width: 24, height: 13)
 
@@ -105,15 +186,38 @@ public struct DynamicIslandExpandedLeadingView: View {
 
 public struct DynamicIslandExpandedTrailingView: View {
     public let startedAt: Date
+    public let isRecording: Bool
+    public let isFinalizing: Bool
+    public let finalElapsedSeconds: Int?
 
-    public init(startedAt: Date) {
+    public init(
+        startedAt: Date,
+        isRecording: Bool = true,
+        isFinalizing: Bool = false,
+        finalElapsedSeconds: Int? = nil
+    ) {
         self.startedAt = startedAt
+        self.isRecording = isRecording
+        self.isFinalizing = isFinalizing
+        self.finalElapsedSeconds = finalElapsedSeconds
     }
 
     public var body: some View {
         HStack(spacing: 5) {
-            SignalLED(color: WhispyTheme.liveEmber, size: 6)
-            LiveElapsedTimerText(startedAt: startedAt, color: WhispyTheme.liveBone)
+            SignalLED(
+                color: LiveActivityPresentation.statusColor(
+                    isRecording: isRecording,
+                    isFinalizing: isFinalizing
+                ),
+                size: 6
+            )
+            LiveElapsedTimerText(
+                startedAt: startedAt,
+                isRecording: isRecording,
+                isFinalizing: isFinalizing,
+                finalElapsedSeconds: finalElapsedSeconds,
+                color: WhispyTheme.liveBone
+            )
         }
         .padding(.trailing, 4)
     }
@@ -121,37 +225,108 @@ public struct DynamicIslandExpandedTrailingView: View {
 
 public struct DynamicIslandExpandedBottomView: View {
     public let modelShortName: String
+    public let committed: String
+    public let partial: String
+    public let isRecording: Bool
+    public let isFinalizing: Bool
+    public let audioLevel: Float
+    public let wavePhase: Double
 
-    public init(modelShortName: String) {
+    public init(
+        modelShortName: String,
+        committed: String = "",
+        partial: String = "",
+        isRecording: Bool = true,
+        isFinalizing: Bool = false,
+        audioLevel: Float = 0,
+        wavePhase: Double = 0
+    ) {
         self.modelShortName = modelShortName
+        self.committed = committed
+        self.partial = partial
+        self.isRecording = isRecording
+        self.isFinalizing = isFinalizing
+        self.audioLevel = audioLevel
+        self.wavePhase = wavePhase
+    }
+
+    private var hasText: Bool {
+        !committed.isEmpty || !partial.isEmpty
+    }
+
+    private var footerLabel: String {
+        if isRecording {
+            return "\(modelShortName.uppercased()) · ON-DEVICE"
+        }
+        if isFinalizing {
+            return "FINALIZING…"
+        }
+        return hasText ? "READY · TAP COPY" : "DONE"
     }
 
     public var body: some View {
-        HStack {
-            Text("\(modelShortName.uppercased()) · ON-DEVICE")
-                .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.liveMuted)
-                .lineLimit(1)
+        VStack(alignment: .leading, spacing: 10) {
+            LiveWordTickerView(
+                committed: committed,
+                partial: partial,
+                isRecording: isRecording,
+                isFinalizing: isFinalizing,
+                fontSize: 19
+            )
 
-            Spacer(minLength: 8)
+            HStack(spacing: 10) {
+                Text(footerLabel)
+                    .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.liveMuted)
+                    .lineLimit(1)
 
-            LiveActivityStopButton(size: 30)
+                Spacer(minLength: 8)
+
+                if isRecording {
+                    HStack(spacing: 8) {
+                        LiveActivityCancelButton(size: 30)
+                        LiveActivityStopButton(size: 30)
+                    }
+                } else if !isFinalizing && hasText {
+                    LiveActivityCopyButton()
+                }
+            }
         }
         .padding(.horizontal, 4)
-        .padding(.top, 4)
+        .padding(.top, 2)
     }
 }
 
 public struct DynamicIslandCompactLeadingView: View {
-    public init() {}
+    public let audioLevel: Float
+    public let isRecording: Bool
+    public let wavePhase: Double
+
+    public init(
+        audioLevel: Float = 0,
+        isRecording: Bool = true,
+        wavePhase: Double = 0
+    ) {
+        self.audioLevel = audioLevel
+        self.isRecording = isRecording
+        self.wavePhase = wavePhase
+    }
 
     public var body: some View {
         HStack(spacing: 4) {
-            SignalLED(color: WhispyTheme.liveEmber, size: 5)
+            SignalLED(
+                color: isRecording ? WhispyTheme.liveEmber : WhispyTheme.ready,
+                size: 5
+            )
             BreathGlyphView(
                 strokeColor: WhispyTheme.liveBone,
-                dotColor: WhispyTheme.liveEmber,
+                dotColor: isRecording ? WhispyTheme.liveEmber : WhispyTheme.ready,
                 lineWidth: 1.4,
-                dotSize: 3.0
+                dotSize: 3.0,
+                amplitudeScale: LiveActivityPresentation.breathAmplitude(
+                    for: audioLevel,
+                    isRecording: isRecording
+                ),
+                phase: CGFloat(wavePhase)
             )
             .frame(width: 20, height: 11)
         }
@@ -160,46 +335,83 @@ public struct DynamicIslandCompactLeadingView: View {
 
 public struct DynamicIslandCompactTrailingView: View {
     public let startedAt: Date
+    public let isRecording: Bool
+    public let isFinalizing: Bool
+    public let finalElapsedSeconds: Int?
 
-    public init(startedAt: Date) {
+    public init(
+        startedAt: Date,
+        isRecording: Bool = true,
+        isFinalizing: Bool = false,
+        finalElapsedSeconds: Int? = nil
+    ) {
         self.startedAt = startedAt
+        self.isRecording = isRecording
+        self.isFinalizing = isFinalizing
+        self.finalElapsedSeconds = finalElapsedSeconds
     }
 
     public var body: some View {
-        LiveElapsedTimerText(startedAt: startedAt, color: WhispyTheme.liveEmber)
+        LiveElapsedTimerText(
+            startedAt: startedAt,
+            isRecording: isRecording,
+            isFinalizing: isFinalizing,
+            finalElapsedSeconds: finalElapsedSeconds,
+            color: isRecording ? WhispyTheme.liveEmber : WhispyTheme.ready
+        )
     }
 }
 
 public struct DynamicIslandMinimalGlyphView: View {
-    public init() {}
+    public let audioLevel: Float
+    public let isRecording: Bool
+    public let wavePhase: Double
+
+    public init(
+        audioLevel: Float = 0,
+        isRecording: Bool = true,
+        wavePhase: Double = 0
+    ) {
+        self.audioLevel = audioLevel
+        self.isRecording = isRecording
+        self.wavePhase = wavePhase
+    }
 
     public var body: some View {
         BreathGlyphView(
             strokeColor: WhispyTheme.liveBone,
-            dotColor: WhispyTheme.liveEmber,
+            dotColor: isRecording ? WhispyTheme.liveEmber : WhispyTheme.ready,
             lineWidth: 1.4,
-            dotSize: 3.0
+            dotSize: 3.0,
+            amplitudeScale: LiveActivityPresentation.breathAmplitude(
+                for: audioLevel,
+                isRecording: isRecording
+            ),
+            phase: CGFloat(wavePhase)
         )
         .frame(width: 18, height: 10)
     }
 }
 
-// MARK: - Right-to-Left Fading Word Ticker
+// MARK: - Smooth Right-to-Left Fading Word Ticker
 
 public struct LiveWordTickerView: View {
     public let committed: String
     public let partial: String
+    public let isRecording: Bool
     public let isFinalizing: Bool
     public let fontSize: CGFloat
 
     public init(
         committed: String,
         partial: String,
+        isRecording: Bool = true,
         isFinalizing: Bool,
         fontSize: CGFloat
     ) {
         self.committed = committed
         self.partial = partial
+        self.isRecording = isRecording
         self.isFinalizing = isFinalizing
         self.fontSize = fontSize
     }
@@ -214,27 +426,27 @@ public struct LiveWordTickerView: View {
             .frame(height: fontSize * 1.32)
             .overlay(alignment: .trailing) {
                 HStack(spacing: 2) {
-                    Group {
-                        if hasText {
-                            (Text(committed).foregroundColor(WhispyTheme.liveBone)
-                                + Text(partial).foregroundColor(WhispyTheme.liveBone.opacity(0.45)))
-                                .font(.system(size: fontSize, weight: .regular, design: .serif))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .id(committed + "|" + partial)
-                                .transition(.push(from: .trailing))
-                        } else {
-                            Text(isFinalizing ? "Finishing up…" : "Listening…")
-                                .font(.system(size: fontSize, weight: .regular, design: .serif))
-                                .foregroundStyle(WhispyTheme.liveMuted)
-                                .lineLimit(1)
-                        }
+                    if hasText {
+                        (Text(committed).foregroundColor(WhispyTheme.liveBone)
+                            + Text(partial).foregroundColor(WhispyTheme.liveBone.opacity(0.48)))
+                            .font(.system(size: fontSize, weight: .regular, design: .serif))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .contentTransition(.interpolate)
+                    } else {
+                        Text(isFinalizing ? "Finishing up…" : (isRecording ? "Listening…" : "Done"))
+                            .font(.system(size: fontSize, weight: .regular, design: .serif))
+                            .foregroundStyle(WhispyTheme.liveMuted)
+                            .lineLimit(1)
+                            .contentTransition(.interpolate)
                     }
 
-                    Rectangle()
-                        .fill(WhispyTheme.liveEmber)
-                        .frame(width: 1.8, height: fontSize * 0.96)
-                        .padding(.leading, 1)
+                    if isRecording || isFinalizing {
+                        Rectangle()
+                            .fill(WhispyTheme.liveEmber)
+                            .frame(width: 1.8, height: fontSize * 0.96)
+                            .padding(.leading, 1)
+                    }
                 }
             }
             .clipped()
@@ -242,7 +454,7 @@ public struct LiveWordTickerView: View {
                 LinearGradient(
                     stops: [
                         .init(color: .clear, location: 0.0),
-                        .init(color: .black, location: hasText ? 0.38 : 0.05),
+                        .init(color: .black, location: hasText ? 0.24 : 0.04),
                         .init(color: .black, location: 1.0),
                     ],
                     startPoint: .leading,
@@ -252,24 +464,52 @@ public struct LiveWordTickerView: View {
     }
 }
 
-// MARK: - Auto-Ticking Mono Timer & Interactive Stop Button
+// MARK: - Auto-Ticking / Freezing Mono Timer & Interactive Controls
 
 public struct LiveElapsedTimerText: View {
     public let startedAt: Date
+    public let isRecording: Bool
+    public let isFinalizing: Bool
+    public let finalElapsedSeconds: Int?
     public let color: Color
 
-    public init(startedAt: Date, color: Color) {
+    public init(
+        startedAt: Date,
+        isRecording: Bool = true,
+        isFinalizing: Bool = false,
+        finalElapsedSeconds: Int? = nil,
+        color: Color
+    ) {
         self.startedAt = startedAt
+        self.isRecording = isRecording
+        self.isFinalizing = isFinalizing
+        self.finalElapsedSeconds = finalElapsedSeconds
         self.color = color
     }
 
+    public static func frozenLabel(
+        isFinalizing: Bool,
+        finalElapsedSeconds: Int?
+    ) -> String {
+        if let finalElapsedSeconds {
+            return LiveActivityPresentation.formatElapsed(finalElapsedSeconds)
+        }
+        return isFinalizing ? "…" : "DONE"
+    }
+
     public var body: some View {
-        Text(timerInterval: startedAt...Date.distantFuture, countsDown: false)
-            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-            .monospacedDigit()
-            .foregroundStyle(color)
-            .multilineTextAlignment(.trailing)
-            .frame(width: 36, alignment: .trailing)
+        Group {
+            if isRecording {
+                Text(timerInterval: startedAt...Date.distantFuture, countsDown: false)
+            } else {
+                Text(Self.frozenLabel(isFinalizing: isFinalizing, finalElapsedSeconds: finalElapsedSeconds))
+            }
+        }
+        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+        .monospacedDigit()
+        .foregroundStyle(color)
+        .multilineTextAlignment(.trailing)
+        .frame(width: 38, alignment: .trailing)
     }
 }
 
@@ -294,5 +534,58 @@ public struct LiveActivityStopButton: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Stop Whispy dictation")
+    }
+}
+
+public struct LiveActivityCancelButton: View {
+    public let size: CGFloat
+
+    public init(size: CGFloat) {
+        self.size = size
+    }
+
+    public var body: some View {
+        Button(intent: CancelWhispyDictationIntent()) {
+            ZStack {
+                Circle()
+                    .fill(WhispyTheme.liveSurface)
+                    .frame(width: size, height: size)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(WhispyTheme.liveLine, lineWidth: 1)
+                    )
+
+                Image(systemName: "xmark")
+                    .font(.system(size: size * 0.38, weight: .semibold))
+                    .foregroundStyle(WhispyTheme.liveBone)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Cancel Whispy dictation")
+    }
+}
+
+public struct LiveActivityCopyButton: View {
+    public init() {}
+
+    public var body: some View {
+        Button(intent: CopyLastTranscriptIntent()) {
+            HStack(spacing: 5) {
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 11, weight: .semibold))
+                Text("COPY")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .tracking(0.8)
+            }
+            .foregroundStyle(WhispyTheme.liveBlack)
+            .padding(.horizontal, 11)
+            .frame(height: 30)
+            .background(
+                Capsule()
+                    .fill(WhispyTheme.liveEmber)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Copy Whispy transcript")
     }
 }

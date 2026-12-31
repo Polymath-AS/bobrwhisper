@@ -40,18 +40,6 @@ final class AppState: ObservableObject {
             persistSettings()
         }
     }
-    @Published var removeFillerWords: Bool = true {
-        didSet {
-            UserDefaults.standard.set(removeFillerWords, forKey: "removeFillerWords")
-            persistSettings()
-        }
-    }
-    @Published var autoPunctuate: Bool = true {
-        didSet {
-            UserDefaults.standard.set(autoPunctuate, forKey: "autoPunctuate")
-            persistSettings()
-        }
-    }
     @Published var whisperMode: Bool = false {
         didSet {
             UserDefaults.standard.set(whisperMode, forKey: "whisperMode")
@@ -75,8 +63,8 @@ final class AppState: ObservableObject {
 
     private var audioLevelTimer: Timer?
     private var lastSharedAudioLevelPush: TimeInterval = 0
-    private var lastLiveActivityPush: TimeInterval = 0
     private let liveActivityController = LiveActivityController()
+    private var liveActivityTranscriptCoalesceWorkItem: DispatchWorkItem?
     private var warningClearWorkItem: DispatchWorkItem?
     private var heartbeatTimer: Timer?
     private var isDuckingOthers: Bool = false
@@ -270,10 +258,12 @@ final class AppState: ObservableObject {
 
                 // Publish to App Group BEFORE resetting activeSessionID so the
                 // keyboard receives the exact sessionID + FINAL phase.
+                let finalElapsed = appState.currentElapsedWholeSeconds
                 appState.publishSharedState(
                     sessionIDOverride: sessionID,
                     revisionOverride: revision,
                     phaseOverride: phase,
+                    lastTranscriptOverride: combined,
                     notifyTranscript: true
                 )
 
@@ -289,16 +279,19 @@ final class AppState: ObservableObject {
                     appState.triggeredByActionIntent = false
                     appState.keyboardConsumedActiveSession = false
                     appState.activeSessionID = 0
+                    appState.liveActivityTranscriptCoalesceWorkItem?.cancel()
+                    appState.liveActivityTranscriptCoalesceWorkItem = nil
                     // Deactivate AVAudioSession BEFORE ending the Live Activity so we never
                     // leave an active audio session without an active Live Activity.
                     appState.deactivateAudioSession()
                     appState.endLiveActivity(
-                        stable: stable,
-                        unstable: unstable,
-                        immediately: false
+                        stable: finalTranscript,
+                        unstable: "",
+                        finalElapsedSeconds: finalElapsed,
+                        immediately: finalTranscript.isEmpty
                     )
                 } else {
-                    appState.updateLiveActivityIfNeeded(force: false)
+                    appState.pushLiveActivityTranscriptUpdate()
                 }
             }
         }
@@ -545,11 +538,14 @@ final class AppState: ObservableObject {
         if let completion {
             postStopCallbacks.append(completion)
         }
+        liveActivityTranscriptCoalesceWorkItem?.cancel()
+        liveActivityTranscriptCoalesceWorkItem = nil
+        let finalElapsed = currentElapsedWholeSeconds
         stopAudioLevelPolling()
         isRecording = false
         status = .transcribing
         let sessionID = activeSessionID
-        updateLiveActivityIfNeeded(force: true)
+        pushLiveActivityLifecycleUpdate(finalElapsedSeconds: finalElapsed)
         publishSharedState(notifyTranscript: false)
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -567,7 +563,12 @@ final class AppState: ObservableObject {
                     self.triggeredByActionIntent = false
                     self.errorMessage = "Failed to transcribe recording"
                     self.status = .error
-                    self.endLiveActivity(stable: self.stableTranscript, unstable: self.unstableTranscript, immediately: true)
+                    self.endLiveActivity(
+                        stable: self.stableTranscript,
+                        unstable: self.unstableTranscript,
+                        finalElapsedSeconds: finalElapsed,
+                        immediately: true
+                    )
                     self.publishSharedState(notifyTranscript: false)
                 }
                 let callbacks = self.postStopCallbacks
@@ -581,10 +582,13 @@ final class AppState: ObservableObject {
 
     func cancelRecording() {
         pendingModelLoadGate.clear()
+        liveActivityTranscriptCoalesceWorkItem?.cancel()
+        liveActivityTranscriptCoalesceWorkItem = nil
         guard let app, isRecording else {
             if isAudioSessionActive {
                 deactivateAudioSession()
             }
+            endLiveActivity(stable: "", unstable: "", finalElapsedSeconds: nil, immediately: true)
             return
         }
         let sessionID = activeSessionID
@@ -602,7 +606,7 @@ final class AppState: ObservableObject {
         status = .idle
         whispy_recording_cancel(app, sessionID)
         deactivateAudioSession()
-        endLiveActivity(stable: "", unstable: "", immediately: true)
+        endLiveActivity(stable: "", unstable: "", finalElapsedSeconds: nil, immediately: true)
         publishSharedState(
             sessionIDOverride: 0,
             revisionOverride: 0,
@@ -750,6 +754,7 @@ final class AppState: ObservableObject {
         sessionIDOverride: UInt64? = nil,
         revisionOverride: UInt64? = nil,
         phaseOverride: TranscriptPhase? = nil,
+        lastTranscriptOverride: String? = nil,
         notifyTranscript: Bool
     ) {
         let existing = KeyboardSharedState.readSnapshot()
@@ -762,6 +767,19 @@ final class AppState: ObservableObject {
         if mergedLastSeen != keyboardLastSeenUnixMs {
             keyboardLastSeenUnixMs = mergedLastSeen
         }
+
+        let resolvedLastTranscript: String = {
+            if let override = lastTranscriptOverride, !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return override
+            }
+            if !lastTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return lastTranscript
+            }
+            if let logText = transcriptLog.first?.text, !logText.isEmpty {
+                return logText
+            }
+            return existing.lastTranscript
+        }()
 
         let now = SharedLiveSnapshot.nowUnixMs()
         let heartbeat: Int64 = (isRecording || isWarmForKeyboard || UIApplication.shared.applicationState == .active)
@@ -782,6 +800,7 @@ final class AppState: ObservableObject {
             isModelLoaded: isModelLoaded,
             keyboardFullAccessGranted: mergedFullAccess,
             keyboardLastSeenUnixMs: mergedLastSeen,
+            lastTranscript: resolvedLastTranscript,
             updatedAtUnixMs: now
         )
         KeyboardSharedState.writeSnapshot(snapshot)
@@ -807,9 +826,16 @@ final class AppState: ObservableObject {
                 self.lastSharedAudioLevelPush = now
                 self.publishSharedState(notifyTranscript: false)
             }
-            if now - self.lastLiveActivityPush >= 0.85 {
-                self.updateLiveActivityIfNeeded(force: false)
-            }
+            _ = self.liveActivityController.update(
+                stableText: self.stableTranscript,
+                unstableText: self.unstableTranscript,
+                isRecording: self.isRecording,
+                isFinalizing: self.status == .transcribing || self.status == .formatting,
+                audioLevel: level,
+                finalElapsedSeconds: nil,
+                trigger: .audioLevel,
+                now: now
+            )
         }
     }
 
@@ -837,6 +863,23 @@ final class AppState: ObservableObject {
                 deactivateAudioSession()
             }
             return .stopped
+
+        case .cancelDictation:
+            pendingModelLoadGate.clear()
+            cancelRecording()
+            return .cancelled
+
+        case .copyLastTranscript:
+            let localCandidate = (!lastTranscript.isEmpty ? lastTranscript : latestTranscriptText)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = localCandidate.isEmpty
+                ? KeyboardSharedState.readSnapshot().bestTranscriptText
+                : localCandidate
+            guard !text.isEmpty else {
+                return .unavailable("No transcript available")
+            }
+            copyToClipboard(text)
+            return .copied(text)
 
         case .toggleDictation:
             createApp()
@@ -866,12 +909,20 @@ final class AppState: ObservableObject {
         }
     }
 
+    private var currentElapsedWholeSeconds: Int {
+        if let started = recordingStartedAt {
+            return max(0, Int(Date().timeIntervalSince(started).rounded(.down)))
+        }
+        return max(0, Int(elapsedSeconds.rounded(.down)))
+    }
+
     @discardableResult
     private func startLiveActivity(startedAt: Date) -> Bool {
         if let override = liveActivityStartOverride {
             return override()
         }
-        lastLiveActivityPush = CFAbsoluteTimeGetCurrent()
+        liveActivityTranscriptCoalesceWorkItem?.cancel()
+        liveActivityTranscriptCoalesceWorkItem = nil
         return liveActivityController.start(
             modelShortName: activeModelDisplayName,
             languageCode: "EN",
@@ -879,25 +930,53 @@ final class AppState: ObservableObject {
         )
     }
 
-    private func updateLiveActivityIfNeeded(force: Bool) {
-        let now = CFAbsoluteTimeGetCurrent()
-        if !force && (now - lastLiveActivityPush < 0.65) {
-            return
-        }
-        lastLiveActivityPush = now
-        liveActivityController.update(
+    private func pushLiveActivityTranscriptUpdate() {
+        let result = liveActivityController.update(
             stableText: stableTranscript,
             unstableText: unstableTranscript,
             isRecording: isRecording,
             isFinalizing: status == .transcribing || status == .formatting,
-            audioLevel: audioLevel
+            audioLevel: audioLevel,
+            finalElapsedSeconds: nil,
+            trigger: .transcript
+        )
+        if case let .throttled(retryAfter) = result {
+            liveActivityTranscriptCoalesceWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.isRecording else { return }
+                self.liveActivityTranscriptCoalesceWorkItem = nil
+                self.pushLiveActivityTranscriptUpdate()
+            }
+            liveActivityTranscriptCoalesceWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.02, retryAfter), execute: work)
+        } else {
+            liveActivityTranscriptCoalesceWorkItem?.cancel()
+            liveActivityTranscriptCoalesceWorkItem = nil
+        }
+    }
+
+    private func pushLiveActivityLifecycleUpdate(finalElapsedSeconds: Int? = nil) {
+        _ = liveActivityController.update(
+            stableText: stableTranscript,
+            unstableText: unstableTranscript,
+            isRecording: isRecording,
+            isFinalizing: status == .transcribing || status == .formatting,
+            audioLevel: audioLevel,
+            finalElapsedSeconds: finalElapsedSeconds,
+            trigger: .lifecycle
         )
     }
 
-    private func endLiveActivity(stable: String, unstable: String, immediately: Bool) {
+    private func endLiveActivity(
+        stable: String,
+        unstable: String,
+        finalElapsedSeconds: Int? = nil,
+        immediately: Bool
+    ) {
         liveActivityController.end(
             stableText: stable,
             unstableText: unstable,
+            finalElapsedSeconds: finalElapsedSeconds,
             immediately: immediately
         )
     }
@@ -972,7 +1051,7 @@ final class AppState: ObservableObject {
         warningMessage = nil
         if startSystemLiveActivity {
             _ = startLiveActivity(startedAt: start)
-            updateLiveActivityIfNeeded(force: true)
+            pushLiveActivityLifecycleUpdate()
         }
     }
 
@@ -1010,12 +1089,6 @@ final class AppState: ObservableObject {
         if let rawTone = defaults.string(forKey: "tone") {
             tone = Tone(storedRawValue: rawTone)
         }
-        if defaults.object(forKey: "removeFillerWords") != nil {
-            removeFillerWords = defaults.bool(forKey: "removeFillerWords")
-        }
-        if defaults.object(forKey: "autoPunctuate") != nil {
-            autoPunctuate = defaults.bool(forKey: "autoPunctuate")
-        }
         if defaults.object(forKey: "whisperMode") != nil {
             whisperMode = defaults.bool(forKey: "whisperMode")
         }
@@ -1024,10 +1097,11 @@ final class AppState: ObservableObject {
     private func persistSettings() {
         guard let app else { return }
 
+        let applyCleanup = tone != .raw
         var settings = whispy_settings_s()
         settings.tone = tone.cValue
-        settings.remove_filler_words = removeFillerWords
-        settings.auto_punctuate = autoPunctuate
+        settings.remove_filler_words = applyCleanup
+        settings.auto_punctuate = applyCleanup
         settings.use_llm_formatting = false
         settings.custom_prompt = nil
         settings.whisper_mode = whisperMode
@@ -1593,10 +1667,57 @@ struct SpeechModelDescriptor: Identifiable, Equatable {
     }
 }
 
+enum LiveActivityUpdateTrigger: Equatable {
+    case transcript
+    case audioLevel
+    case lifecycle
+}
+
+enum LiveActivityUpdateResult: Equatable {
+    case pushed(WhispyActivityAttributes.ContentState)
+    case deduplicated
+    case throttled(retryAfter: TimeInterval)
+    case ignored
+}
+
 /// Manages the iOS Lock Screen & Dynamic Island Live Activity lifecycle using 100% public `ActivityKit`.
 /// All asynchronous `update`/`end` operations are strictly serialized on a FIFO task chain so
 /// updates can never reorder behind an `end` call.
-private final class LiveActivityController {
+///
+/// Transcript updates are strictly decoupled from idle audio-level ticks:
+/// - Transcript text changes push immediately (with a `0.25 s` throttle against prior transcript pushes only).
+/// - Audio-level-only updates push only when `abs(delta) >= 0.10` and `>= 0.50 s` elapsed.
+/// - Semantic duplicates are deduplicated so identical states are never pushed.
+/// - Every pushed state monotonically advances `wavePhase` so the Breath wave progresses smoothly.
+final class LiveActivityController {
+    static let transcriptThrottleInterval: TimeInterval = 0.25
+    static let audioThrottleInterval: TimeInterval = 0.50
+    static let audioLevelDeltaThreshold: Float = 0.10
+    static let wavePhaseIncrement: Double = 0.85
+    static let finalizedDisplaySeconds: TimeInterval = 4.0
+
+    private struct SemanticState: Equatable {
+        let committedTail: String
+        let partialTail: String
+        let hasLeadingTrim: Bool
+        let wordCount: Int
+        let isRecording: Bool
+        let isFinalizing: Bool
+        let finalElapsedSeconds: Int?
+        let quantizedAudioLevel: Int
+
+        init(_ state: WhispyActivityAttributes.ContentState) {
+            committedTail = state.committedTail
+            partialTail = state.partialTail
+            hasLeadingTrim = state.hasLeadingTrim
+            wordCount = state.wordCount
+            isRecording = state.isRecording
+            isFinalizing = state.isFinalizing
+            finalElapsedSeconds = state.finalElapsedSeconds
+            quantizedAudioLevel = Int((state.audioLevel * 100.0).rounded())
+        }
+    }
+
     #if canImport(ActivityKit)
     @available(iOS 16.1, *)
     private var currentActivity: Activity<WhispyActivityAttributes>?
@@ -1610,6 +1731,44 @@ private final class LiveActivityController {
         }
     }
     #endif
+
+    private var lastPushedSemantic: SemanticState?
+    private var lastPushedTextPair: (String, String)?
+    private var lastPushedAudioLevel: Float = 0
+    private var lastTranscriptPushTime: TimeInterval?
+    private var lastAudioPushTime: TimeInterval?
+    private var currentWavePhase: Double = 0
+
+    /// Optional test seams for deterministic unit tests without ActivityKit system entitlements.
+    var pushSink: ((WhispyActivityAttributes.ContentState) -> Void)?
+    var endSink: ((WhispyActivityAttributes.ContentState, TimeInterval?) -> Void)?
+
+    private var hasActiveTarget: Bool {
+        if pushSink != nil || endSink != nil {
+            return true
+        }
+        #if canImport(ActivityKit)
+        if #available(iOS 16.1, *) {
+            return currentActivity != nil
+        }
+        #endif
+        return false
+    }
+
+    func resetSchedulingState(initialState: WhispyActivityAttributes.ContentState? = nil) {
+        currentWavePhase = initialState?.wavePhase ?? 0
+        lastTranscriptPushTime = nil
+        lastAudioPushTime = nil
+        if let initialState {
+            lastPushedSemantic = SemanticState(initialState)
+            lastPushedTextPair = (initialState.committedTail, initialState.partialTail)
+            lastPushedAudioLevel = initialState.audioLevel
+        } else {
+            lastPushedSemantic = nil
+            lastPushedTextPair = nil
+            lastPushedAudioLevel = 0
+        }
+    }
 
     @discardableResult
     func start(modelShortName: String, languageCode: String, startedAt: Date) -> Bool {
@@ -1637,7 +1796,9 @@ private final class LiveActivityController {
             wordCount: 0,
             isRecording: true,
             isFinalizing: false,
-            audioLevel: 0
+            audioLevel: 0,
+            wavePhase: 0,
+            finalElapsedSeconds: nil
         )
 
         do {
@@ -1647,7 +1808,11 @@ private final class LiveActivityController {
                 content: content,
                 pushType: nil
             )
-            return currentActivity != nil
+            if currentActivity != nil {
+                resetSchedulingState(initialState: initialState)
+                return true
+            }
+            return false
         } catch {
             currentActivity = nil
             return false
@@ -1657,44 +1822,125 @@ private final class LiveActivityController {
         #endif
     }
 
+    @discardableResult
     func update(
         stableText: String,
         unstableText: String,
         isRecording: Bool,
         isFinalizing: Bool,
-        audioLevel: Float
-    ) {
-        #if canImport(ActivityKit)
-        guard #available(iOS 16.1, *), let activity = currentActivity else { return }
-        let state = WhispyActivityAttributes.ContentState.from(
+        audioLevel: Float,
+        finalElapsedSeconds: Int? = nil,
+        trigger: LiveActivityUpdateTrigger = .lifecycle,
+        now: TimeInterval = CFAbsoluteTimeGetCurrent()
+    ) -> LiveActivityUpdateResult {
+        guard hasActiveTarget else { return .ignored }
+
+        let candidate = WhispyActivityAttributes.ContentState.from(
             stableText: stableText,
             unstableText: unstableText,
             isRecording: isRecording,
             isFinalizing: isFinalizing,
-            audioLevel: audioLevel
+            audioLevel: audioLevel,
+            wavePhase: currentWavePhase,
+            finalElapsedSeconds: finalElapsedSeconds
         )
-        enqueue {
-            await activity.update(ActivityContent(state: state, staleDate: nil))
+        let candidateSemantic = SemanticState(candidate)
+        if candidateSemantic == lastPushedSemantic {
+            return .deduplicated
+        }
+
+        let textPair = (candidate.committedTail, candidate.partialTail)
+        let textChanged = lastPushedTextPair.map { $0 != textPair } ?? true
+
+        switch trigger {
+        case .transcript:
+            guard textChanged else { return .deduplicated }
+            if let lastTranscriptPushTime {
+                let elapsed = now - lastTranscriptPushTime
+                if elapsed < Self.transcriptThrottleInterval {
+                    return .throttled(retryAfter: Self.transcriptThrottleInterval - elapsed)
+                }
+            }
+
+        case .audioLevel:
+            guard isRecording else { return .ignored }
+            let delta = abs(audioLevel - lastPushedAudioLevel)
+            guard delta >= Self.audioLevelDeltaThreshold else { return .ignored }
+            if let lastAudioPushTime {
+                let elapsed = now - lastAudioPushTime
+                if elapsed < Self.audioThrottleInterval {
+                    return .throttled(retryAfter: Self.audioThrottleInterval - elapsed)
+                }
+            }
+
+        case .lifecycle:
+            break
+        }
+
+        currentWavePhase += Self.wavePhaseIncrement
+        var stateToPush = candidate
+        stateToPush.wavePhase = currentWavePhase
+
+        lastPushedSemantic = candidateSemantic
+        lastPushedTextPair = textPair
+        lastPushedAudioLevel = audioLevel
+        if textChanged || trigger == .transcript {
+            lastTranscriptPushTime = now
+        }
+        lastAudioPushTime = now
+
+        if let pushSink {
+            pushSink(stateToPush)
+        }
+
+        #if canImport(ActivityKit)
+        if #available(iOS 16.1, *), let activity = currentActivity {
+            enqueue {
+                await activity.update(ActivityContent(state: stateToPush, staleDate: nil))
+            }
         }
         #endif
+
+        return .pushed(stateToPush)
     }
 
-    func end(stableText: String, unstableText: String, immediately: Bool) {
-        #if canImport(ActivityKit)
-        guard #available(iOS 16.1, *), let activity = currentActivity else { return }
-        currentActivity = nil
+    func end(
+        stableText: String,
+        unstableText: String,
+        finalElapsedSeconds: Int? = nil,
+        immediately: Bool
+    ) {
+        guard hasActiveTarget else { return }
+
+        currentWavePhase += Self.wavePhaseIncrement
         let finalState = WhispyActivityAttributes.ContentState.from(
             stableText: stableText,
             unstableText: unstableText,
             isRecording: false,
             isFinalizing: false,
-            audioLevel: 0
+            audioLevel: 0,
+            wavePhase: currentWavePhase,
+            finalElapsedSeconds: finalElapsedSeconds
         )
-        let policy: ActivityUIDismissalPolicy = immediately ? .immediate : .after(Date().addingTimeInterval(2.5))
-        enqueue {
-            await activity.end(ActivityContent(state: finalState, staleDate: nil), dismissalPolicy: policy)
+
+        let dismissalDelay: TimeInterval? = immediately ? nil : Self.finalizedDisplaySeconds
+        if let endSink {
+            endSink(finalState, dismissalDelay)
+        }
+
+        #if canImport(ActivityKit)
+        if #available(iOS 16.1, *), let activity = currentActivity {
+            currentActivity = nil
+            let policy: ActivityUIDismissalPolicy = immediately
+                ? .immediate
+                : .after(Date().addingTimeInterval(Self.finalizedDisplaySeconds))
+            enqueue {
+                await activity.end(ActivityContent(state: finalState, staleDate: nil), dismissalPolicy: policy)
+            }
         }
         #endif
+
+        resetSchedulingState()
     }
 }
 
@@ -1734,51 +1980,49 @@ enum Status: Int {
 
 enum Tone: String, CaseIterable, Identifiable {
     case standard = "Standard"
-    case code = "Code"
     case raw = "Raw"
 
     var id: String { rawValue }
 
     init(storedRawValue: String) {
         switch storedRawValue {
-        case Self.code.rawValue:
-            self = .code
         case Self.raw.rawValue:
             self = .raw
         default:
+            // Maps "Standard", "Clean", and legacy "Code" cleanly to Clean on iOS.
             self = .standard
         }
     }
 
-    var cValue: whispy_tone_e {
+    var displayName: String {
         switch self {
-        case .standard: return WHISPY_TONE_NEUTRAL
-        case .code: return WHISPY_TONE_CODE
-        case .raw: return WHISPY_TONE_NEUTRAL
+        case .standard: return "Clean"
+        case .raw: return "Raw"
         }
+    }
+
+    var cValue: whispy_tone_e {
+        WHISPY_TONE_NEUTRAL
     }
 
     var postprocessMode: whispy_postprocess_mode_e {
         switch self {
         case .standard: return WHISPY_POSTPROCESS_CONSERVATIVE
-        case .code: return WHISPY_POSTPROCESS_POLISH
         case .raw: return WHISPY_POSTPROCESS_LITERAL
         }
     }
 
     var icon: String {
         switch self {
-        case .standard: return "text.alignleft"
-        case .code: return "chevron.left.forwardslash.chevron.right"
-        case .raw: return "waveform"
+        case .standard: return "wand.and.sparkles"
+        case .raw: return "text.quote"
         }
     }
 
     var description: String {
         switch self {
-        case .standard: return "Natural punctuation and light cleanup"
-        case .code: return "Preserves technical terms and syntax"
-        case .raw: return "Exact words with minimal editing"
+        case .standard: return "Removes filler words & cleans punctuation"
+        case .raw: return "Exact verbatim transcript, no edits"
         }
     }
 }

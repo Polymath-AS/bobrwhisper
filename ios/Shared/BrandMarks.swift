@@ -101,33 +101,36 @@ public struct BreathCurveShape: Shape {
     }
 }
 
-/// Static Breath mark (continuous decaying curve + Ember LED dot at right tip).
+/// Static or snapshot-animated Breath mark (continuous decaying curve + Ember LED dot at right tip).
 public struct BreathGlyphView: View {
     public let strokeColor: Color
     public let dotColor: Color
     public let lineWidth: CGFloat
     public let dotSize: CGFloat
     public let amplitudeScale: CGFloat
+    public let phase: CGFloat
 
     public init(
         strokeColor: Color = WhispyTheme.ink,
         dotColor: Color = WhispyTheme.accent,
         lineWidth: CGFloat = 1.8,
         dotSize: CGFloat = 4.5,
-        amplitudeScale: CGFloat = 1.0
+        amplitudeScale: CGFloat = 1.0,
+        phase: CGFloat = 0
     ) {
         self.strokeColor = strokeColor
         self.dotColor = dotColor
         self.lineWidth = lineWidth
         self.dotSize = dotSize
         self.amplitudeScale = amplitudeScale
+        self.phase = phase
     }
 
     public var body: some View {
         HStack(spacing: max(3, dotSize * 0.85)) {
             BreathCurveShape(
                 amplitudeScale: amplitudeScale,
-                phase: 0,
+                phase: phase,
                 cycles: BreathGeometry.canonicalCycles
             )
             .stroke(
