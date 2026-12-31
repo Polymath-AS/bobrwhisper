@@ -7,7 +7,7 @@
     <key>CFBundleName</key>
     <string>WhispyLiveActivity</string>
     <key>CFBundleIdentifier</key>
-    <string>com.whispy.ios.liveactivity</string>
+    <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
     <key>CFBundleExecutable</key>
     <string>$(EXECUTABLE_NAME)</string>
     <key>CFBundleShortVersionString</key>
