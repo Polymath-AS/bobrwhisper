@@ -36,10 +36,49 @@ public enum OnboardingStep: Int, CaseIterable, Equatable, Sendable {
     }
 }
 
+/// Pure model readiness state used by onboarding Step 1 and Step 3 gates.
+public enum OnboardingModelReadiness: Equatable, Sendable {
+    case notDownloaded
+    case downloading(progress: Double)
+    case loading
+    case failed(message: String)
+    case ready
+
+    public var isLoadedAndReady: Bool {
+        self == .ready
+    }
+
+    public var isBusy: Bool {
+        switch self {
+        case .downloading, .loading:
+            return true
+        default:
+            return false
+        }
+    }
+
+    public var statusBadgeText: String {
+        switch self {
+        case .ready:
+            return "READY"
+        case .downloading(let progress):
+            let pct = Int((min(max(progress, 0), 1) * 100).rounded())
+            return "DOWNLOADING \(pct)%"
+        case .loading:
+            return "LOADING..."
+        case .failed:
+            return "FAILED"
+        case .notDownloaded:
+            return "NOT DOWNLOADED"
+        }
+    }
+}
+
 /// Pure, unit-tested progression controller for Whispy's 4-step iOS onboarding flow.
 public struct OnboardingProgression: Equatable, Sendable {
     public private(set) var currentStep: OnboardingStep
     public private(set) var isCompleted: Bool = false
+    public private(set) var stepOneAutoAdvanceTriggered: Bool = false
     public private(set) var keyboardSetupAutoAdvanceTriggered: Bool = false
     public private(set) var sandboxEnteredAtUnixMs: Int64 = 0
 
@@ -70,6 +109,92 @@ public struct OnboardingProgression: Equatable, Sendable {
 
     public mutating func complete() {
         isCompleted = true
+    }
+
+    /// Resolves the true onboarding model state (never treating raw/unloaded or failed
+    /// downloads as ready to enter the live demo).
+    public static func resolveModelReadiness(
+        isModelLoaded: Bool,
+        isDownloading: Bool,
+        downloadProgress: Double,
+        isLoadingModel: Bool,
+        errorMessage: String?,
+        isValidOnDisk: Bool
+    ) -> OnboardingModelReadiness {
+        if isModelLoaded {
+            return .ready
+        }
+        if isDownloading {
+            return .downloading(progress: min(max(downloadProgress, 0), 1))
+        }
+        if isLoadingModel {
+            return .loading
+        }
+        if let errorMessage, !errorMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .failed(message: errorMessage)
+        }
+        if isValidOnDisk {
+            return .ready
+        }
+        return .notDownloaded
+    }
+
+    /// Evaluates whether Step 01 (`voiceAndMic`) can auto-advance to Step 02 (`keyboardSetup`).
+    /// Requires mic granted AND model fully loaded (`isModelLoaded == true`), and only fires
+    /// after the user engaged Step 01's CTA (`awaitingModelAfterCTA == true`).
+    public mutating func evaluateStepOneAutoAdvance(
+        isMicGranted: Bool,
+        isModelLoaded: Bool,
+        awaitingModelAfterCTA: Bool
+    ) -> Bool {
+        guard currentStep == .voiceAndMic,
+              awaitingModelAfterCTA,
+              isMicGranted,
+              isModelLoaded,
+              !stepOneAutoAdvanceTriggered else {
+            return false
+        }
+        stepOneAutoAdvanceTriggered = true
+        return true
+    }
+
+    public static func stepOnePrimaryButtonTitle(
+        readiness: OnboardingModelReadiness,
+        isModelLoaded: Bool,
+        micGranted: Bool,
+        micDenied: Bool
+    ) -> String {
+        switch readiness {
+        case .downloading(let progress):
+            let pct = Int((min(max(progress, 0), 1) * 100).rounded())
+            return "Downloading… \(pct)%"
+        case .loading:
+            return "Loading model…"
+        case .failed:
+            return "Retry Download"
+        case .notDownloaded:
+            if micGranted || micDenied {
+                return "Download TinyASR"
+            }
+            return "Allow Mic & Download"
+        case .ready:
+            if !isModelLoaded {
+                return "Load TinyASR"
+            }
+            if micDenied {
+                return "Open Settings for Mic ↗"
+            }
+            if micGranted {
+                return "Continue →"
+            }
+            return "Allow Mic & Continue"
+        }
+    }
+
+    /// Hard readiness gate for Step 03 (`testKeyboard`) live dictation sandbox:
+    /// the live demo MUST NEVER activate until a speech model is actually loaded.
+    public static func canEnterLiveSandbox(isModelLoaded: Bool) -> Bool {
+        isModelLoaded
     }
 
     /// Evaluates whether Step 02 (`keyboardSetup`) should enter its 600 ms
@@ -111,6 +236,8 @@ public struct OnboardingProgression: Equatable, Sendable {
 struct OnboardingPreviewOverride {
     let step: OnboardingStep
     var isModelReady: Bool? = nil
+    var isModelLoading: Bool = false
+    var modelErrorMessage: String? = nil
     var isMicGranted: Bool? = nil
     var downloadProgress: Double? = nil
     var downloadModelBadge: String = "TINYASR"
@@ -137,6 +264,9 @@ struct OnboardingFlowView: View {
     @State private var progression: OnboardingProgression
     @State private var micPermissionStatus: AVAudioApplication.recordPermission = AVAudioApplication.shared.recordPermission
     @State private var isRequestingMic: Bool = false
+    @State private var awaitingStepOneModelReady: Bool = false
+    @State private var stepOneReadyBeatActive: Bool = false
+    @State private var stepOneAutoAdvanceWorkItem: DispatchWorkItem?
     @State private var keyboardReadyBeatActive: Bool = false
     @State private var keyboardAutoAdvanceWorkItem: DispatchWorkItem?
     @State private var sandboxText: String = ""
@@ -226,18 +356,69 @@ struct OnboardingFlowView: View {
         return appState.audioLevel
     }
 
+    private var effectiveModelLoaded: Bool {
+        #if DEBUG
+        if let override = previewOverride?.isModelReady { return override }
+        #endif
+        return appState.isModelLoaded
+    }
+
+    private var effectiveModelLoading: Bool {
+        #if DEBUG
+        if let override = previewOverride { return override.isModelLoading }
+        #endif
+        return appState.isLoadingModel
+    }
+
+    private var effectiveErrorMessage: String? {
+        #if DEBUG
+        if let override = previewOverride { return override.modelErrorMessage }
+        #endif
+        return appState.errorMessage
+    }
+
+    private func effectiveModelReadiness(starter: SpeechModelDescriptor?) -> OnboardingModelReadiness {
+        #if DEBUG
+        if let override = previewOverride {
+            return OnboardingProgression.resolveModelReadiness(
+                isModelLoaded: override.isModelReady ?? false,
+                isDownloading: override.downloadProgress != nil,
+                downloadProgress: override.downloadProgress ?? 0,
+                isLoadingModel: override.isModelLoading,
+                errorMessage: override.modelErrorMessage,
+                isValidOnDisk: override.isModelReady ?? false
+            )
+        }
+        #endif
+        let validOnDisk = starter.map { appState.modelExists($0) } ?? false
+        return OnboardingProgression.resolveModelReadiness(
+            isModelLoaded: appState.isModelLoaded,
+            isDownloading: appState.isDownloading,
+            downloadProgress: appState.downloadProgress,
+            isLoadingModel: appState.isLoadingModel,
+            errorMessage: appState.errorMessage,
+            isValidOnDisk: validOnDisk
+        )
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             topProgressChrome
 
-            if let progress = effectiveDownloadProgress {
-                backgroundDownloadStrip(progress: progress, badge: effectiveDownloadBadge)
-                    .padding(.horizontal, 24)
-                    .padding(.top, 10)
-            } else if appState.isLoadingModel && currentStep != .voiceAndMic {
-                backgroundLoadingStrip
-                    .padding(.horizontal, 24)
-                    .padding(.top, 10)
+            if currentStep != .voiceAndMic && currentStep != .testKeyboard {
+                if let progress = effectiveDownloadProgress {
+                    backgroundDownloadStrip(progress: progress, badge: effectiveDownloadBadge)
+                        .padding(.horizontal, 24)
+                        .padding(.top, 10)
+                } else if effectiveModelLoading {
+                    backgroundLoadingStrip
+                        .padding(.horizontal, 24)
+                        .padding(.top, 10)
+                } else if let error = effectiveErrorMessage, !error.isEmpty {
+                    onboardingErrorStrip(error)
+                        .padding(.horizontal, 24)
+                        .padding(.top, 10)
+                }
             }
 
             Group {
@@ -258,11 +439,13 @@ struct OnboardingFlowView: View {
         .onAppear {
             micPermissionStatus = AVAudioApplication.shared.recordPermission
             appState.refreshKeyboardInstallationStatus()
-            if currentStep == .testKeyboard {
+            if currentStep == .testKeyboard && OnboardingProgression.canEnterLiveSandbox(isModelLoaded: effectiveModelLoaded) {
                 focusSandboxIfLive()
             }
         }
         .onDisappear {
+            stepOneAutoAdvanceWorkItem?.cancel()
+            stepOneAutoAdvanceWorkItem = nil
             keyboardAutoAdvanceWorkItem?.cancel()
             keyboardAutoAdvanceWorkItem = nil
         }
@@ -270,7 +453,18 @@ struct OnboardingFlowView: View {
             guard phase == .active else { return }
             micPermissionStatus = AVAudioApplication.shared.recordPermission
             appState.refreshKeyboardInstallationStatus()
+            checkStepOneAutoAdvance()
             checkKeyboardSetupAutoAdvance()
+        }
+        .onChange(of: appState.isModelLoaded) { _, loaded in
+            checkStepOneAutoAdvance()
+            if currentStep == .testKeyboard {
+                if loaded {
+                    focusSandboxIfLive()
+                } else {
+                    isSandboxFocused = false
+                }
+            }
         }
         .onChange(of: appState.isKeyboardEnabled) { _, _ in
             checkKeyboardSetupAutoAdvance()
@@ -279,7 +473,7 @@ struct OnboardingFlowView: View {
             checkKeyboardSetupAutoAdvance()
         }
         .onChange(of: progression.currentStep) { _, newStep in
-            if newStep == .testKeyboard {
+            if newStep == .testKeyboard && OnboardingProgression.canEnterLiveSandbox(isModelLoaded: effectiveModelLoaded) {
                 focusSandboxIfLive()
             } else {
                 isSandboxFocused = false
@@ -390,6 +584,51 @@ struct OnboardingFlowView: View {
         )
     }
 
+    private func onboardingErrorStrip(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("ERROR")
+                    .monoSilkscreen(size: 9.5, weight: .semibold, color: WhispyTheme.danger)
+                Spacer()
+                Button {
+                    appState.dismissError()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(WhispyTheme.inkMuted)
+                        .padding(2)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss error")
+            }
+
+            Text(message)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(WhispyTheme.danger)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !appState.isDownloading && !appState.isLoadingModel {
+                Button {
+                    appState.retryModelSetup()
+                } label: {
+                    Text("Retry Download")
+                        .monoSilkscreen(size: 9.5, weight: .semibold, color: WhispyTheme.surface)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Rectangle().fill(WhispyTheme.danger))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(WhispyTheme.surfaceMuted)
+        .overlay(
+            Rectangle()
+                .strokeBorder(WhispyTheme.danger, lineWidth: 1.5)
+        )
+    }
+
     // MARK: - Step 01 · MODEL & MIC
 
     private var effectiveMicGranted: Bool {
@@ -399,23 +638,21 @@ struct OnboardingFlowView: View {
         return micPermissionStatus == .granted
     }
 
-    private func effectiveModelReady(starter: SpeechModelDescriptor?) -> Bool {
-        #if DEBUG
-        if let override = previewOverride?.isModelReady { return override }
-        #endif
-        return appState.isModelLoaded || (starter.map { appState.modelExists($0) } ?? false)
-    }
-
     private var stepOneVoiceAndMic: some View {
         let starter = appState.recommendedStarterModel
-        let modelName = starter?.cleanDisplayName ?? "TinyASR English"
-        let sizeLabel = starter?.formattedSize ?? "38 MB"
-        let modelReady = effectiveModelReady(starter: starter)
-        let modelReadyOrActive = modelReady
-            || appState.isLoadingModel
-            || appState.isDownloading
+        let targetModel = appState.resolveModel(id: appState.selectedModelID) ?? starter
+        let modelName = targetModel?.cleanDisplayName ?? "TinyASR English"
+        let sizeLabel = targetModel?.formattedSize ?? "38 MB"
+        let readiness = effectiveModelReadiness(starter: targetModel)
+        let modelLoaded = effectiveModelLoaded
         let micGranted = effectiveMicGranted
         let micDenied = !micGranted && micPermissionStatus == .denied
+        let buttonTitle = OnboardingProgression.stepOnePrimaryButtonTitle(
+            readiness: readiness,
+            isModelLoaded: modelLoaded,
+            micGranted: micGranted,
+            micDenied: micDenied
+        )
 
         return VStack(alignment: .leading, spacing: 0) {
             ScrollView(showsIndicators: false) {
@@ -446,11 +683,11 @@ struct OnboardingFlowView: View {
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.85)
                             Spacer(minLength: 8)
-                            Text(stepOneModelStatusLabel(modelReady: modelReady))
+                            Text(readiness.statusBadgeText)
                                 .monoSilkscreen(
                                     size: 9.5,
                                     weight: .semibold,
-                                    color: stepOneModelStatusColor(modelReady: modelReady)
+                                    color: modelStatusColor(for: readiness)
                                 )
                                 .monospacedDigit()
                         }
@@ -458,6 +695,24 @@ struct OnboardingFlowView: View {
                         Text(sizeLabel)
                             .monoSilkscreen(size: 10, weight: .medium, color: WhispyTheme.inkMuted)
                             .padding(.top, 4)
+
+                        if case .downloading(let progress) = readiness {
+                            modelDownloadProgressBar(progress: progress)
+                                .padding(.top, 14)
+                        } else if case .loading = readiness {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .scaleEffect(0.8)
+                                    .tint(WhispyTheme.ink)
+                                Text("Loading speech engine into memory…")
+                                    .font(.system(size: 13, weight: .regular))
+                                    .foregroundStyle(WhispyTheme.inkMuted)
+                            }
+                            .padding(.top, 14)
+                        } else if case .failed(let message) = readiness {
+                            inlineErrorBox(message)
+                                .padding(.top, 14)
+                        }
 
                         Rectangle()
                             .fill(WhispyTheme.line)
@@ -491,44 +746,73 @@ struct OnboardingFlowView: View {
                             .padding(.top, 8)
                         }
 
+                        if stepOneReadyBeatActive {
+                            Text("TINYASR READY · CONTINUING TO KEYBOARD SETUP")
+                                .monoSilkscreen(size: 9.5, weight: .semibold, color: WhispyTheme.ready)
+                                .padding(.top, 12)
+                        }
+
                         Button {
                             handleStepOnePrimaryAction(
                                 starter: starter,
-                                modelReadyOrActive: modelReadyOrActive,
+                                readiness: readiness,
+                                modelLoaded: modelLoaded,
                                 micGranted: micGranted,
                                 micDenied: micDenied
                             )
                         } label: {
                             HStack(spacing: 8) {
-                                if isRequestingMic {
+                                if isRequestingMic || readiness.isBusy {
                                     ProgressView()
-                                        .tint(WhispyTheme.surface)
+                                        .tint(readiness.isBusy ? WhispyTheme.ink : WhispyTheme.surface)
                                 }
-                                Text(stepOneButtonTitle(modelReadyOrActive: modelReadyOrActive, micGranted: micGranted, micDenied: micDenied))
+                                Text(buttonTitle)
                                     .font(.system(size: 15, weight: .semibold))
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.88)
                             }
-                            .foregroundStyle(WhispyTheme.surface)
+                            .foregroundStyle(readiness.isBusy ? WhispyTheme.ink : WhispyTheme.surface)
                             .frame(maxWidth: .infinity)
                             .frame(height: 48)
-                            .background(Rectangle().fill(WhispyTheme.ink))
+                            .background(
+                                Rectangle()
+                                    .fill(readiness.isBusy ? WhispyTheme.surfaceMuted : stepOneButtonFill(for: readiness))
+                                    .overlay(
+                                        Rectangle()
+                                            .strokeBorder(
+                                                readiness.isBusy ? WhispyTheme.lineStrong : Color.clear,
+                                                lineWidth: 1
+                                            )
+                                    )
+                            )
                         }
                         .buttonStyle(.plain)
-                        .disabled(isRequestingMic)
+                        .disabled(isRequestingMic || readiness.isBusy)
                         .padding(.top, 18)
 
                         HStack {
-                            Button {
-                                appState.shouldPresentSettings = true
-                            } label: {
-                                Text("Choose another model →")
-                                    .font(.system(size: 13.5, weight: .medium))
-                                    .foregroundStyle(WhispyTheme.ink)
+                            if case .downloading = readiness {
+                                Button {
+                                    awaitingStepOneModelReady = false
+                                    appState.cancelDownload()
+                                } label: {
+                                    Text("Cancel download")
+                                        .font(.system(size: 13.5, weight: .medium))
+                                        .foregroundStyle(WhispyTheme.inkMuted)
+                                }
+                                .buttonStyle(.plain)
+                            } else {
+                                Button {
+                                    appState.shouldPresentSettings = true
+                                } label: {
+                                    Text("Choose another model →")
+                                        .font(.system(size: 13.5, weight: .medium))
+                                        .foregroundStyle(WhispyTheme.ink)
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
 
-                            if micDenied {
+                            if micDenied && modelLoaded {
                                 Spacer()
                                 Button {
                                     advanceStep()
@@ -540,7 +824,7 @@ struct OnboardingFlowView: View {
                                 .buttonStyle(.plain)
                             }
                         }
-                        .frame(maxWidth: .infinity, alignment: micDenied ? .leading : .center)
+                        .frame(maxWidth: .infinity, alignment: (micDenied && modelLoaded) ? .leading : .center)
                         .padding(.top, 14)
                     }
                     .padding(20)
@@ -549,7 +833,10 @@ struct OnboardingFlowView: View {
                             .fill(WhispyTheme.surface)
                             .overlay(
                                 Rectangle()
-                                    .strokeBorder(WhispyTheme.ink, lineWidth: 2)
+                                    .strokeBorder(
+                                        stepOneCardBorderColor(for: readiness),
+                                        lineWidth: 2
+                                    )
                             )
                     )
                     .padding(.top, 26)
@@ -575,60 +862,114 @@ struct OnboardingFlowView: View {
         .contentShape(Rectangle())
     }
 
-    private func stepOneModelStatusLabel(modelReady: Bool) -> String {
-        if appState.isDownloading {
-            let percent = Int((min(max(appState.downloadProgress, 0), 1) * 100).rounded())
-            return "\(percent)%"
-        }
-        if appState.isLoadingModel {
-            return "LOADING"
-        }
-        return modelReady ? "READY" : "RECOMMENDED"
-    }
-
-    private func stepOneModelStatusColor(modelReady: Bool) -> Color {
-        if appState.isDownloading {
+    private func modelStatusColor(for readiness: OnboardingModelReadiness) -> Color {
+        switch readiness {
+        case .ready:
+            return WhispyTheme.ready
+        case .downloading:
             return WhispyTheme.accent
-        }
-        if appState.isLoadingModel {
+        case .loading:
             return WhispyTheme.caution
+        case .failed, .notDownloaded:
+            return WhispyTheme.danger
         }
-        return modelReady ? WhispyTheme.ready : WhispyTheme.inkMuted
     }
 
-    private func stepOneButtonTitle(
-        modelReadyOrActive: Bool,
-        micGranted: Bool,
-        micDenied: Bool
-    ) -> String {
-        if micDenied {
-            return "Open Settings for Mic ↗"
+    private func stepOneCardBorderColor(for readiness: OnboardingModelReadiness) -> Color {
+        if case .failed = readiness {
+            return WhispyTheme.danger
         }
-        if micGranted && modelReadyOrActive {
-            return "Continue →"
+        return WhispyTheme.ink
+    }
+
+    private func stepOneButtonFill(for readiness: OnboardingModelReadiness) -> Color {
+        if case .failed = readiness {
+            return WhispyTheme.danger
         }
-        if modelReadyOrActive {
-            return "Allow Mic & Continue"
+        return WhispyTheme.ink
+    }
+
+    private func modelDownloadProgressBar(progress: Double) -> some View {
+        let clamped = min(max(progress, 0), 1)
+        return VStack(alignment: .leading, spacing: 6) {
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Rectangle()
+                        .fill(WhispyTheme.line)
+                        .frame(height: 4)
+                    Rectangle()
+                        .fill(WhispyTheme.accent)
+                        .frame(width: max(4, geo.size.width * clamped), height: 4)
+                }
+            }
+            .frame(height: 4)
+
+            Text("Keep Whispy open while TinyASR downloads and decompresses on-device.")
+                .font(.system(size: 12.5, weight: .regular))
+                .foregroundStyle(WhispyTheme.inkMuted)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        return "Download & Allow Mic"
+    }
+
+    private func inlineErrorBox(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(message)
+                .font(.system(size: 13, weight: .medium))
+                .lineSpacing(2)
+                .foregroundStyle(WhispyTheme.danger)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                appState.dismissError()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(WhispyTheme.inkMuted)
+                    .padding(2)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss error")
+        }
+        .padding(12)
+        .background(WhispyTheme.surfaceMuted)
+        .overlay(
+            Rectangle()
+                .strokeBorder(WhispyTheme.danger, lineWidth: 1.5)
+        )
     }
 
     private func handleStepOnePrimaryAction(
         starter: SpeechModelDescriptor?,
-        modelReadyOrActive: Bool,
+        readiness: OnboardingModelReadiness,
+        modelLoaded: Bool,
         micGranted: Bool,
         micDenied: Bool
     ) {
-        // Kick off starter model download in parallel immediately if not already installed/downloading.
-        if !modelReadyOrActive, let starter {
-            appState.selectedModelID = starter.id
-            appState.downloadModel(starter)
-        } else if !appState.isModelLoaded, !appState.isLoadingModel, !appState.isDownloading,
-                  let starter, appState.modelExists(starter) {
-            appState.selectedModelID = starter.id
-            appState.loadModel()
+        // 1. If model isn't loaded yet, start download or load and STAY on Step 1 until ready.
+        if !modelLoaded {
+            awaitingStepOneModelReady = true
+            let targetModel = appState.resolveModel(id: appState.selectedModelID) ?? starter
+            if let targetModel {
+                appState.selectedModelID = targetModel.id
+                if appState.isValidModelOnDisk(targetModel) {
+                    appState.loadModel()
+                } else {
+                    appState.downloadModel(targetModel)
+                }
+            } else {
+                appState.shouldPresentSettings = true
+                return
+            }
+
+            // If microphone hasn't been requested yet, request it right away in parallel with download.
+            if !micGranted && !micDenied {
+                requestMicrophonePermission(advanceIfModelReady: true)
+            }
+            return
         }
 
+        // 2. Model IS loaded: handle microphone permission or continue cleanly to Step 2.
         if micDenied {
             openAppSettings()
             return
@@ -639,6 +980,11 @@ struct OnboardingFlowView: View {
             return
         }
 
+        awaitingStepOneModelReady = true
+        requestMicrophonePermission(advanceIfModelReady: true)
+    }
+
+    private func requestMicrophonePermission(advanceIfModelReady: Bool) {
         isRequestingMic = true
         Task {
             let granted = await AVAudioApplication.requestRecordPermission()
@@ -647,7 +993,9 @@ struct OnboardingFlowView: View {
                 micPermissionStatus = AVAudioApplication.shared.recordPermission
                 if granted {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    advanceStep()
+                    if advanceIfModelReady {
+                        checkStepOneAutoAdvance()
+                    }
                 }
             }
         }
@@ -840,6 +1188,10 @@ struct OnboardingFlowView: View {
     // MARK: - Step 03 · TEST YOUR KEYBOARD
 
     private var stepThreeTestKeyboard: some View {
+        let starter = appState.recommendedStarterModel
+        let modelLoaded = effectiveModelLoaded
+        let canEnterSandbox = OnboardingProgression.canEnterLiveSandbox(isModelLoaded: modelLoaded)
+        let readiness = effectiveModelReadiness(starter: starter)
         let switchedToKeyboard = effectiveKeyboardSwitched
         let dictatedSentence = progression.hasDictatedSentence(in: sandboxText)
         let isRecording = effectiveSandboxRecording
@@ -851,156 +1203,286 @@ struct OnboardingFlowView: View {
                         .monoSilkscreen(size: 10, weight: .semibold, color: WhispyTheme.inkMuted)
                         .padding(.top, 18)
 
-                    Text("Try your keyboard\nright here.")
+                    Text(canEnterSandbox ? "Try your keyboard\nright here." : "Download TinyASR\nbefore testing.")
                         .font(WhispyFont.hero(34))
                         .lineSpacing(1)
                         .foregroundStyle(WhispyTheme.ink)
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 10)
 
-                    // 2-stage mono checklist
-                    VStack(spacing: 0) {
-                        sandboxChecklistRow(
-                            label: "01 SWITCH WITH",
-                            showGlobeIcon: true,
-                            completed: switchedToKeyboard,
-                            statusText: switchedToKeyboard ? "READY" : "WAITING"
+                    if !canEnterSandbox {
+                        stepThreeModelGateCard(starter: starter, readiness: readiness)
+                            .padding(.top, 20)
+                    } else {
+                        // 2-stage mono checklist
+                        VStack(spacing: 0) {
+                            sandboxChecklistRow(
+                                label: "01 SWITCH WITH",
+                                showGlobeIcon: true,
+                                completed: switchedToKeyboard,
+                                statusText: switchedToKeyboard ? "READY" : "WAITING"
+                            )
+                            Rectangle()
+                                .fill(WhispyTheme.line)
+                                .frame(height: 1)
+                                .padding(.horizontal, 14)
+                            sandboxChecklistRow(
+                                label: "02 DICTATE A SENTENCE",
+                                showGlobeIcon: false,
+                                completed: dictatedSentence,
+                                statusText: dictatedSentence ? "LANDED" : "WAITING"
+                            )
+                        }
+                        .background(WhispyTheme.surfaceMuted)
+                        .overlay(
+                            Rectangle()
+                                .strokeBorder(WhispyTheme.line, lineWidth: 1)
                         )
-                        Rectangle()
-                            .fill(WhispyTheme.line)
-                            .frame(height: 1)
-                            .padding(.horizontal, 14)
-                        sandboxChecklistRow(
-                            label: "02 DICTATE A SENTENCE",
-                            showGlobeIcon: false,
-                            completed: dictatedSentence,
-                            statusText: dictatedSentence ? "LANDED" : "WAITING"
-                        )
-                    }
-                    .background(WhispyTheme.surfaceMuted)
-                    .overlay(
-                        Rectangle()
-                            .strokeBorder(WhispyTheme.line, lineWidth: 1)
-                    )
-                    .padding(.top, 18)
+                        .padding(.top, 18)
 
-                    // Auto-focused 2 px ink-framed New York serif sandbox TextField
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            Text("LIVE SANDBOX")
-                                .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
-                            Spacer()
-                            if !sandboxText.isEmpty {
-                                Button {
-                                    sandboxText = ""
-                                } label: {
-                                    Text("CLEAR")
-                                        .monoSilkscreen(size: 9.5, weight: .semibold, color: WhispyTheme.inkMuted)
+                        // Auto-focused 2 px ink-framed New York serif sandbox TextField
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack {
+                                Text("LIVE SANDBOX")
+                                    .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
+                                Spacer()
+                                if !sandboxText.isEmpty {
+                                    Button {
+                                        sandboxText = ""
+                                    } label: {
+                                        Text("CLEAR")
+                                            .monoSilkscreen(size: 9.5, weight: .semibold, color: WhispyTheme.inkMuted)
+                                    }
+                                    .buttonStyle(.plain)
+                                } else {
+                                    Text(isRecording ? "LISTENING" : "SERIF INPUT")
+                                        .monoSilkscreen(
+                                            size: 9.5,
+                                            weight: .semibold,
+                                            color: isRecording ? WhispyTheme.accent : WhispyTheme.inkMuted
+                                        )
                                 }
-                                .buttonStyle(.plain)
-                            } else {
-                                Text(isRecording ? "LISTENING" : "SERIF INPUT")
-                                    .monoSilkscreen(
-                                        size: 9.5,
-                                        weight: .semibold,
-                                        color: isRecording ? WhispyTheme.accent : WhispyTheme.inkMuted
-                                    )
+                            }
+
+                            TextField(
+                                "Switch with 🌐 below, then hold to speak…",
+                                text: $sandboxText,
+                                axis: .vertical
+                            )
+                            .font(WhispyFont.transcript(22))
+                            .lineSpacing(5)
+                            .foregroundStyle(WhispyTheme.ink)
+                            .focused($isSandboxFocused)
+                            .lineLimit(3...6)
+                            .frame(minHeight: 92, alignment: .topLeading)
+                            .submitLabel(.done)
+
+                            Rectangle()
+                                .fill(WhispyTheme.line)
+                                .frame(height: 1)
+
+                            HStack(spacing: 12) {
+                                LiveBreathWaveView(
+                                    audioLevel: effectiveSandboxAudioLevel,
+                                    isLive: isRecording,
+                                    strokeColor: WhispyTheme.ink,
+                                    dotColor: dictatedSentence ? WhispyTheme.ready : WhispyTheme.accent,
+                                    lineWidth: 1.6,
+                                    dotSize: 4.5
+                                )
+                                .frame(width: 112, height: 22)
+
+                                Spacer(minLength: 6)
+
+                                Text(
+                                    isRecording
+                                        ? "LISTENING…"
+                                        : (dictatedSentence ? "KEYBOARD VERIFIED" : "HOLD TO SPEAK")
+                                )
+                                .monoSilkscreen(
+                                    size: 9.5,
+                                    weight: .semibold,
+                                    color: isRecording ? WhispyTheme.accent : WhispyTheme.inkMuted
+                                )
                             }
                         }
-
-                        TextField(
-                            "Switch with 🌐 below, then hold to speak…",
-                            text: $sandboxText,
-                            axis: .vertical
+                        .padding(16)
+                        .background(WhispyTheme.surface)
+                        .overlay(
+                            Rectangle()
+                                .strokeBorder(
+                                    isRecording ? WhispyTheme.accent : WhispyTheme.ink,
+                                    lineWidth: 2
+                                )
                         )
-                        .font(WhispyFont.transcript(22))
-                        .lineSpacing(5)
-                        .foregroundStyle(WhispyTheme.ink)
-                        .focused($isSandboxFocused)
-                        .lineLimit(3...6)
-                        .frame(minHeight: 92, alignment: .topLeading)
-                        .submitLabel(.done)
+                        .padding(.top, 14)
 
-                        Rectangle()
-                            .fill(WhispyTheme.line)
-                            .frame(height: 1)
-
-                        HStack(spacing: 12) {
-                            LiveBreathWaveView(
-                                audioLevel: effectiveSandboxAudioLevel,
-                                isLive: isRecording,
-                                strokeColor: WhispyTheme.ink,
-                                dotColor: dictatedSentence ? WhispyTheme.ready : WhispyTheme.accent,
-                                lineWidth: 1.6,
-                                dotSize: 4.5
-                            )
-                            .frame(width: 112, height: 22)
-
-                            Spacer(minLength: 6)
-
-                            Text(
-                                isRecording
-                                    ? "LISTENING…"
-                                    : (dictatedSentence ? "KEYBOARD VERIFIED" : "HOLD TO SPEAK")
-                            )
-                            .monoSilkscreen(
-                                size: 9.5,
-                                weight: .semibold,
-                                color: isRecording ? WhispyTheme.accent : WhispyTheme.inkMuted
-                            )
-                        }
-                    }
-                    .padding(16)
-                    .background(WhispyTheme.surface)
-                    .overlay(
-                        Rectangle()
-                            .strokeBorder(
-                                isRecording ? WhispyTheme.accent : WhispyTheme.ink,
-                                lineWidth: 2
-                            )
-                    )
-                    .padding(.top, 14)
-
-                    // Continue / Skip actions
-                    Button {
-                        isSandboxFocused = false
-                        advanceStep()
-                    } label: {
-                        Text(dictatedSentence ? "Continue →" : "Continue")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(dictatedSentence ? WhispyTheme.surface : WhispyTheme.ink)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 48)
-                            .background(
-                                Rectangle()
-                                    .fill(dictatedSentence ? WhispyTheme.ink : WhispyTheme.surfaceMuted)
-                                    .overlay(
-                                        Rectangle()
-                                            .strokeBorder(dictatedSentence ? WhispyTheme.ink : WhispyTheme.lineStrong, lineWidth: 1)
-                                    )
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.top, 18)
-
-                    if !dictatedSentence {
+                        // Continue / Skip actions
                         Button {
                             isSandboxFocused = false
-                            skipStep()
+                            advanceStep()
                         } label: {
-                            Text("Skip sandbox")
-                                .font(.system(size: 13.5, weight: .medium))
-                                .foregroundStyle(WhispyTheme.inkMuted)
+                            Text(dictatedSentence ? "Continue →" : "Continue")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(dictatedSentence ? WhispyTheme.surface : WhispyTheme.ink)
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
+                                .frame(height: 48)
+                                .background(
+                                    Rectangle()
+                                        .fill(dictatedSentence ? WhispyTheme.ink : WhispyTheme.surfaceMuted)
+                                        .overlay(
+                                            Rectangle()
+                                                .strokeBorder(dictatedSentence ? WhispyTheme.ink : WhispyTheme.lineStrong, lineWidth: 1)
+                                        )
+                                )
                         }
                         .buttonStyle(.plain)
+                        .padding(.top, 18)
+
+                        if !dictatedSentence {
+                            Button {
+                                isSandboxFocused = false
+                                skipStep()
+                            } label: {
+                                Text("Skip sandbox")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundStyle(WhispyTheme.inkMuted)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 }
                 .padding(.horizontal, 24)
                 .padding(.bottom, 24)
             }
         }
+    }
+
+    private func stepThreeModelGateCard(
+        starter: SpeechModelDescriptor?,
+        readiness: OnboardingModelReadiness
+    ) -> some View {
+        let targetModel = appState.resolveModel(id: appState.selectedModelID) ?? starter
+        let modelName = targetModel?.cleanDisplayName ?? "TinyASR English"
+        let sizeLabel = targetModel?.formattedSize ?? "38 MB"
+
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(modelName)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(WhispyTheme.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Spacer(minLength: 8)
+                Text(readiness.statusBadgeText)
+                    .monoSilkscreen(
+                        size: 9.5,
+                        weight: .semibold,
+                        color: modelStatusColor(for: readiness)
+                    )
+                    .monospacedDigit()
+            }
+
+            Text(sizeLabel)
+                .monoSilkscreen(size: 10, weight: .medium, color: WhispyTheme.inkMuted)
+                .padding(.top, 4)
+
+            Text("The live keyboard demo opens automatically as soon as your on-device speech model finishes downloading and loading.")
+                .font(.system(size: 14, weight: .regular))
+                .lineSpacing(3)
+                .foregroundStyle(WhispyTheme.inkMuted)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 12)
+
+            if case .downloading(let progress) = readiness {
+                modelDownloadProgressBar(progress: progress)
+                    .padding(.top, 16)
+
+                Button {
+                    appState.cancelDownload()
+                } label: {
+                    Text("Cancel download")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(WhispyTheme.inkMuted)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 14)
+                }
+                .buttonStyle(.plain)
+            } else if case .loading = readiness {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .tint(WhispyTheme.ink)
+                    Text("Loading speech model into memory…")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(WhispyTheme.ink)
+                }
+                .padding(.top, 18)
+            } else {
+                if case .failed(let message) = readiness {
+                    inlineErrorBox(message)
+                        .padding(.top, 14)
+                }
+
+                Button {
+                    let target = appState.resolveModel(id: appState.selectedModelID) ?? starter
+                    if let target {
+                        appState.selectedModelID = target.id
+                        if appState.isValidModelOnDisk(target) {
+                            appState.loadModel()
+                        } else {
+                            appState.downloadModel(target)
+                        }
+                    } else {
+                        appState.shouldPresentSettings = true
+                    }
+                } label: {
+                    Text(stepThreeGateButtonTitle(for: readiness, starter: starter))
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(WhispyTheme.surface)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .background(Rectangle().fill(stepOneButtonFill(for: readiness)))
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 18)
+
+                Button {
+                    appState.shouldPresentSettings = true
+                } label: {
+                    Text("Choose another model →")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(WhispyTheme.ink)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 14)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(20)
+        .background(
+            Rectangle()
+                .fill(WhispyTheme.surface)
+                .overlay(
+                    Rectangle()
+                        .strokeBorder(stepOneCardBorderColor(for: readiness), lineWidth: 2)
+                )
+        )
+    }
+
+    private func stepThreeGateButtonTitle(
+        for readiness: OnboardingModelReadiness,
+        starter: SpeechModelDescriptor?
+    ) -> String {
+        if case .failed = readiness {
+            return "Retry Download"
+        }
+        if let target = appState.resolveModel(id: appState.selectedModelID) ?? starter,
+           appState.isValidModelOnDisk(target) {
+            return "Load \(target.shortLabel)"
+        }
+        return "Download TinyASR"
     }
 
     private func sandboxChecklistRow(
@@ -1171,6 +1653,9 @@ struct OnboardingFlowView: View {
     // MARK: - Helpers
 
     private func advanceStep() {
+        stepOneAutoAdvanceWorkItem?.cancel()
+        stepOneReadyBeatActive = false
+        awaitingStepOneModelReady = false
         keyboardAutoAdvanceWorkItem?.cancel()
         keyboardReadyBeatActive = false
         withAnimation(.easeInOut(duration: 0.18)) {
@@ -1182,6 +1667,9 @@ struct OnboardingFlowView: View {
     }
 
     private func skipStep() {
+        stepOneAutoAdvanceWorkItem?.cancel()
+        stepOneReadyBeatActive = false
+        awaitingStepOneModelReady = false
         keyboardAutoAdvanceWorkItem?.cancel()
         keyboardReadyBeatActive = false
         withAnimation(.easeInOut(duration: 0.18)) {
@@ -1190,6 +1678,36 @@ struct OnboardingFlowView: View {
         if progression.isCompleted {
             onComplete()
         }
+    }
+
+    private func checkStepOneAutoAdvance() {
+        #if DEBUG
+        if previewOverride != nil { return }
+        #endif
+        guard progression.evaluateStepOneAutoAdvance(
+            isMicGranted: effectiveMicGranted,
+            isModelLoaded: effectiveModelLoaded,
+            awaitingModelAfterCTA: awaitingStepOneModelReady
+        ) else {
+            return
+        }
+
+        stepOneReadyBeatActive = true
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+
+        let workItem = DispatchWorkItem {
+            stepOneReadyBeatActive = false
+            awaitingStepOneModelReady = false
+            withAnimation(.easeInOut(duration: 0.18)) {
+                progression.advance()
+            }
+        }
+        stepOneAutoAdvanceWorkItem?.cancel()
+        stepOneAutoAdvanceWorkItem = workItem
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + Self.autoAdvanceBeatSeconds,
+            execute: workItem
+        )
     }
 
     private func checkKeyboardSetupAutoAdvance() {

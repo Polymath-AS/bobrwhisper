@@ -73,4 +73,103 @@ final class OnboardingProgressionTests: XCTestCase {
         XCTAssertFalse(progression.hasDictatedSentence(in: "   \n\t "))
         XCTAssertTrue(progression.hasDictatedSentence(in: "Hello from Whispy."))
     }
+
+    func testStepOneAndStepThreeModelReadinessGate() {
+        // Model readiness resolution
+        let notDownloaded = OnboardingProgression.resolveModelReadiness(
+            isModelLoaded: false,
+            isDownloading: false,
+            downloadProgress: 0,
+            isLoadingModel: false,
+            errorMessage: nil,
+            isValidOnDisk: false
+        )
+        XCTAssertEqual(notDownloaded, .notDownloaded)
+        XCTAssertEqual(notDownloaded.statusBadgeText, "NOT DOWNLOADED")
+
+        let downloading = OnboardingProgression.resolveModelReadiness(
+            isModelLoaded: false,
+            isDownloading: true,
+            downloadProgress: 0.42,
+            isLoadingModel: false,
+            errorMessage: nil,
+            isValidOnDisk: false
+        )
+        XCTAssertEqual(downloading, .downloading(progress: 0.42))
+        XCTAssertEqual(downloading.statusBadgeText, "DOWNLOADING 42%")
+        XCTAssertTrue(downloading.isBusy)
+
+        let loading = OnboardingProgression.resolveModelReadiness(
+            isModelLoaded: false,
+            isDownloading: false,
+            downloadProgress: 1.0,
+            isLoadingModel: true,
+            errorMessage: nil,
+            isValidOnDisk: true
+        )
+        XCTAssertEqual(loading, .loading)
+        XCTAssertEqual(loading.statusBadgeText, "LOADING...")
+        XCTAssertTrue(loading.isBusy)
+
+        let failed = OnboardingProgression.resolveModelReadiness(
+            isModelLoaded: false,
+            isDownloading: false,
+            downloadProgress: 0,
+            isLoadingModel: false,
+            errorMessage: "HTTP 404 downloading en-ru-uk.tzf.gz",
+            isValidOnDisk: false
+        )
+        XCTAssertEqual(failed, .failed(message: "HTTP 404 downloading en-ru-uk.tzf.gz"))
+        XCTAssertEqual(failed.statusBadgeText, "FAILED")
+
+        let ready = OnboardingProgression.resolveModelReadiness(
+            isModelLoaded: true,
+            isDownloading: false,
+            downloadProgress: 1.0,
+            isLoadingModel: false,
+            errorMessage: nil,
+            isValidOnDisk: true
+        )
+        XCTAssertEqual(ready, .ready)
+        XCTAssertEqual(ready.statusBadgeText, "READY")
+
+        // Step 1 CTA labels enforce download before advancing
+        XCTAssertEqual(
+            OnboardingProgression.stepOnePrimaryButtonTitle(readiness: .notDownloaded, isModelLoaded: false, micGranted: false, micDenied: false),
+            "Allow Mic & Download"
+        )
+        XCTAssertEqual(
+            OnboardingProgression.stepOnePrimaryButtonTitle(readiness: .notDownloaded, isModelLoaded: false, micGranted: true, micDenied: false),
+            "Download TinyASR"
+        )
+        XCTAssertEqual(
+            OnboardingProgression.stepOnePrimaryButtonTitle(readiness: .downloading(progress: 0.42), isModelLoaded: false, micGranted: true, micDenied: false),
+            "Downloading… 42%"
+        )
+        XCTAssertEqual(
+            OnboardingProgression.stepOnePrimaryButtonTitle(readiness: .loading, isModelLoaded: false, micGranted: true, micDenied: false),
+            "Loading model…"
+        )
+        XCTAssertEqual(
+            OnboardingProgression.stepOnePrimaryButtonTitle(readiness: failed, isModelLoaded: false, micGranted: true, micDenied: false),
+            "Retry Download"
+        )
+        XCTAssertEqual(
+            OnboardingProgression.stepOnePrimaryButtonTitle(readiness: .ready, isModelLoaded: true, micGranted: true, micDenied: false),
+            "Continue →"
+        )
+
+        // Step 1 auto-advance requires BOTH mic granted AND model loaded after CTA engagement
+        var progression = OnboardingProgression(initialStep: .voiceAndMic)
+        XCTAssertFalse(progression.evaluateStepOneAutoAdvance(isMicGranted: true, isModelLoaded: false, awaitingModelAfterCTA: true))
+        XCTAssertFalse(progression.evaluateStepOneAutoAdvance(isMicGranted: false, isModelLoaded: true, awaitingModelAfterCTA: true))
+        XCTAssertFalse(progression.evaluateStepOneAutoAdvance(isMicGranted: true, isModelLoaded: true, awaitingModelAfterCTA: false))
+        XCTAssertTrue(progression.evaluateStepOneAutoAdvance(isMicGranted: true, isModelLoaded: true, awaitingModelAfterCTA: true))
+        // Does not double-trigger
+        XCTAssertFalse(progression.evaluateStepOneAutoAdvance(isMicGranted: true, isModelLoaded: true, awaitingModelAfterCTA: true))
+
+        // Step 3 hard sandbox gate: CANNOT enter live demo without loaded model
+        XCTAssertFalse(OnboardingProgression.canEnterLiveSandbox(isModelLoaded: false))
+        XCTAssertTrue(OnboardingProgression.canEnterLiveSandbox(isModelLoaded: true))
+    }
 }

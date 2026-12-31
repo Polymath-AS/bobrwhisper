@@ -50,6 +50,8 @@
 		B100000000000064 /* KeyboardDictationGestureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000051 /* KeyboardDictationGestureTests.swift */; };
 		B100000000000065 /* OnboardingFlowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000052 /* OnboardingFlowView.swift */; };
 		B100000000000066 /* OnboardingProgressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000053 /* OnboardingProgressionTests.swift */; };
+		B100000000000067 /* ModelDownloadHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000054 /* ModelDownloadHelper.swift */; };
+		B100000000000068 /* ModelDownloadHelperTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000055 /* ModelDownloadHelperTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -102,8 +104,8 @@
 		B200000000000022 /* KeyboardShared.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardShared.swift; sourceTree = "<group>"; };
 		B200000000000023 /* KeyboardState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardState.swift; sourceTree = "<group>"; };
 		B200000000000024 /* WhispyKeyboard.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = WhispyKeyboard.appex; sourceTree = BUILT_PRODUCTS_DIR; };
-		B200000000000025 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
-		B200000000000026 /* WhispyKeyboard.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = WhispyKeyboard.entitlements; sourceTree = "<group>"; };
+		B200000000000025 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Resources/Info.plist; sourceTree = "<group>"; };
+		B200000000000026 /* WhispyKeyboard.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Resources/WhispyKeyboard.entitlements; sourceTree = "<group>"; };
 		B200000000000027 /* Whispy.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Whispy.entitlements; sourceTree = "<group>"; };
 		B200000000000028 /* DarwinNotifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DarwinNotifier.swift; sourceTree = "<group>"; };
 		B200000000000029 /* KeyboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardView.swift; sourceTree = "<group>"; };
@@ -127,6 +129,8 @@
 		B200000000000051 /* KeyboardDictationGestureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardDictationGestureTests.swift; sourceTree = "<group>"; };
 		B200000000000052 /* OnboardingFlowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingFlowView.swift; sourceTree = "<group>"; };
 		B200000000000053 /* OnboardingProgressionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingProgressionTests.swift; sourceTree = "<group>"; };
+		B200000000000054 /* ModelDownloadHelper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelDownloadHelper.swift; sourceTree = "<group>"; };
+		B200000000000055 /* ModelDownloadHelperTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelDownloadHelperTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -222,6 +226,7 @@
 				B200000000000042 /* WhispyActivityAttributes.swift */,
 				B200000000000043 /* WhispyIntents.swift */,
 				B200000000000050 /* WhispyLiveActivityViews.swift */,
+				B200000000000054 /* ModelDownloadHelper.swift */,
 			);
 			path = Shared;
 			sourceTree = "<group>";
@@ -257,6 +262,7 @@
 				B200000000000049 /* LiveActivityAndIntentsTests.swift */,
 				B200000000000051 /* KeyboardDictationGestureTests.swift */,
 				B200000000000053 /* OnboardingProgressionTests.swift */,
+				B200000000000055 /* ModelDownloadHelperTests.swift */,
 			);
 			path = WhispyTests;
 			sourceTree = "<group>";
@@ -290,6 +296,7 @@
 			buildPhases = (
 				B600000000000003 /* Sources */,
 				B300000000000002 /* Frameworks */,
+				B600000000000007 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -389,6 +396,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		B600000000000007 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -411,6 +425,7 @@
 				B100000000000043 /* WhispyIntents.swift in Sources */,
 				B100000000000061 /* WhispyLiveActivityViews.swift in Sources */,
 				B100000000000063 /* KeyboardView.swift in Sources */,
+				B100000000000067 /* ModelDownloadHelper.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -438,6 +453,7 @@
 				B100000000000060 /* LiveActivityAndIntentsTests.swift in Sources */,
 				B100000000000064 /* KeyboardDictationGestureTests.swift in Sources */,
 				B100000000000066 /* OnboardingProgressionTests.swift in Sources */,
+				B100000000000068 /* ModelDownloadHelperTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -587,7 +603,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Whispy/Whispy.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = FCWK5WR45W;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
@@ -620,6 +636,7 @@
 					Accelerate,
 					"-lc++",
 					"-lsqlite3",
+					"-lz",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.whispy.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -636,7 +653,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Whispy/Whispy.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = FCWK5WR45W;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
@@ -669,6 +686,7 @@
 					Accelerate,
 					"-lc++",
 					"-lsqlite3",
+					"-lz",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.whispy.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -684,7 +702,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = WhispyKeyboard/Resources/WhispyKeyboard.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = FCWK5WR45W;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WhispyKeyboard/Resources/Info.plist;
@@ -712,7 +730,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = WhispyKeyboard/Resources/WhispyKeyboard.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = FCWK5WR45W;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WhispyKeyboard/Resources/Info.plist;
@@ -739,7 +757,7 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = FCWK5WR45W;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -757,7 +775,7 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = FCWK5WR45W;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -776,7 +794,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = WhispyLiveActivity/Resources/WhispyLiveActivity.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = FCWK5WR45W;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WhispyLiveActivity/Resources/Info.plist;
@@ -804,7 +822,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = WhispyLiveActivity/Resources/WhispyLiveActivity.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = FCWK5WR45W;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WhispyLiveActivity/Resources/Info.plist;
