@@ -177,4 +177,28 @@ final class KeyboardSharedTests: XCTestCase {
         XCTAssertTrue(AppState.resolveKeyboardFullAccess(hostReportedFullAccess: true, snapshotFullAccessGranted: false))
         XCTAssertTrue(AppState.resolveKeyboardFullAccess(hostReportedFullAccess: false, snapshotFullAccessGranted: true))
     }
+
+    func testSharedStateStoreConcurrentReadsAndWritesAreThreadSafe() {
+        let store = SharedStateStore(directoryURL: tempDirectory, userDefaults: defaults)
+        DispatchQueue.concurrentPerform(iterations: 120) { index in
+            if index % 3 == 0 {
+                let snapshot = SharedLiveSnapshot(
+                    sessionID: UInt64(index),
+                    revision: UInt64(index),
+                    stableText: "Turn \(index)",
+                    isRecording: index % 2 == 0,
+                    updatedAtUnixMs: Int64(1_700_000_000_000 + index)
+                )
+                store.write(snapshot)
+            } else if index % 3 == 1 {
+                _ = store.update { snap in
+                    snap.revision += 1
+                }
+            } else {
+                _ = store.read()
+            }
+        }
+        let finalSnapshot = store.read()
+        XCTAssertGreaterThanOrEqual(finalSnapshot.updatedAtUnixMs, 0)
+    }
 }

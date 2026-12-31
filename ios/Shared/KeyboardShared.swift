@@ -5,14 +5,13 @@ import Foundation
 /// mirrors the encoded payload in the App Group `UserDefaults` suite so IPC
 /// works reliably both on devices with App Group provisioning and on unsigned
 /// Simulator builds.
-public final class SharedStateStore {
+public final class SharedStateStore: @unchecked Sendable {
     public static let stateFilename = "live-state.json"
     public static let defaultsKey = "whispy.liveState.v2"
 
     private let fileURL: URL?
     private let userDefaults: UserDefaults?
-    private let encoder = JSONEncoder()
-    private let decoder = JSONDecoder()
+    private let lock = NSLock()
 
     public init(directoryURL: URL?, userDefaults: UserDefaults?) {
         self.fileURL = directoryURL?.appendingPathComponent(Self.stateFilename, isDirectory: false)
@@ -20,6 +19,30 @@ public final class SharedStateStore {
     }
 
     public func write(_ snapshot: SharedLiveSnapshot) {
+        lock.lock()
+        defer { lock.unlock() }
+        writeUnlocked(snapshot)
+    }
+
+    public func read() -> SharedLiveSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return readUnlocked()
+    }
+
+    @discardableResult
+    public func update(_ mutate: (inout SharedLiveSnapshot) -> Void) -> SharedLiveSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        var snapshot = readUnlocked()
+        mutate(&snapshot)
+        snapshot.updatedAtUnixMs = SharedLiveSnapshot.nowUnixMs()
+        writeUnlocked(snapshot)
+        return snapshot
+    }
+
+    private func writeUnlocked(_ snapshot: SharedLiveSnapshot) {
+        let encoder = JSONEncoder()
         guard let data = try? encoder.encode(snapshot) else { return }
         if let fileURL {
             let dir = fileURL.deletingLastPathComponent()
@@ -29,7 +52,8 @@ public final class SharedStateStore {
         userDefaults?.set(data, forKey: Self.defaultsKey)
     }
 
-    public func read() -> SharedLiveSnapshot {
+    private func readUnlocked() -> SharedLiveSnapshot {
+        let decoder = JSONDecoder()
         var fileSnapshot: SharedLiveSnapshot?
         if let fileURL,
            let data = try? Data(contentsOf: fileURL),
@@ -53,15 +77,6 @@ public final class SharedStateStore {
         case (nil, nil):
             return SharedLiveSnapshot()
         }
-    }
-
-    @discardableResult
-    public func update(_ mutate: (inout SharedLiveSnapshot) -> Void) -> SharedLiveSnapshot {
-        var snapshot = read()
-        mutate(&snapshot)
-        snapshot.updatedAtUnixMs = SharedLiveSnapshot.nowUnixMs()
-        write(snapshot)
-        return snapshot
     }
 }
 

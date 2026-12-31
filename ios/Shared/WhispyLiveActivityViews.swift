@@ -281,7 +281,7 @@ public struct LiveActivityStopButton: View {
     }
 
     public var body: some View {
-        Button(intent: ToggleWhispyDictationIntent()) {
+        Button(intent: StopWhispyDictationIntent()) {
             ZStack {
                 Circle()
                     .fill(WhispyTheme.liveEmber)

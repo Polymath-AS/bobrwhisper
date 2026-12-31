@@ -79,15 +79,18 @@ final class AppState: ObservableObject {
     private let liveActivityController = LiveActivityController()
     private var warningClearWorkItem: DispatchWorkItem?
     private var heartbeatTimer: Timer?
-    private var idleAudioSessionWorkItem: DispatchWorkItem?
     private var isDuckingOthers: Bool = false
+    private(set) var isAudioSessionActive: Bool = false
+    private(set) var audioSessionDeactivationCount: Int = 0
+    private var isStoppingRecording: Bool = false
+    private var postStopCallbacks: [() -> Void] = []
     private var darwinTokens: [DarwinNotificationToken] = []
     private var audioSessionObservers: [NSObjectProtocol] = []
 
-    /// Keep the background audio session warm briefly after keyboard dictation
-    /// stops so follow-up dictations start with zero app-switching, then
-    /// deactivate cleanly to conserve battery.
-    private let warmIdleTimeoutSeconds: TimeInterval = 120
+    /// Optional test seams for deterministic unit tests of Live Activity failure
+    /// fallback and AVAudioSession deactivation without touching system hardware.
+    var liveActivityStartOverride: (() -> Bool)?
+    var audioSessionDeactivateHook: (() -> Void)?
 
     var statusText: String {
         switch status {
@@ -205,12 +208,18 @@ final class AppState: ObservableObject {
         WhispyIntentBridge.registerInProcessHandler(nil)
         stopAudioLevelPolling()
         stopHeartbeat()
-        idleAudioSessionWorkItem?.cancel()
         for token in darwinTokens {
             token.invalidate()
         }
         for observer in audioSessionObservers {
             NotificationCenter.default.removeObserver(observer)
+        }
+        if !isStoppingRecording, let app {
+            whispy_app_free(app)
+            self.app = nil
+            if let ptr = modelsDirCString { free(ptr); modelsDirCString = nil }
+            if let ptr = configDomainCString { free(ptr); configDomainCString = nil }
+            if let ptr = vadModelPathCString { free(ptr); vadModelPathCString = nil }
         }
     }
 
@@ -277,16 +286,17 @@ final class AppState: ObservableObject {
                             appState.copyToClipboard(finalTranscript)
                         }
                     }
+                    appState.triggeredByActionIntent = false
+                    appState.keyboardConsumedActiveSession = false
+                    appState.activeSessionID = 0
+                    // Deactivate AVAudioSession BEFORE ending the Live Activity so we never
+                    // leave an active audio session without an active Live Activity.
+                    appState.deactivateAudioSession()
                     appState.endLiveActivity(
                         stable: stable,
                         unstable: unstable,
                         immediately: false
                     )
-                    appState.triggeredByActionIntent = false
-                    appState.keyboardConsumedActiveSession = false
-                    appState.activeSessionID = 0
-                    appState.restoreWarmIdleAudioSession()
-                    appState.scheduleIdleAudioSessionDeactivation()
                 } else {
                     appState.updateLiveActivityIfNeeded(force: false)
                 }
@@ -413,24 +423,36 @@ final class AppState: ObservableObject {
 
     // MARK: - Recording (Modern C ABI)
 
-    func startRecording(triggeredByKeyboard: Bool = false, triggeredByIntent: Bool = false) {
-        guard let app else { return }
+    @discardableResult
+    func startRecording(triggeredByKeyboard: Bool = false, triggeredByIntent: Bool = false) -> Bool {
+        guard let app else {
+            if triggeredByIntent { deactivateAudioSession() }
+            return false
+        }
         if isLoadingModel {
-            // Cold launch from whispy://record, whispy://start, or Darwin
-            // cmdStart while the default model is loading asynchronously:
-            // queue the recording so loadModel()'s completion starts it.
-            if triggeredByKeyboard || triggeredByIntent {
-                if triggeredByKeyboard { launchedFromKeyboard = true }
-                if triggeredByIntent { triggeredByActionIntent = true }
+            // Cold launch from whispy://record, whispy://start, or Darwin cmdStart
+            // while the default model is loading asynchronously: queue keyboard start.
+            // For AppIntents (AudioRecordingIntent), never leave an active audio session
+            // without a Live Activity; return unavailable cleanly instead.
+            if triggeredByIntent {
+                deactivateAudioSession()
+                presentWarning("Preparing speech model — try again in a moment.")
+                return false
+            }
+            if triggeredByKeyboard {
+                launchedFromKeyboard = true
                 pendingModelLoadGate.enqueueKeyboardStart()
                 publishSharedState(notifyTranscript: false)
             }
-            return
+            return false
         }
-        guard !isRecording, status != .transcribing, status != .formatting else { return }
+        guard !isRecording, !isStoppingRecording, status != .transcribing, status != .formatting else {
+            return false
+        }
         guard isModelLoaded else {
+            if triggeredByIntent { deactivateAudioSession() }
             presentWarning("Download a speech model in Settings before dictating.")
-            return
+            return false
         }
 
         if triggeredByKeyboard {
@@ -439,11 +461,24 @@ final class AppState: ObservableObject {
         triggeredByActionIntent = triggeredByIntent
         keyboardConsumedActiveSession = triggeredByKeyboard
 
-        idleAudioSessionWorkItem?.cancel()
-        idleAudioSessionWorkItem = nil
+        // Start the Live Activity BEFORE activating AVAudioSession so an
+        // AudioRecordingIntent never ends up with an active AVAudioSession and no Live Activity.
+        let startTime = Date()
+        let liveActivityStarted = startLiveActivity(startedAt: startTime)
+        if triggeredByIntent && !liveActivityStarted {
+            triggeredByActionIntent = false
+            deactivateAudioSession()
+            presentWarning("Enable Live Activities for Whispy in Settings to start dictation from the Action Button.")
+            return false
+        }
 
         guard configureAndActivateAudioSession(duckOthers: true) else {
-            return
+            triggeredByActionIntent = false
+            if liveActivityStarted {
+                endLiveActivity(stable: "", unstable: "", immediately: true)
+            }
+            deactivateAudioSession()
+            return false
         }
 
         let languageCString = strdup("en")
@@ -458,7 +493,6 @@ final class AppState: ObservableObject {
 
         let sessionID = whispy_recording_start(app, &options)
         if sessionID != 0 {
-            let startTime = Date()
             activeSessionID = sessionID
             latestSessionRevision = 0
             activeTranscriptPhase = .recognizing
@@ -472,24 +506,45 @@ final class AppState: ObservableObject {
             errorMessage = nil
             startAudioLevelPolling()
             startHeartbeat()
-            startLiveActivity(startedAt: startTime)
             publishSharedState(
                 sessionIDOverride: sessionID,
                 revisionOverride: 0,
                 phaseOverride: .recognizing,
                 notifyTranscript: true
             )
+            return true
         } else {
-            restoreWarmIdleAudioSession()
+            triggeredByActionIntent = false
+            deactivateAudioSession()
+            if liveActivityStarted {
+                endLiveActivity(stable: "", unstable: "", immediately: true)
+            }
             presentWarning("Could not start microphone capture on this device.")
             publishSharedState(notifyTranscript: false)
+            return false
         }
     }
 
-    func stopRecording() {
+    func stopRecording(completion: (() -> Void)? = nil) {
         pendingModelLoadGate.clear()
-        guard let app, isRecording else { return }
+        if isStoppingRecording {
+            if let completion {
+                postStopCallbacks.append(completion)
+            }
+            return
+        }
+        guard let app, isRecording else {
+            if isAudioSessionActive {
+                deactivateAudioSession()
+            }
+            completion?()
+            return
+        }
 
+        isStoppingRecording = true
+        if let completion {
+            postStopCallbacks.append(completion)
+        }
         stopAudioLevelPolling()
         isRecording = false
         status = .transcribing
@@ -501,24 +556,37 @@ final class AppState: ObservableObject {
             let success = whispy_recording_stop(app, sessionID)
             DispatchQueue.main.async {
                 guard let self else { return }
-                if !self.isRecording && self.isWarmForKeyboard {
-                    self.restoreWarmIdleAudioSession()
+                self.isStoppingRecording = false
+                if !self.isRecording {
+                    // Always deactivate AVAudioSession cleanly when stopping so we never
+                    // pin AirPods in HFP mode or violate AudioRecordingIntent policy.
+                    self.deactivateAudioSession()
                 }
-                guard !success else { return }
-                self.activeSessionID = 0
-                self.triggeredByActionIntent = false
-                self.errorMessage = "Failed to transcribe recording"
-                self.status = .error
-                self.endLiveActivity(stable: self.stableTranscript, unstable: self.unstableTranscript, immediately: true)
-                self.publishSharedState(notifyTranscript: false)
-                self.scheduleIdleAudioSessionDeactivation()
+                if !success {
+                    self.activeSessionID = 0
+                    self.triggeredByActionIntent = false
+                    self.errorMessage = "Failed to transcribe recording"
+                    self.status = .error
+                    self.endLiveActivity(stable: self.stableTranscript, unstable: self.unstableTranscript, immediately: true)
+                    self.publishSharedState(notifyTranscript: false)
+                }
+                let callbacks = self.postStopCallbacks
+                self.postStopCallbacks.removeAll()
+                for callback in callbacks {
+                    callback()
+                }
             }
         }
     }
 
     func cancelRecording() {
         pendingModelLoadGate.clear()
-        guard let app, isRecording else { return }
+        guard let app, isRecording else {
+            if isAudioSessionActive {
+                deactivateAudioSession()
+            }
+            return
+        }
         let sessionID = activeSessionID
         stopAudioLevelPolling()
         isRecording = false
@@ -533,7 +601,7 @@ final class AppState: ObservableObject {
         lastTranscript = ""
         status = .idle
         whispy_recording_cancel(app, sessionID)
-        restoreWarmIdleAudioSession()
+        deactivateAudioSession()
         endLiveActivity(stable: "", unstable: "", immediately: true)
         publishSharedState(
             sessionIDOverride: 0,
@@ -541,7 +609,6 @@ final class AppState: ObservableObject {
             phaseOverride: .final,
             notifyTranscript: true
         )
-        scheduleIdleAudioSessionDeactivation()
     }
 
     // MARK: - Audio Session (100% Public AVAudioSession API)
@@ -565,6 +632,7 @@ final class AppState: ObservableObject {
             )
             try session.setActive(true, options: [])
             isDuckingOthers = duckOthers
+            isAudioSessionActive = true
             isWarmForKeyboard = true
             return true
         } catch {
@@ -573,46 +641,13 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func restoreWarmIdleAudioSession() {
-        guard isDuckingOthers else { return }
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setCategory(
-                .playAndRecord,
-                mode: .measurement,
-                options: Self.audioSessionOptions(forActiveRecording: false)
-            )
-            try session.setActive(true, options: [])
-        } catch {
-            // Keep warm-idle state consistent; idle deactivation will still clean up.
-        }
-        isDuckingOthers = false
-    }
-
-    private func scheduleIdleAudioSessionDeactivation() {
-        idleAudioSessionWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.isRecording else { return }
-            self.deactivateAudioSession()
-        }
-        idleAudioSessionWorkItem = work
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + warmIdleTimeoutSeconds,
-            execute: work
-        )
-    }
-
-    private func deactivateAudioSession() {
-        idleAudioSessionWorkItem?.cancel()
-        idleAudioSessionWorkItem = nil
+    func deactivateAudioSession() {
         isWarmForKeyboard = false
         isDuckingOthers = false
+        isAudioSessionActive = false
+        audioSessionDeactivationCount += 1
+        audioSessionDeactivateHook?()
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(
-            .playAndRecord,
-            mode: .measurement,
-            options: Self.audioSessionOptions(forActiveRecording: false)
-        )
         try? session.setActive(false, options: [.notifyOthersOnDeactivation])
         publishSharedState(notifyTranscript: false)
     }
@@ -650,8 +685,8 @@ final class AppState: ObservableObject {
         case .ended:
             if let rawOptions = info[AVAudioSessionInterruptionOptionKey] as? UInt,
                AVAudioSession.InterruptionOptions(rawValue: rawOptions).contains(.shouldResume),
-               isWarmForKeyboard {
-                _ = configureAndActivateAudioSession(duckOthers: isRecording)
+               isRecording {
+                _ = configureAndActivateAudioSession(duckOthers: true)
                 publishSharedState(notifyTranscript: false)
             }
         @unknown default:
@@ -665,7 +700,8 @@ final class AppState: ObservableObject {
               let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
 
         if reason == .oldDeviceUnavailable && isRecording {
-            presentWarning("Audio input route changed.")
+            presentWarning("Audio device disconnected; finalizing transcript.")
+            stopRecording()
         }
     }
 
@@ -676,13 +712,6 @@ final class AppState: ObservableObject {
             DarwinNotifier.observe(.cmdPing) { [weak self] in
                 guard let self else { return }
                 self.refreshKeyboardInstallationStatus()
-                if UIApplication.shared.applicationState == .active,
-                   self.isModelLoaded,
-                   !self.isRecording,
-                   !self.isWarmForKeyboard {
-                    _ = self.configureAndActivateAudioSession(duckOthers: false)
-                    self.scheduleIdleAudioSessionDeactivation()
-                }
                 self.publishSharedState(notifyTranscript: false)
                 DarwinNotifier.post(.hostPong)
             },
@@ -787,37 +816,63 @@ final class AppState: ObservableObject {
     // MARK: - Action Button AppIntent & Live Activity
 
     private func registerIntentHandler() {
-        WhispyIntentBridge.registerInProcessHandler { [weak self] action in
+        WhispyIntentBridge.registerAsyncInProcessHandler { [weak self] action in
             guard let self else { return .unavailable("App unavailable") }
-            switch action {
-            case .toggleDictation:
-                var outcome: WhispyIntentOutcome = .started
-                let work = {
-                    self.createApp()
-                    if self.isRecording {
-                        self.stopRecording()
-                        outcome = .stopped
-                    } else if self.isModelLoaded || self.isLoadingModel {
-                        self.startRecording(triggeredByKeyboard: false, triggeredByIntent: true)
-                        outcome = .started
-                    } else {
-                        self.presentWarning("Download a speech model in Whispy to dictate.")
-                        outcome = .unavailable("No speech model loaded")
+            return await self.handleIntentAction(action)
+        }
+    }
+
+    @MainActor
+    func handleIntentAction(_ action: WhispyIntentAction) async -> WhispyIntentOutcome {
+        switch action {
+        case .stopDictation:
+            pendingModelLoadGate.clear()
+            if isRecording || isStoppingRecording {
+                await withCheckedContinuation { continuation in
+                    self.stopRecording {
+                        continuation.resume()
                     }
                 }
-                if Thread.isMainThread {
-                    work()
-                } else {
-                    DispatchQueue.main.sync(execute: work)
+            } else if isAudioSessionActive {
+                deactivateAudioSession()
+            }
+            return .stopped
+
+        case .toggleDictation:
+            createApp()
+            if isRecording || isStoppingRecording {
+                await withCheckedContinuation { continuation in
+                    self.stopRecording {
+                        continuation.resume()
+                    }
                 }
-                return outcome
+                return .stopped
+            } else if isModelLoaded {
+                let started = startRecording(triggeredByKeyboard: false, triggeredByIntent: true)
+                return started ? .started : .unavailable(warningMessage ?? "Unable to start dictation")
+            } else if isLoadingModel {
+                if isAudioSessionActive {
+                    deactivateAudioSession()
+                }
+                presentWarning("Preparing speech model — try again in a moment.")
+                return .unavailable("Speech model is still loading")
+            } else {
+                if isAudioSessionActive {
+                    deactivateAudioSession()
+                }
+                presentWarning("Download a speech model in Whispy to dictate.")
+                return .unavailable("No speech model loaded")
             }
         }
     }
 
-    private func startLiveActivity(startedAt: Date) {
+    @discardableResult
+    private func startLiveActivity(startedAt: Date) -> Bool {
+        if let override = liveActivityStartOverride {
+            return override()
+        }
         lastLiveActivityPush = CFAbsoluteTimeGetCurrent()
-        liveActivityController.start(
+        return liveActivityController.start(
             modelShortName: activeModelDisplayName,
             languageCode: "EN",
             startedAt: startedAt
@@ -916,9 +971,35 @@ final class AppState: ObservableObject {
         errorMessage = nil
         warningMessage = nil
         if startSystemLiveActivity {
-            startLiveActivity(startedAt: start)
+            _ = startLiveActivity(startedAt: start)
             updateLiveActivityIfNeeded(force: true)
         }
+    }
+
+    func applyMainIdlePreviewState() {
+        isModelLoaded = true
+        isLoadingModel = false
+        selectedModelID = "tinyasr-en"
+        isRecording = false
+        status = .ready
+        recordingStartedAt = Date()
+        elapsedSeconds = 0
+        stableTranscript = ""
+        unstableTranscript = ""
+        let sample = "Testing Whispy on iPhone. Everything stays on-device and finishes in a heartbeat."
+        lastTranscript = sample
+        if transcriptLog.isEmpty {
+            transcriptLog = [
+                TranscriptLogEntry(text: sample, createdAt: Date()),
+                TranscriptLogEntry(
+                    text: "Move the design review to Thursday at ten and send the updated slides.",
+                    createdAt: Date().addingTimeInterval(-1800)
+                ),
+            ]
+        }
+        audioLevel = 0
+        errorMessage = nil
+        warningMessage = nil
     }
     #endif
 
@@ -1051,6 +1132,15 @@ final class AppState: ObservableObject {
 
     func loadModel() {
         guard let app else { return }
+        if isRecording {
+            cancelRecording()
+        }
+        if isStoppingRecording {
+            postStopCallbacks.append { [weak self] in
+                self?.loadModel()
+            }
+            return
+        }
         guard let model = resolveModel(id: selectedModelID) else { return }
         guard isValidModelOnDisk(model) else {
             isLoadingModel = false
@@ -1084,7 +1174,7 @@ final class AppState: ObservableObject {
                 let shouldStartRecording = self.pendingModelLoadGate.completeModelLoad(succeeded: success)
                 self.publishSharedState(notifyTranscript: false)
                 if shouldStartRecording {
-                    self.startRecording(
+                    _ = self.startRecording(
                         triggeredByKeyboard: self.launchedFromKeyboard,
                         triggeredByIntent: self.triggeredByActionIntent
                     )
@@ -1096,13 +1186,31 @@ final class AppState: ObservableObject {
     func unloadModel() {
         guard let app else { return }
         pendingModelLoadGate.clear()
+        if isRecording {
+            cancelRecording()
+        }
+        if isStoppingRecording {
+            postStopCallbacks.append { [weak self] in
+                self?.unloadModel()
+            }
+            return
+        }
         whispy_model_unload(app)
         isModelLoaded = false
         publishSharedState(notifyTranscript: false)
     }
 
     func deleteModel(_ model: SpeechModelDescriptor) {
-        if selectedModelID == model.id && isModelLoaded {
+        if selectedModelID == model.id && (isModelLoaded || isRecording || isStoppingRecording) {
+            if isRecording {
+                cancelRecording()
+            }
+            if isStoppingRecording {
+                postStopCallbacks.append { [weak self] in
+                    self?.deleteModel(model)
+                }
+                return
+            }
             unloadModel()
         }
         let filenames = ModelDownloadHelper.ownedFilenames(
@@ -1486,20 +1594,32 @@ struct SpeechModelDescriptor: Identifiable, Equatable {
 }
 
 /// Manages the iOS Lock Screen & Dynamic Island Live Activity lifecycle using 100% public `ActivityKit`.
+/// All asynchronous `update`/`end` operations are strictly serialized on a FIFO task chain so
+/// updates can never reorder behind an `end` call.
 private final class LiveActivityController {
     #if canImport(ActivityKit)
     @available(iOS 16.1, *)
     private var currentActivity: Activity<WhispyActivityAttributes>?
+    private var pendingTask: Task<Void, Never>?
+
+    private func enqueue(_ operation: @escaping @Sendable () async -> Void) {
+        let previous = pendingTask
+        pendingTask = Task {
+            await previous?.value
+            await operation()
+        }
+    }
     #endif
 
-    func start(modelShortName: String, languageCode: String, startedAt: Date) {
+    @discardableResult
+    func start(modelShortName: String, languageCode: String, startedAt: Date) -> Bool {
         #if canImport(ActivityKit)
-        guard #available(iOS 16.1, *) else { return }
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        guard #available(iOS 16.1, *) else { return false }
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return false }
 
         if let existing = currentActivity {
             let endedState = WhispyActivityAttributes.ContentState(isRecording: false)
-            Task {
+            enqueue {
                 await existing.end(ActivityContent(state: endedState, staleDate: nil), dismissalPolicy: .immediate)
             }
             currentActivity = nil
@@ -1527,9 +1647,13 @@ private final class LiveActivityController {
                 content: content,
                 pushType: nil
             )
+            return currentActivity != nil
         } catch {
             currentActivity = nil
+            return false
         }
+        #else
+        return false
         #endif
     }
 
@@ -1549,7 +1673,7 @@ private final class LiveActivityController {
             isFinalizing: isFinalizing,
             audioLevel: audioLevel
         )
-        Task {
+        enqueue {
             await activity.update(ActivityContent(state: state, staleDate: nil))
         }
         #endif
@@ -1567,7 +1691,7 @@ private final class LiveActivityController {
             audioLevel: 0
         )
         let policy: ActivityUIDismissalPolicy = immediately ? .immediate : .after(Date().addingTimeInterval(2.5))
-        Task {
+        enqueue {
             await activity.end(ActivityContent(state: finalState, staleDate: nil), dismissalPolicy: policy)
         }
         #endif

@@ -1,3 +1,4 @@
+import AppIntents
 import XCTest
 @testable import Whispy
 
@@ -170,6 +171,77 @@ final class LiveActivityAndIntentsTests: XCTestCase {
     func testAppShortcutsProviderExposesDictationShortcut() {
         XCTAssertFalse(WhispyAppShortcuts.appShortcuts.isEmpty)
         XCTAssertFalse(ToggleWhispyDictationIntent.openAppWhenRun)
+        XCTAssertFalse(StopWhispyDictationIntent.openAppWhenRun)
         XCTAssertEqual(DarwinNotificationName.keyboardConsumed.rawValue, "com.whispy.keyboard.consumed")
+    }
+
+    func testStopIntentConformsToLiveActivityIntentOnlyAndNotAudioRecordingIntent() {
+        let stopIntent: Any = StopWhispyDictationIntent()
+        let toggleIntent: Any = ToggleWhispyDictationIntent()
+
+        XCTAssertTrue(stopIntent is any LiveActivityIntent)
+        XCTAssertTrue(toggleIntent is any LiveActivityIntent)
+
+        if #available(iOS 18.0, *) {
+            XCTAssertFalse(
+                stopIntent is any AudioRecordingIntent,
+                "StopWhispyDictationIntent must NOT conform to AudioRecordingIntent to avoid iOS 18+ policy SIGTRAP"
+            )
+            XCTAssertTrue(toggleIntent is any AudioRecordingIntent)
+        }
+    }
+
+    func testStopIntentDispatchesStopInProcessAndCrossProcess() async throws {
+        var receivedActions: [WhispyIntentAction] = []
+        WhispyIntentBridge.registerInProcessHandler { action in
+            receivedActions.append(action)
+            return .stopped
+        }
+
+        let stopIntent = StopWhispyDictationIntent()
+        _ = try await stopIntent.perform()
+        XCTAssertEqual(receivedActions, [.stopDictation])
+
+        // Cross-process fallback for explicit stop must always post cmdStop even if snapshot looks idle.
+        var posted: [DarwinNotificationName] = []
+        WhispyIntentBridge.registerInProcessHandler(nil)
+        WhispyIntentBridge.setCrossProcessHooks(
+            snapshotReader: { SharedLiveSnapshot(isRecording: false) },
+            darwinPoster: { posted.append($0) }
+        )
+
+        let outcome = await WhispyIntentBridge.dispatchAsync(.stopDictation)
+        XCTAssertEqual(outcome, .forwardedStop)
+        XCTAssertEqual(posted, [.cmdStop])
+    }
+
+    @MainActor
+    func testStopIntentAndAudioDeactivationLeaveAudioSessionInactive() async {
+        let appState = AppState()
+        var hookFired = 0
+        appState.audioSessionDeactivateHook = {
+            hookFired += 1
+        }
+
+        let stopOutcome = await appState.handleIntentAction(.stopDictation)
+        XCTAssertEqual(stopOutcome, .stopped)
+        XCTAssertFalse(appState.isAudioSessionActive)
+
+        appState.deactivateAudioSession()
+        XCTAssertFalse(appState.isAudioSessionActive)
+        XCTAssertGreaterThanOrEqual(hookFired, 1)
+    }
+
+    @MainActor
+    func testToggleIntentNeverLeavesAudioSessionActiveWhenLiveActivityFails() async {
+        let appState = AppState()
+        appState.liveActivityStartOverride = { false }
+
+        let outcome = await appState.handleIntentAction(.toggleDictation)
+        if case .started = outcome {
+            XCTFail("Toggle intent must not report started when Live Activity cannot be started")
+        }
+        XCTAssertFalse(appState.isAudioSessionActive)
+        XCTAssertFalse(appState.isRecording)
     }
 }
