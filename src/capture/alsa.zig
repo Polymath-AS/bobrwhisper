@@ -11,6 +11,7 @@
 //! library rather than just this backend.
 
 const std = @import("std");
+const audio = @import("audio");
 const capture = @import("main.zig");
 
 /// This host has a real backend.
@@ -55,6 +56,9 @@ const Alsa = struct {
     should_stop: std.atomic.Value(bool) = .init(false),
     channels: u16,
     sample_rate: u32,
+    fell_back_to_default: std.atomic.Value(bool) = .init(false),
+    consecutive_zero_samples: std.atomic.Value(usize) = .init(0),
+    level: std.atomic.Value(u32) = .init(0),
 };
 
 pub fn open(
@@ -73,13 +77,26 @@ pub fn open(
     };
 
     // A device_id is an ALSA name such as "default" or "hw:1,0".
-    const name = options.device_id orelse "default";
+    const requested = if (options.device_id) |id|
+        if (id.len > 0) id else null
+    else
+        null;
+    const name = requested orelse "default";
     const name_z = allocator.dupeZ(u8, name) catch return capture.Error.OutOfMemory;
     defer allocator.free(name_z);
 
     var pcm: ?*c.SndPcm = null;
     if (c.snd_pcm_open(&pcm, name_z.ptr, c.SND_PCM_STREAM_CAPTURE, 0) < 0) {
-        return capture.Error.DeviceNotFound;
+        const is_explicit = requested != null and !std.mem.eql(u8, name, "default");
+        if (is_explicit and options.fallback_to_default) {
+            if (c.snd_pcm_open(&pcm, "default", c.SND_PCM_STREAM_CAPTURE, 0) < 0) {
+                return capture.Error.DeviceNotFound;
+            }
+            self.fell_back_to_default.store(true, .release);
+            std.log.warn("ALSA rejected selected device '{s}'; using default", .{name});
+        } else {
+            return capture.Error.DeviceNotFound;
+        }
     }
     errdefer _ = c.snd_pcm_close(pcm);
 
@@ -100,13 +117,22 @@ pub fn open(
     self.pcm = pcm;
     return .{
         .ptr = self,
-        .vtable = &.{ .start = start, .stop = stop, .destroy = destroy },
+        .vtable = &.{
+            .start = start,
+            .stop = stop,
+            .destroy = destroy,
+            .currentLevel = currentLevel,
+            .consecutiveZeroSamples = consecutiveZeroSamples,
+            .didFallbackToDefaultDevice = didFallbackToDefaultDevice,
+        },
     };
 }
 
 fn start(ptr: *anyopaque) capture.Error!void {
     const self: *Alsa = @ptrCast(@alignCast(ptr));
     if (self.thread != null) return capture.Error.AlreadyRunning;
+    self.consecutive_zero_samples.store(0, .release);
+    self.level.store(0, .release);
     self.should_stop.store(false, .release);
     self.thread = std.Thread.spawn(.{}, readLoop, .{self}) catch
         return capture.Error.OpenFailed;
@@ -121,6 +147,7 @@ fn stop(ptr: *anyopaque) void {
         thread.join();
         self.thread = null;
     }
+    self.level.store(0, .release);
 }
 
 fn destroy(ptr: *anyopaque, allocator: std.mem.Allocator) void {
@@ -128,6 +155,33 @@ fn destroy(ptr: *anyopaque, allocator: std.mem.Allocator) void {
     stop(ptr);
     if (self.pcm) |pcm| _ = c.snd_pcm_close(pcm);
     allocator.destroy(self);
+}
+
+fn currentLevel(ptr: *anyopaque) f32 {
+    const self: *Alsa = @ptrCast(@alignCast(ptr));
+    return @bitCast(self.level.load(.acquire));
+}
+
+fn consecutiveZeroSamples(ptr: *anyopaque) usize {
+    const self: *Alsa = @ptrCast(@alignCast(ptr));
+    return self.consecutive_zero_samples.load(.acquire);
+}
+
+fn didFallbackToDefaultDevice(ptr: *anyopaque) bool {
+    const self: *Alsa = @ptrCast(@alignCast(ptr));
+    return self.fell_back_to_default.load(.acquire);
+}
+
+fn publishSamples(self: *Alsa, incoming: []const f32) void {
+    const energy = audio.simd.energy(incoming);
+    const rms = @sqrt(energy.sum_of_squares / @as(f32, @floatFromInt(incoming.len)));
+    self.level.store(@bitCast(rms), .release);
+    if (energy.all_zero) {
+        _ = self.consecutive_zero_samples.fetchAdd(incoming.len, .monotonic);
+    } else {
+        self.consecutive_zero_samples.store(0, .release);
+    }
+    self.ring.write(incoming);
 }
 
 fn readLoop(self: *Alsa) void {
@@ -151,7 +205,7 @@ fn readLoop(self: *Alsa) void {
         if (got == 0) continue;
 
         if (self.channels == 1) {
-            self.ring.write(buffer[0..got]);
+            self.publishSamples(buffer[0..got]);
         } else {
             // Downmix here rather than in the audio library: this is the
             // real-time path, so it must not allocate.
@@ -161,7 +215,7 @@ fn readLoop(self: *Alsa) void {
                 for (0..self.channels) |ch| sum += buffer[frame * self.channels + ch];
                 mono[frame] = sum / @as(f32, @floatFromInt(self.channels));
             }
-            self.ring.write(mono[0..count]);
+            self.publishSamples(mono[0..count]);
         }
     }
 }
@@ -178,7 +232,7 @@ pub fn listDevices(allocator: std.mem.Allocator) capture.Error![]capture.Device 
     errdefer allocator.free(id);
     const name = allocator.dupe(u8, "System default input") catch return capture.Error.OutOfMemory;
 
-    devices[0] = .{ .id = id, .name = name, .is_default = true };
+    devices[0] = .{ .id = id, .name = name, .is_default = true, .kind = .unknown };
     return devices;
 }
 
@@ -189,6 +243,7 @@ test "lists at least the default device" {
     try std.testing.expect(devices.len >= 1);
     try std.testing.expect(devices[0].is_default);
     try std.testing.expectEqualStrings("default", devices[0].id);
+    try std.testing.expectEqual(capture.DeviceKind.unknown, devices[0].kind);
 }
 
 // Opening a device is not tested: CI has no sound card, and a test that passes

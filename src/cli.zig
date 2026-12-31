@@ -5,14 +5,15 @@ const compat = @import("compat.zig");
 const builtin = @import("builtin");
 const asr = @import("asr");
 const AudioCapture = @import("audio/AudioCapture.zig");
+const audio_mod = @import("audio");
 const audio_inspector_ui = @import("audio_inspector_ui.zig");
-const audio_level = @import("audio/level.zig");
-const audio_spectrum = @import("audio/spectrum.zig");
-const audio_wav = @import("audio/wav.zig");
+const audio_level = audio_mod.level;
+const audio_spectrum = audio_mod.spectrum;
+const audio_wav = audio_mod.wav;
 const recording_ui = @import("recording_ui.zig");
+const Sensibility = @import("Sensibility.zig");
 const snippet = @import("snippet.zig");
 const tune = @import("tune.zig");
-const simd = @import("audio/simd.zig");
 
 const has_llm = builtin.os.tag == .macos;
 const LlamaClient = if (has_llm) @import("llm/LlamaClient.zig") else void;
@@ -538,17 +539,14 @@ fn inspectAudioData(
     const raw_level = audio_level.measure(samples);
     const normalized = try allocator.dupe(f32, samples);
     defer allocator.free(normalized);
-    const gain = audio_level.peakNormalize(normalized, 0.95);
+    const prepared = audio_mod.prepareForAsr(normalized, .{});
+    const gain = prepared.gain;
     const normalized_level = audio_level.measure(normalized);
-
-    // Keep this identical to App.prepareSegment: normalization happens first,
-    // then edge silence is measured and removed before Whisper receives audio.
-    const noise_floor = AudioCapture.computeNoiseFloor(normalized);
-    const trim_threshold = @max(noise_floor * 3.0, 0.0005);
-    const bounds = AudioCapture.trimSilenceBounds(normalized, trim_threshold);
-    const bounded = normalized[bounds.start..bounds.end];
-    const whisper_samples = if (bounded.len > 0) bounded else normalized;
-    const whisper_offset = if (bounded.len > 0) bounds.start else 0;
+    const noise_floor = prepared.noise_floor;
+    const trim_threshold = prepared.threshold;
+    const bounds = prepared.bounds;
+    const whisper_samples = if (prepared.samples.len > 0) prepared.samples else normalized;
+    const whisper_offset = if (prepared.samples.len > 0) bounds.start else 0;
 
     const raw_columns = try audio_spectrum.analyzeAlloc(allocator, samples);
     defer allocator.free(raw_columns);
@@ -758,15 +756,21 @@ fn liveCommand(allocator: std.mem.Allocator, args: []const []const u8) !void {
         const result = audio.copySamplesFrom(allocator, copy_from) catch continue;
         defer allocator.free(result.samples);
 
-        const text = transcriber.transcribe(result.samples) catch |err| {
+        var recognition = transcriber.transcribeDetailed(result.samples, .{
+            .language = "en",
+        }) catch |err| {
             std.debug.print("\rError: {}\n", .{err});
             last_end = result.total;
             continue;
         };
-        defer allocator.free(text);
+        defer recognition.deinit();
 
-        const trimmed = std.mem.trim(u8, text, " \t\n");
-        if (trimmed.len > 0 and !isHallucination(trimmed)) {
+        const trimmed = std.mem.trim(u8, recognition.text, " \t\n");
+        const confidence: Sensibility.Confidence = .{
+            .average_log_probability = recognition.metrics.average_log_probability,
+            .minimum_token_probability = recognition.metrics.minimum_token_probability,
+        };
+        if (trimmed.len > 0 and !Sensibility.shouldDrop(trimmed, confidence)) {
             // Format with LLM if available
             if (has_llm) {
                 if (llama) |*l| {
@@ -850,40 +854,44 @@ fn testWhisperCommand(allocator: std.mem.Allocator, args: []const []const u8) !v
     std.debug.print("\n\nStopping recording...\n", .{});
     audio.stop();
 
-    const samples = audio.getSamples();
-    const duration_s = @as(f64, @floatFromInt(samples.len)) / 16000.0;
-    std.debug.print("Recorded {d} samples ({d:.2}s)\n", .{ samples.len, duration_s });
+    const samples_mut = audio.getSamplesMut();
+    const duration_s = @as(f64, @floatFromInt(samples_mut.len)) / 16000.0;
+    std.debug.print("Recorded {d} samples ({d:.2}s)\n", .{ samples_mut.len, duration_s });
 
-    if (samples.len == 0) {
+    if (samples_mut.len == 0) {
         std.debug.print("No audio recorded.\n", .{});
         return;
     }
 
-    // Compute and log noise floor + trim info
-    const noise_floor = AudioCapture.computeNoiseFloor(samples);
-    const trim_threshold = @max(noise_floor * 3.0, 0.0005);
+    // Save untouched raw audio for replay before in-place normalization.
+    const output_path = "test-whisper.raw";
+    {
+        const file = try std.Io.Dir.cwd().createFile(compat.io(), output_path, .{});
+        defer file.close(compat.io());
+        try file.writeStreamingAll(compat.io(), std.mem.sliceAsBytes(samples_mut));
+    }
+    std.debug.print("Raw audio saved to: {s} (replay with: whispy-cli transcribe-raw <model> {s})\n", .{ output_path, output_path });
+
+    const prepared = audio_mod.prepareForAsr(samples_mut, .{});
+    const trimmed_pct = @as(f32, @floatFromInt(samples_mut.len - prepared.samples.len)) /
+        @as(f32, @floatFromInt(samples_mut.len)) * 100.0;
     std.debug.print("\nDiagnostics:\n", .{});
-    std.debug.print("  noise floor (RMS of first 0.5s): {d:.6}\n", .{noise_floor});
-    std.debug.print("  trim threshold (3x floor, min 0.0005): {d:.6}\n", .{trim_threshold});
+    std.debug.print("  peak-normalize gain: {d:.2}x\n", .{prepared.gain});
+    std.debug.print("  noise floor (RMS of first 0.5s): {d:.6}\n", .{prepared.noise_floor});
+    std.debug.print("  trim threshold (squared 3x floor): {d:.6}\n", .{prepared.threshold});
     std.debug.print("  whisper_mode: {}\n", .{whisper_mode});
+    std.debug.print("  trim bounds: [{d}..{d}] of {d} ({d:.1}% trimmed)\n", .{
+        prepared.bounds.start,
+        prepared.bounds.end,
+        samples_mut.len,
+        trimmed_pct,
+    });
 
-    const bounds = AudioCapture.trimSilenceBounds(samples, trim_threshold);
-    const trimmed = samples[bounds.start..bounds.end];
-    const trimmed_pct = @as(f32, @floatFromInt(samples.len - trimmed.len)) / @as(f32, @floatFromInt(samples.len)) * 100.0;
-    std.debug.print("  trim bounds: [{d}..{d}] of {d} ({d:.1}% trimmed)\n", .{ bounds.start, bounds.end, samples.len, trimmed_pct });
-
-    const segment = if (trimmed.len > 0) trimmed else samples;
+    const segment = if (prepared.samples.len > 0) prepared.samples else samples_mut;
     std.debug.print("  transcribing {d} samples ({d:.2}s)\n\n", .{
         segment.len,
         @as(f64, @floatFromInt(segment.len)) / 16000.0,
     });
-
-    // Also save raw audio for replay
-    const output_path = "test-whisper.raw";
-    const file = try std.Io.Dir.cwd().createFile(compat.io(), output_path, .{});
-    defer file.close(compat.io());
-    try file.writeStreamingAll(compat.io(), std.mem.sliceAsBytes(samples));
-    std.debug.print("Raw audio saved to: {s} (replay with: whispy-cli transcribe-raw <model> {s})\n\n", .{ output_path, output_path });
 
     // Transcribe
     std.debug.print("Transcribing...\n", .{});
@@ -899,26 +907,6 @@ fn testWhisperCommand(allocator: std.mem.Allocator, args: []const []const u8) !v
     if (result.len == 0) {
         std.debug.print("\n(empty result - whisper returned nothing)\n", .{});
     }
-}
-
-fn isHallucination(text: []const u8) bool {
-    const hallucinations = [_][]const u8{
-        "you",
-        "Thank you.",
-        "Thanks for watching!",
-        "Thanks for watching.",
-        "Thank you for watching.",
-        "Thank you for watching!",
-        "Bye.",
-        "Bye!",
-        "[BLANK_AUDIO]",
-        "(silence)",
-        "...",
-    };
-    for (hallucinations) |h| {
-        if (std.ascii.eqlIgnoreCase(text, h)) return true;
-    }
-    return false;
 }
 
 fn modelsCommand(allocator: std.mem.Allocator) !void {
@@ -972,44 +960,17 @@ fn loadWavFile(allocator: std.mem.Allocator, path: []const u8) ![]f32 {
     const file = try std.Io.Dir.cwd().openFile(compat.io(), path, .{});
     defer file.close(compat.io());
 
-    var header: [44]u8 = undefined;
-    try readFileAll(file, &header);
+    const stat = try file.stat(compat.io());
+    const byte_count = std.math.cast(usize, stat.size) orelse return error.FileTooLarge;
+    const bytes = try allocator.alloc(u8, byte_count);
+    defer allocator.free(bytes);
+    try readFileAll(file, bytes);
 
-    if (!std.mem.eql(u8, header[0..4], "RIFF") or !std.mem.eql(u8, header[8..12], "WAVE")) {
-        return error.InvalidWavFile;
-    }
-
-    const channels: u16 = std.mem.readInt(u16, header[22..24], .little);
-    const sample_rate: u32 = std.mem.readInt(u32, header[24..28], .little);
-    const bits_per_sample: u16 = std.mem.readInt(u16, header[34..36], .little);
-
-    std.debug.print("WAV: {d}Hz, {d}ch, {d}bit\n", .{ sample_rate, channels, bits_per_sample });
-
-    if (bits_per_sample != 16) {
-        std.debug.print("Warning: Only 16-bit WAV supported, got {d}-bit\n", .{bits_per_sample});
-        return error.UnsupportedBitDepth;
-    }
-
-    const data_size: u32 = std.mem.readInt(u32, header[40..44], .little);
-    const num_samples = data_size / (@as(u32, channels) * 2);
-    const frame_bytes = @as(usize, channels) * 2;
-
-    // Read entire audio data block at once instead of per-sample
-    const raw = try allocator.alloc(u8, data_size);
-    defer allocator.free(raw);
-    try readFileAll(file, raw);
-
-    const samples = try allocator.alloc(f32, num_samples);
-    errdefer allocator.free(samples);
-
-    simd.dequantizeFromI16(raw, frame_bytes, samples);
-
-    if (sample_rate != 16000) {
-        std.debug.print("Resampling from {d}Hz to 16000Hz\n", .{sample_rate});
-        const resampled = try AudioCapture.resample(allocator, samples, @floatFromInt(sample_rate), 16000.0);
-        allocator.free(samples);
-        return resampled;
-    }
-
-    return samples;
+    const decoded = try audio_wav.decode(allocator, bytes, audio_mod.asr_sample_rate);
+    std.debug.print("WAV: {d}Hz, {d}ch, {d}bit\n", .{
+        decoded.source.sample_rate,
+        decoded.source.channels,
+        decoded.source.bits_per_sample,
+    });
+    return decoded.samples;
 }

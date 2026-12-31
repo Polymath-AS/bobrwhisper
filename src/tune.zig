@@ -10,7 +10,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const compat = @import("compat.zig");
 const cli = @import("cli.zig");
-const simd = @import("audio/simd.zig");
+const simd = @import("audio").simd;
 const asr = @import("asr");
 
 const WhisperCppAdapter = asr.WhisperCppAdapter;

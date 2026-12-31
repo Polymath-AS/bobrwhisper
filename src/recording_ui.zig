@@ -7,7 +7,9 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
-const spectrum = @import("audio/spectrum.zig");
+const audio = @import("audio");
+const spectrum = audio.spectrum;
+const vad = audio.vad;
 const render = @import("spectrogram_render.zig");
 
 const refresh_ms: u32 = 50;
@@ -112,7 +114,7 @@ const Model = struct {
     history: SpectrogramHistory = .{},
     normalization_gain: f32 = 1,
     normalized_noise_floor: f32 = 0,
-    trim_threshold: f32 = 0.0005,
+    trim_threshold: f32 = vad.default_min_threshold,
     trim_start: ?usize = null,
     last_voice_end: ?usize = null,
     trim_end: usize = 0,
@@ -176,7 +178,11 @@ const Model = struct {
     fn updatePipelineEstimate(self: *Model, samples: *const [spectrum.fft_size]f32) void {
         self.normalization_gain = normalizationGain(self.reading.peak);
         self.normalized_noise_floor = self.reading.noise_floor * self.normalization_gain;
-        self.trim_threshold = @max(self.normalized_noise_floor * 3.0, 0.0005);
+        self.trim_threshold = vad.trimThresholdFromNoiseFloor(
+            self.normalized_noise_floor,
+            vad.default_noise_multiplier,
+            vad.default_min_threshold,
+        );
 
         const window_size = @min(@as(usize, 160), self.reading.copied_samples);
         if (window_size > 0) {
@@ -476,4 +482,33 @@ test "live normalization matches the final peak-normalize policy" {
 test "duration conversion saturates instead of overflowing" {
     try std.testing.expectEqual(@as(i64, 5000), durationMilliseconds(5));
     try std.testing.expectEqual(std.math.maxInt(i64), durationMilliseconds(std.math.maxInt(u64)));
+}
+
+test "live pipeline estimate uses squared noise floor for mean-square voice detection" {
+    const dummy = struct {
+        fn read(_: *anyopaque, _: *[spectrum.fft_size]f32) Reading {
+            unreachable;
+        }
+    };
+    var ctx: u8 = 0;
+    var model: Model = .{
+        .io = undefined,
+        .source = .{ .context = &ctx, .readFn = dummy.read },
+        .duration_secs = null,
+        .reading = .{
+            .rms = 0.09,
+            .peak = 0.18,
+            .noise_floor = 0.018,
+            .sample_count = 16000,
+            .copied_samples = spectrum.fft_size,
+            .sample_rate_hz = 16000,
+        },
+    };
+    var samples = [_]f32{0.09} ** spectrum.fft_size;
+    model.updatePipelineEstimate(&samples);
+
+    // Post-normalization noise floor is ~0.095 -> squared * 9 = ~0.0812,
+    // well below post-normalization speech mean-square (~0.225).
+    try std.testing.expect(model.trim_threshold < 0.1);
+    try std.testing.expect(model.trim_start != null);
 }

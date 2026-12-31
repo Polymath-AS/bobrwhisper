@@ -1,5 +1,6 @@
 const std = @import("std");
 const AsrBuild = @import("AsrBuild.zig");
+const LibCapture = @import("LibCapture.zig");
 const SharedDeps = @import("SharedDeps.zig");
 const CombineArchivesStep = @import("CombineArchivesStep.zig");
 
@@ -17,12 +18,20 @@ lib: ?*std.Build.Step.Compile = null,
 
 pub fn init(b: *std.Build, deps: *const SharedDeps) !WhispyLib {
     const asr_module = AsrBuild.createModule(b, deps, deps.target, deps.optimize);
+    const audio_module = b.createModule(.{
+        .root_source_file = b.path("src/audio/main.zig"),
+        .target = deps.target,
+        .optimize = deps.optimize,
+    });
+    const capture_module = LibCapture.createModule(b, audio_module, deps.target, deps.optimize);
     const root_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = deps.target,
         .optimize = deps.optimize,
     });
     root_module.addImport("asr", asr_module);
+    root_module.addImport("audio", audio_module);
+    root_module.addImport("capture", capture_module);
 
     const lib = b.addLibrary(.{
         .name = lib_name,
@@ -42,12 +51,20 @@ pub fn init(b: *std.Build, deps: *const SharedDeps) !WhispyLib {
 
 pub fn initStatic(b: *std.Build, deps: *const SharedDeps) !WhispyLib {
     const asr_module = AsrBuild.createModule(b, deps, deps.target, deps.optimize);
+    const audio_module = b.createModule(.{
+        .root_source_file = b.path("src/audio/main.zig"),
+        .target = deps.target,
+        .optimize = deps.optimize,
+    });
+    const capture_module = LibCapture.createModule(b, audio_module, deps.target, deps.optimize);
     const root_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = deps.target,
         .optimize = deps.optimize,
     });
     root_module.addImport("asr", asr_module);
+    root_module.addImport("audio", audio_module);
+    root_module.addImport("capture", capture_module);
 
     const lib = b.addLibrary(.{
         .name = lib_name,

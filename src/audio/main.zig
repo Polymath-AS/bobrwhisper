@@ -31,6 +31,7 @@ pub const toAsrFormat = resample_impl.toAsrFormat;
 pub const detectVoiceActivity = vad.detectVoiceActivity;
 pub const trimSilenceBounds = vad.trimSilenceBounds;
 pub const computeNoiseFloor = vad.computeNoiseFloor;
+pub const trimThresholdFromNoiseFloor = vad.trimThresholdFromNoiseFloor;
 pub const TrimBounds = vad.TrimBounds;
 pub const peakNormalize = level.peakNormalize;
 pub const measureLevel = level.measure;
@@ -45,7 +46,7 @@ pub const Level = level.Level;
 pub fn prepareForAsr(samples: []f32, options: PrepareOptions) Prepared {
     const gain = if (options.normalize) peakNormalize(samples, options.target_peak) else 1.0;
     const noise_floor = computeNoiseFloor(samples);
-    const threshold = @max(options.min_threshold, noise_floor * noise_floor * options.noise_multiplier);
+    const threshold = trimThresholdFromNoiseFloor(noise_floor, options.noise_multiplier, options.min_threshold);
     const bounds = trimSilenceBounds(samples, threshold);
     return .{
         .samples = samples[bounds.start..bounds.end],
@@ -60,9 +61,9 @@ pub const PrepareOptions = struct {
     normalize: bool = true,
     target_peak: f32 = 0.95,
     /// Multiplier on the squared noise floor. 9 is 3x in amplitude terms.
-    noise_multiplier: f32 = 9.0,
+    noise_multiplier: f32 = vad.default_noise_multiplier,
     /// Floor for the derived threshold, so near-silent input still trims.
-    min_threshold: f32 = 0.0001,
+    min_threshold: f32 = vad.default_min_threshold,
 };
 
 pub const Prepared = struct {
@@ -112,6 +113,20 @@ test "prepareForAsr on silence yields a usable empty-ish range" {
     const prepared = prepareForAsr(&samples, .{});
     try std.testing.expect(prepared.bounds.start <= prepared.bounds.end);
     try std.testing.expect(prepared.samples.len <= samples.len);
+}
+
+test "prepareForAsr preserves whispered speech over noisy Bluetooth floor" {
+    // Reproduces the noisy BT whisper case: 0.018 RMS background, 0.09 RMS
+    // whispered speech (~0.18 peak). With an un-squared threshold (3 * 0.095 = 0.285)
+    // the whisper (post-norm RMS ~0.47, mean-square ~0.22) was wrongly chopped.
+    var samples = [_]f32{0.018} ** 32000;
+    @memset(samples[16000..16800], 0.09);
+    samples[16400] = 0.18;
+
+    const prepared = prepareForAsr(&samples, .{});
+    try std.testing.expect(prepared.bounds.start <= 16000);
+    try std.testing.expect(prepared.bounds.end >= 16800);
+    try std.testing.expect(prepared.threshold < 0.1);
 }
 
 test "a capture-shaped buffer converts and chunks end to end" {

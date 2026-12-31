@@ -62,11 +62,19 @@ typedef struct {
     const char *device_id;
 } whispy_capture_options_s;
 
+typedef enum {
+    WHISPY_CAPTURE_DEVICE_UNKNOWN = 0,
+    WHISPY_CAPTURE_DEVICE_INTERNAL = 1,
+    WHISPY_CAPTURE_DEVICE_BLUETOOTH = 2,
+    WHISPY_CAPTURE_DEVICE_USB = 3,
+} whispy_capture_device_kind_e;
+
 typedef struct {
     /** Pass back through whispy_capture_options_s.device_id. */
     const char *id;
     const char *name;
     bool is_default;
+    whispy_capture_device_kind_e kind;
 } whispy_capture_device_s;
 
 typedef struct {

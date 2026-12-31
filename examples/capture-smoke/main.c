@@ -117,6 +117,9 @@ static void test_devices(void) {
         CHECK(list.devices[i].id != NULL, "device %zu has a NULL id", i);
         CHECK(list.devices[i].name != NULL && list.devices[i].name[0] != '\0',
               "device %zu has no name", i);
+        CHECK(list.devices[i].kind >= WHISPY_CAPTURE_DEVICE_UNKNOWN &&
+                  list.devices[i].kind <= WHISPY_CAPTURE_DEVICE_USB,
+              "device %zu has invalid kind %d", i, (int) list.devices[i].kind);
     }
     if (whispy_capture_is_supported()) {
         CHECK(list.count >= 1, "a supported platform reported no devices");

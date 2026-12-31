@@ -1,5 +1,6 @@
 const std = @import("std");
 const AsrBuild = @import("AsrBuild.zig");
+const LibCapture = @import("LibCapture.zig");
 const SharedDeps = @import("SharedDeps.zig");
 
 pub const WhispyCLI = @This();
@@ -16,12 +17,20 @@ pub fn init(b: *std.Build, deps: *const SharedDeps) !WhispyCLI {
     // re-resolution goes through is a cache hit.
     const cli_deps = try deps.retargetWithOptimize(b, deps.target, cli_optimize) orelse return error.DependencyNotFetched;
     const asr_module = AsrBuild.createModule(b, &cli_deps, deps.target, cli_optimize);
+    const audio_module = b.createModule(.{
+        .root_source_file = b.path("src/audio/main.zig"),
+        .target = deps.target,
+        .optimize = cli_optimize,
+    });
+    const capture_module = LibCapture.createModule(b, audio_module, deps.target, cli_optimize);
     const root_module = b.createModule(.{
         .root_source_file = b.path("src/cli.zig"),
         .target = deps.target,
         .optimize = cli_optimize,
     });
     root_module.addImport("asr", asr_module);
+    root_module.addImport("audio", audio_module);
+    root_module.addImport("capture", capture_module);
     const vaxis = b.dependency("vaxis", .{
         .target = deps.target,
         .optimize = cli_optimize,

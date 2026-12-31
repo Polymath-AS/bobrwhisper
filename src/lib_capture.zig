@@ -44,11 +44,20 @@ const DeviceList = extern struct {
     count: usize,
 };
 
+const DeviceKind = enum(c_int) {
+    unknown = 0,
+    internal = 1,
+    bluetooth = 2,
+    usb = 3,
+    _,
+};
+
 const Device = extern struct {
     /// NUL-terminated; pass back through `Options.device_id`.
     id: [*:0]const u8,
     name: [*:0]const u8,
     is_default: bool,
+    kind: DeviceKind,
 };
 
 pub export fn whispy_capture_version() [*:0]const u8 {
@@ -180,7 +189,12 @@ pub export fn whispy_capture_list_devices(out_list: ?*DeviceList) Error {
         const id = allocator.dupeZ(u8, device.id) catch return .out_of_memory;
         errdefer allocator.free(id);
         const name = allocator.dupeZ(u8, device.name) catch return .out_of_memory;
-        devices[i] = .{ .id = id.ptr, .name = name.ptr, .is_default = device.is_default };
+        devices[i] = .{
+            .id = id.ptr,
+            .name = name.ptr,
+            .is_default = device.is_default,
+            .kind = mapDeviceKind(device.kind),
+        };
         filled += 1;
     }
 
@@ -195,6 +209,15 @@ pub export fn whispy_capture_free_devices(list: DeviceList) void {
         allocator.free(std.mem.span(device.name));
     }
     allocator.free(devices[0..list.count]);
+}
+
+fn mapDeviceKind(kind: capture.DeviceKind) DeviceKind {
+    return switch (kind) {
+        .unknown => .unknown,
+        .internal => .internal,
+        .bluetooth => .bluetooth,
+        .usb => .usb,
+    };
 }
 
 fn mapError(err: anyerror) Error {
@@ -271,6 +294,10 @@ test "device enumeration round-trips through C strings" {
         // Reachable as a C string, which is the point of the re-copy.
         _ = std.mem.span(first.id);
         try std.testing.expect(std.mem.span(first.name).len > 0);
+        try std.testing.expect(switch (first.kind) {
+            .unknown, .internal, .bluetooth, .usb => true,
+            _ => false,
+        });
     }
 }
 

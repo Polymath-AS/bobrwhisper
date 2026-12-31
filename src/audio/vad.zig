@@ -58,9 +58,26 @@ pub fn trimSilenceBounds(samples: []const f32, threshold: f32) TrimBounds {
     return .{ .start = start_idx, .end = end_idx };
 }
 
+/// Default multiplier applied to the squared RMS noise floor (3x amplitude = 9x energy).
+pub const default_noise_multiplier: f32 = 9.0;
+
+/// Default minimum mean-square threshold (~0.01 RMS) so near-silent audio still trims.
+pub const default_min_threshold: f32 = 0.0001;
+
+/// Derive a mean-square silence-trim threshold from an RMS noise floor.
+/// `detectVoiceActivity` and `trimSilenceBounds` compare mean-square energy
+/// against `threshold`, so the RMS floor must be squared.
+pub fn trimThresholdFromNoiseFloor(
+    noise_floor_rms: f32,
+    noise_multiplier: f32,
+    min_threshold: f32,
+) f32 {
+    return @max(min_threshold, noise_floor_rms * noise_floor_rms * noise_multiplier);
+}
+
 /// Estimate ambient noise floor from the first ~0.5s of audio.
 /// Returns the RMS energy of a leading window, useful for deriving
-/// an adaptive silence-trim threshold (e.g. 3× noise floor).
+/// an adaptive silence-trim threshold via `trimThresholdFromNoiseFloor`.
 pub fn computeNoiseFloor(samples: []const f32) f32 {
     if (samples.len == 0) return 0;
 
@@ -116,4 +133,18 @@ test "compute noise floor" {
     try std.testing.expect(computeNoiseFloor(&noise) > 0.09);
     try std.testing.expect(computeNoiseFloor(&noise) < 0.11);
     try std.testing.expectEqual(@as(f32, 0), computeNoiseFloor(&[_]f32{}));
+}
+
+test "trimThresholdFromNoiseFloor squares the RMS noise floor" {
+    // 0.05 RMS floor -> 3x amplitude = 0.15 RMS -> mean-square = 0.0225 (not 0.15).
+    try std.testing.expectApproxEqAbs(
+        @as(f32, 0.0225),
+        trimThresholdFromNoiseFloor(0.05, default_noise_multiplier, default_min_threshold),
+        0.00001,
+    );
+    // Near-silent noise floor clamps to min_threshold.
+    try std.testing.expectEqual(
+        default_min_threshold,
+        trimThresholdFromNoiseFloor(0.001, default_noise_multiplier, default_min_threshold),
+    );
 }

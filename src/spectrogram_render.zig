@@ -3,7 +3,7 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
-const spectrum = @import("audio/spectrum.zig");
+const spectrum = @import("audio").spectrum;
 
 pub const axis_style: vaxis.Style = .{ .fg = .{ .rgb = .{ 115, 125, 140 } }, .dim = true };
 

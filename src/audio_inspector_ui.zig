@@ -3,7 +3,7 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
-const spectrum = @import("audio/spectrum.zig");
+const spectrum = @import("audio").spectrum;
 const render = @import("spectrogram_render.zig");
 
 pub const StageKind = enum { raw, normalized, whisper_input };

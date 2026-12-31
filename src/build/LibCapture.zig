@@ -9,6 +9,42 @@ shared: *std.Build.Step.Compile,
 static: *std.Build.Step.Compile,
 pkg_config: std.Build.LazyPath,
 
+/// Create a `capture` Zig module wired to its own `audio` dependency and
+/// platform audio frameworks for the given target and optimization mode.
+pub fn createModule(
+    b: *std.Build,
+    audio_module: ?*std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Module {
+    const audio_mod = audio_module orelse b.createModule(.{
+        .root_source_file = b.path("src/audio/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/capture/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "audio", .module = audio_mod }},
+    });
+    linkPlatformAudio(mod, target.result.os.tag);
+    return mod;
+}
+
+pub fn linkPlatformAudio(module: *std.Build.Module, os_tag: std.Target.Os.Tag) void {
+    if (os_tag == .linux) {
+        module.linkSystemLibrary("asound", .{});
+    } else if (os_tag.isDarwin()) {
+        module.linkFramework("AudioToolbox", .{});
+        module.linkFramework("CoreFoundation", .{});
+        if (os_tag == .macos) {
+            module.linkFramework("CoreAudio", .{});
+        }
+    }
+}
+
 /// Unlike the audio library this one does link a platform audio API, so it is
 /// not dependency free — but the backend for a host without one reports a runtime
 /// error rather than failing the build, so every target still produces artifacts.
@@ -59,14 +95,15 @@ fn createLibrary(
 
     if (target.result.os.tag.isDarwin()) {
         try AppleSdk.addPaths(b, lib);
-        lib.root_module.linkFramework("AudioToolbox", .{});
-        lib.root_module.linkFramework("CoreFoundation", .{});
     }
+    linkPlatformAudio(lib.root_module, target.result.os.tag);
     return lib;
 }
 
 fn pkgConfig(b: *std.Build, os_tag: std.Target.Os.Tag) std.Build.LazyPath {
-    const private_libs = if (os_tag.isDarwin())
+    const private_libs = if (os_tag == .macos)
+        "-framework CoreAudio -framework AudioToolbox -framework CoreFoundation"
+    else if (os_tag.isDarwin())
         "-framework AudioToolbox -framework CoreFoundation"
     else if (os_tag == .linux)
         "-lasound"

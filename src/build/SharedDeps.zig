@@ -129,12 +129,12 @@ fn linkAppleFrameworks(b: *std.Build, compile: *std.Build.Step.Compile, target: 
 
         compile.root_module.linkFramework("Foundation", .{});
         compile.root_module.linkFramework("CoreFoundation", .{});
+        compile.root_module.linkFramework("AudioToolbox", .{});
         compile.root_module.linkFramework("Accelerate", .{});
         compile.root_module.linkFramework("Metal", .{});
         compile.root_module.linkFramework("MetalKit", .{});
     }
     if (os_tag == .macos) {
         compile.root_module.linkFramework("CoreAudio", .{});
-        compile.root_module.linkFramework("AudioToolbox", .{});
     }
 }

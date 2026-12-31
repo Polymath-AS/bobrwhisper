@@ -1,141 +1,37 @@
-//! Audio capture using CoreAudio (macOS)
+//! Consumer-side audio recorder backed by `libwhispy-capture`.
+//!
+//! Real-time audio callbacks (CoreAudio AudioQueue on macOS/iOS, ALSA reader
+//! thread on Linux) push samples into `capture.Stream`'s lock-free SPSC ring
+//! with zero allocations and zero locks. This wrapper drains that ring on a
+//! regular consumer thread (and on demand for live queries) into a growable
+//! recording buffer, shrinking oversized high-water-mark buffers after long
+//! sessions so idle RAM stays small.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const audio = @import("audio");
+const capture = @import("capture");
 
-const simd = @import("simd.zig");
-const vad = @import("vad.zig");
-const level = @import("level.zig");
-const resample_mod = @import("resample.zig");
-
-const c = if (builtin.os.tag == .macos) MacAudio else if (builtin.os.tag == .linux) LinuxAudio else struct {};
-
-/// Minimal CoreAudio/AudioQueue ABI surface used by this module.
-///
-/// Zig 0.16 deprecated @cImport in favor of build-system C translation, and
-/// Apple's modern AudioToolbox headers use Clang blocks that translate-c cannot
-/// consume reliably. Keeping this narrow extern surface avoids translating the
-/// entire SDK while preserving the exact C ABI for the hot audio callback path.
-const MacAudio = struct {
-    pub const OSStatus = i32;
-    pub const UInt32 = u32;
-    pub const Float64 = f64;
-    pub const AudioFormatID = UInt32;
-    pub const AudioFormatFlags = UInt32;
-    pub const AudioQueueRef = ?*opaque {};
-    pub const CFStringRef = ?*opaque {};
-
-    pub const AudioStreamBasicDescription = extern struct {
-        mSampleRate: Float64,
-        mFormatID: AudioFormatID,
-        mFormatFlags: AudioFormatFlags,
-        mBytesPerPacket: UInt32,
-        mFramesPerPacket: UInt32,
-        mBytesPerFrame: UInt32,
-        mChannelsPerFrame: UInt32,
-        mBitsPerChannel: UInt32,
-        mReserved: UInt32,
-    };
-
-    pub const AudioTimeStamp = opaque {};
-    pub const AudioStreamPacketDescription = opaque {};
-
-    pub const AudioQueueBuffer = extern struct {
-        mAudioDataBytesCapacity: UInt32,
-        mAudioData: ?*anyopaque,
-        mAudioDataByteSize: UInt32,
-        mUserData: ?*anyopaque,
-        mPacketDescriptionCapacity: UInt32,
-        mPacketDescriptions: ?*AudioStreamPacketDescription,
-        mPacketDescriptionCount: UInt32,
-    };
-    pub const AudioQueueBufferRef = *AudioQueueBuffer;
-
-    pub const AudioQueueInputCallback = *const fn (
-        inUserData: ?*anyopaque,
-        inAQ: AudioQueueRef,
-        inBuffer: AudioQueueBufferRef,
-        inStartTime: *const AudioTimeStamp,
-        inNumberPacketDescriptions: UInt32,
-        inPacketDescs: ?*const AudioStreamPacketDescription,
-    ) callconv(.c) void;
-
-    pub const noErr: OSStatus = 0;
-    pub const kAudioFormatLinearPCM: AudioFormatID = 0x6c70636d;
-    pub const kAudioFormatFlagIsFloat: AudioFormatFlags = 1 << 0;
-    pub const kAudioFormatFlagIsPacked: AudioFormatFlags = 1 << 3;
-
-    pub extern "c" fn AudioQueueNewInput(
-        inFormat: *const AudioStreamBasicDescription,
-        inCallbackProc: AudioQueueInputCallback,
-        inUserData: ?*anyopaque,
-        inCallbackRunLoop: ?*anyopaque,
-        inCallbackRunLoopMode: ?*anyopaque,
-        inFlags: UInt32,
-        outAQ: *AudioQueueRef,
-    ) OSStatus;
-
-    pub extern "c" fn AudioQueueAllocateBuffer(
-        inAQ: AudioQueueRef,
-        inBufferByteSize: UInt32,
-        outBuffer: *AudioQueueBufferRef,
-    ) OSStatus;
-
-    pub extern "c" fn AudioQueueEnqueueBuffer(
-        inAQ: AudioQueueRef,
-        inBuffer: AudioQueueBufferRef,
-        inNumPacketDescs: UInt32,
-        inPacketDescs: ?*const AudioStreamPacketDescription,
-    ) OSStatus;
-
-    pub extern "c" fn AudioQueueStart(inAQ: AudioQueueRef, inStartTime: ?*const AudioTimeStamp) OSStatus;
-    pub extern "c" fn AudioQueueSetProperty(
-        inAQ: AudioQueueRef,
-        inID: UInt32,
-        inDataSize: UInt32,
-        inData: *const anyopaque,
-    ) OSStatus;
-    pub extern "c" fn AudioQueueStop(inAQ: AudioQueueRef, inImmediate: u8) OSStatus;
-    pub extern "c" fn AudioQueueDispose(inAQ: AudioQueueRef, inImmediate: u8) OSStatus;
-    pub extern "c" fn CFStringCreateWithBytes(
-        alloc: ?*anyopaque,
-        bytes: [*]const u8,
-        numBytes: c_long,
-        encoding: UInt32,
-        isExternalRepresentation: u8,
-    ) CFStringRef;
-    pub extern "c" fn CFRelease(cf: *const anyopaque) void;
-
-    pub const kCFStringEncodingUTF8: UInt32 = 0x08000100;
-};
-
-const LinuxAudio = struct {
-    pub const SndPcm = opaque {};
-    pub const SND_PCM_STREAM_CAPTURE: c_int = 1;
-    pub const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
-    pub const SND_PCM_FORMAT_FLOAT_LE: c_int = 10;
-
-    pub extern "asound" fn snd_pcm_open(pcm: *?*SndPcm, name: [*:0]const u8, stream: c_int, mode: c_int) c_int;
-    pub extern "asound" fn snd_pcm_set_params(
-        pcm: ?*SndPcm,
-        format: c_int,
-        access: c_int,
-        channels: u32,
-        rate: u32,
-        soft_resample: c_int,
-        latency: u32,
-    ) c_int;
-    pub extern "asound" fn snd_pcm_readi(pcm: ?*SndPcm, buffer: *anyopaque, size: usize) isize;
-    pub extern "asound" fn snd_pcm_recover(pcm: ?*SndPcm, err: c_int, silent: c_int) c_int;
-    pub extern "asound" fn snd_pcm_drop(pcm: ?*SndPcm) c_int;
-    pub extern "asound" fn snd_pcm_close(pcm: ?*SndPcm) c_int;
-};
-
-inline fn fourCC(comptime s: *const [4]u8) u32 {
-    return (@as(u32, s[0]) << 24) | (@as(u32, s[1]) << 16) | (@as(u32, s[2]) << 8) | @as(u32, s[3]);
-}
+const simd = audio.simd;
+const vad = audio.vad;
+const level = audio.level;
 
 const AudioCapture = @This();
+
+/// Initial recording capacity (10 s @ 16 kHz ≈ 640 KB). Covers typical short
+/// dictations without reallocation while keeping baseline RAM low.
+pub const initial_buffer_capacity: usize = 16000 * 10;
+
+/// Maximum retained buffer capacity across idle gaps (60 s @ 16 kHz ≈ 3.84 MB).
+/// Sessions longer than this free their high-water-mark slack on stop and
+/// shrink back down on the next session or clearBuffer().
+pub const max_retained_capacity: usize = 16000 * 60;
+
+/// Lock-free RT ring headroom in milliseconds. The consumer drain thread polls
+/// every 20 ms, so 5 s gives ~250x headroom against OS scheduling jitter.
+const ring_buffer_ms: u32 = 5000;
+
+/// Consumer drain cadence while recording.
+const drain_interval_ns: i96 = 20 * std.time.ns_per_ms;
 
 const SpinMutex = struct {
     inner: std.atomic.Mutex = .unlocked,
@@ -154,34 +50,26 @@ const SpinMutex = struct {
 allocator: std.mem.Allocator,
 is_recording: bool = false,
 sample_rate: f64 = 16000.0,
+channels: u32 = 1,
 buffer_duration_ms: u32 = 30,
 device_uid: ?[]const u8 = null,
 device_name: ?[]const u8 = null,
 device_selection_fell_back: bool = false,
 
-// CoreAudio handles (macOS only)
-audio_queue: if (builtin.os.tag == .macos) c.AudioQueueRef else void =
-    if (builtin.os.tag == .macos) null else {},
-linux_pcm: if (builtin.os.tag == .linux) ?*c.SndPcm else void =
-    if (builtin.os.tag == .linux) null else {},
-linux_thread: if (builtin.os.tag == .linux) ?std.Thread else void =
-    if (builtin.os.tag == .linux) null else {},
-linux_stop: if (builtin.os.tag == .linux) std.atomic.Value(bool) else void =
-    if (builtin.os.tag == .linux) std.atomic.Value(bool).init(false) else {},
+stream: ?*capture.Stream = null,
+drain_thread: ?std.Thread = null,
+drain_stop: std.atomic.Value(bool) = .init(false),
 
-// Buffer for captured audio (protected by mutex for thread safety)
+// Consumer-side recording buffer and telemetry, protected by `mutex`.
+// The real-time audio thread NEVER acquires this mutex and NEVER allocates;
+// only consumer threads (the drain thread + App/CLI readers) touch it, which
+// also guarantees single-consumer access to `capture.Stream.read()`.
 buffer: std.ArrayListUnmanaged(f32),
 mutex: SpinMutex = .{},
-// RMS audio level from the most recent callback buffer, updated under mutex
 audio_level: f32 = 0,
-// Peak across the current recording and raw noise-floor accumulator for the
-// first 0.5 seconds. These make live pipeline previews constant-time.
 capture_peak: f32 = 0,
 noise_floor_sum_squares: f32 = 0,
 noise_floor_sample_count: usize = 0,
-// Stuck-mic detection: count of trailing samples whose CoreAudio callback
-// delivered an exactly-zero buffer. Reset to 0 the moment any non-zero sample
-// arrives. Exact-zero input is a strong signal for dead audio routes.
 consecutive_zero_samples: usize = 0,
 
 pub const Config = struct {
@@ -200,6 +88,7 @@ pub fn initWithConfig(allocator: std.mem.Allocator, config: Config) !AudioCaptur
     return .{
         .allocator = allocator,
         .sample_rate = config.sample_rate,
+        .channels = config.channels,
         .buffer_duration_ms = config.buffer_duration_ms,
         .device_uid = config.device_uid,
         .device_name = config.device_name,
@@ -211,39 +100,99 @@ pub fn deinit(self: *AudioCapture) void {
     if (self.is_recording) {
         self.stop();
     }
-    self.buffer.deinit(self.allocator);
-
-    if (builtin.os.tag == .macos) {
-        if (self.audio_queue != null) {
-            _ = c.AudioQueueDispose(self.audio_queue, 1);
-        }
+    if (self.stream) |stream| {
+        stream.close();
+        self.stream = null;
     }
+    self.buffer.deinit(self.allocator);
 }
 
 pub fn start(self: *AudioCapture) !void {
     if (self.is_recording) return;
 
+    try self.prepareForStart();
+
+    const stream = try capture.Stream.open(self.allocator, self.streamOptions());
+    errdefer stream.close();
+
+    try self.activateStream(stream);
+}
+
+/// Start capturing from a caller-supplied capture backend (used by tests to
+/// exercise draining, live metrics, and buffer shrinking without a microphone).
+pub fn startWithBackend(
+    self: *AudioCapture,
+    make: *const fn (std.mem.Allocator, capture.Options, *capture.Ring) capture.Error!capture.Backend,
+) !void {
+    if (self.is_recording) return;
+
+    try self.prepareForStart();
+
+    const stream = try capture.Stream.openWithBackend(self.allocator, self.streamOptions(), make);
+    errdefer stream.close();
+
+    try self.activateStream(stream);
+}
+
+fn streamOptions(self: *const AudioCapture) capture.Options {
+    const raw_id = self.device_uid orelse self.device_name;
+    const device_id = if (raw_id) |id|
+        if (id.len > 0) id else null
+    else
+        null;
+    const rate: u32 = if (self.sample_rate > 0) @intFromFloat(self.sample_rate) else 16000;
+    const ch: u16 = if (self.channels > 0 and self.channels <= std.math.maxInt(u16))
+        @intCast(self.channels)
+    else
+        1;
+    return .{
+        .sample_rate = rate,
+        .channels = ch,
+        .buffer_ms = ring_buffer_ms,
+        .device_id = device_id,
+        .fallback_to_default = true,
+    };
+}
+
+fn prepareForStart(self: *AudioCapture) !void {
+    self.mutex.lock();
+    defer self.mutex.unlock();
+
+    self.shrinkOversizedBufferLocked();
     self.buffer.clearRetainingCapacity();
     self.consecutive_zero_samples = 0;
+    self.audio_level = 0;
     self.capture_peak = 0;
     self.noise_floor_sum_squares = 0;
     self.noise_floor_sample_count = 0;
     self.device_selection_fell_back = false;
-    try self.buffer.ensureTotalCapacity(self.allocator, 16000 * 30);
+    try self.buffer.ensureTotalCapacity(self.allocator, initial_buffer_capacity);
+}
 
-    if (builtin.os.tag == .macos) {
-        try self.startCoreAudio();
-    } else if (builtin.os.tag == .linux) {
-        try self.startLinux();
-    } else {
-        return error.UnsupportedPlatform;
+fn activateStream(self: *AudioCapture, stream: *capture.Stream) !void {
+    try stream.start();
+    errdefer stream.stop();
+
+    self.device_selection_fell_back = stream.didFallbackToDefaultDevice();
+    self.drain_stop.store(false, .release);
+
+    {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.stream = stream;
     }
 
+    self.drain_thread = std.Thread.spawn(.{}, drainLoop, .{self}) catch |err| {
+        self.mutex.lock();
+        self.stream = null;
+        self.mutex.unlock();
+        return err;
+    };
     self.is_recording = true;
 }
 
-/// True when an explicitly selected CoreAudio UID could not be applied and
-/// the queue safely remained attached to macOS's system-default input.
+/// True when an explicitly selected input device could not be applied and
+/// capture safely fell back to the system-default input.
 pub fn didFallbackToDefaultDevice(self: *AudioCapture) bool {
     return self.device_selection_fell_back;
 }
@@ -251,30 +200,54 @@ pub fn didFallbackToDefaultDevice(self: *AudioCapture) bool {
 pub fn stop(self: *AudioCapture) void {
     if (!self.is_recording) return;
 
-    if (builtin.os.tag == .macos) {
-        self.stopCoreAudio();
-    } else if (builtin.os.tag == .linux) {
-        self.stopLinux();
+    // Stop the backend first (CoreAudio stop is non-immediate so the final
+    // input buffer is still pushed into the lock-free ring).
+    if (self.stream) |stream| {
+        stream.stop();
+    }
+
+    // Join the consumer drain thread so no concurrent drain touches `stream`.
+    self.drain_stop.store(true, .release);
+    if (self.drain_thread) |thread| {
+        thread.join();
+        self.drain_thread = null;
+    }
+
+    // Final drain and teardown under the consumer mutex so concurrent readers
+    // (e.g. a UI thread polling getAudioLevel) never race on `self.stream`.
+    self.mutex.lock();
+    defer self.mutex.unlock();
+
+    self.drainStreamLocked();
+    if (self.stream) |stream| {
+        self.consecutive_zero_samples = stream.consecutiveZeroSamples();
+        stream.close();
+        self.stream = null;
+    }
+    self.audio_level = 0;
+
+    // Trim exponential growth slack after long recordings while preserving all
+    // captured samples for `getSamples()` / `getSamplesMut()`.
+    if (self.buffer.capacity > max_retained_capacity and self.buffer.capacity > self.buffer.items.len) {
+        self.buffer.shrinkAndFree(self.allocator, self.buffer.items.len);
     }
 
     self.is_recording = false;
-    self.audio_level = 0;
 }
 
 pub fn isRecording(self: *AudioCapture) bool {
     return self.is_recording;
 }
 
-/// Returns a slice into the internal buffer. Only safe to call when recording is stopped,
-/// as the slice is invalidated if the CoreAudio callback triggers a reallocation.
+/// Returns a slice into the internal buffer. Only safe to call when recording
+/// is stopped.
 pub fn getSamples(self: *AudioCapture) []const f32 {
     std.debug.assert(!self.is_recording);
     return self.buffer.items;
 }
 
-/// Mutable view into the captured samples. Same lifetime constraints as `getSamples`;
-/// only safe when recording is stopped. Used by callers that want to apply in-place
-/// preprocessing such as peak normalization before transcription.
+/// Mutable view into the captured samples. Same lifetime constraints as
+/// `getSamples`; only safe when recording is stopped.
 pub fn getSamplesMut(self: *AudioCapture) []f32 {
     std.debug.assert(!self.is_recording);
     return self.buffer.items;
@@ -283,14 +256,17 @@ pub fn getSamplesMut(self: *AudioCapture) []f32 {
 pub fn copySamples(self: *AudioCapture, allocator: std.mem.Allocator) ![]f32 {
     self.mutex.lock();
     defer self.mutex.unlock();
+    self.drainStreamLocked();
     return allocator.dupe(f32, self.buffer.items);
 }
 
-/// Copy only samples from the given offset onward, avoiding full-buffer duplication.
-/// Returns a tuple of the copied slice and the total sample count at time of copy.
+/// Copy only samples from the given offset onward, avoiding full-buffer
+/// duplication. Returns a tuple of the copied slice and the total sample count
+/// at time of copy.
 pub fn copySamplesFrom(self: *AudioCapture, allocator: std.mem.Allocator, offset: usize) !struct { samples: []f32, total: usize } {
     self.mutex.lock();
     defer self.mutex.unlock();
+    self.drainStreamLocked();
     const total = self.buffer.items.len;
     const from = @min(offset, total);
     return .{
@@ -302,12 +278,16 @@ pub fn copySamplesFrom(self: *AudioCapture, allocator: std.mem.Allocator, offset
 pub fn getAudioLevel(self: *AudioCapture) f32 {
     self.mutex.lock();
     defer self.mutex.unlock();
+    if (self.stream) |stream| {
+        self.audio_level = stream.currentLevel();
+    }
     return self.audio_level;
 }
 
 pub fn getSampleCount(self: *AudioCapture) usize {
     self.mutex.lock();
     defer self.mutex.unlock();
+    self.drainStreamLocked();
     return self.buffer.items.len;
 }
 
@@ -320,13 +300,17 @@ pub const LiveSnapshot = struct {
 };
 
 /// Copy the newest captured samples into the end of `destination`, padding the
-/// beginning with silence until a full analysis window is available. This is a
-/// bounded copy under the capture mutex; callers never retain the live buffer.
+/// beginning with silence until a full analysis window is available.
 pub fn readLatestSamples(self: *AudioCapture, destination: []f32) LiveSnapshot {
     @memset(destination, 0);
 
     self.mutex.lock();
     defer self.mutex.unlock();
+
+    self.drainStreamLocked();
+    if (self.stream) |stream| {
+        self.audio_level = stream.currentLevel();
+    }
 
     const copied = @min(destination.len, self.buffer.items.len);
     if (copied > 0) {
@@ -347,245 +331,194 @@ pub fn readLatestSamples(self: *AudioCapture, destination: []f32) LiveSnapshot {
     };
 }
 
-fn updateLiveMetrics(self: *AudioCapture, samples: []const f32, sum_of_squares: f32) void {
-    self.capture_peak = @max(self.capture_peak, simd.maxAbs(samples));
-
-    const noise_window_samples: usize = 8000;
-    const remaining = noise_window_samples -| self.noise_floor_sample_count;
-    const count = @min(remaining, samples.len);
-    if (count == 0) return;
-    self.noise_floor_sum_squares += if (count == samples.len)
-        sum_of_squares
-    else
-        simd.energy(samples[0..count]).sum_of_squares;
-    self.noise_floor_sample_count += count;
-}
-
-/// Trailing run of bit-exact-zero samples reported by CoreAudio. Crosses the
+/// Trailing run of bit-exact-zero samples reported by the backend. Crosses the
 /// stuck-mic threshold (~5 s = 80000 samples at 16 kHz) when the input device
 /// stops delivering real audio. Resets to 0 on any non-zero sample.
 pub fn getConsecutiveZeroSamples(self: *AudioCapture) usize {
     self.mutex.lock();
     defer self.mutex.unlock();
+    if (self.stream) |stream| {
+        self.consecutive_zero_samples = stream.consecutiveZeroSamples();
+    }
     return self.consecutive_zero_samples;
 }
 
 pub fn clearBuffer(self: *AudioCapture) void {
     self.mutex.lock();
     defer self.mutex.unlock();
+    self.shrinkOversizedBufferLocked();
     self.buffer.clearRetainingCapacity();
 }
 
-fn startCoreAudio(self: *AudioCapture) !void {
-    if (builtin.os.tag != .macos) return;
-
-    // A stopped AudioQueue remains bound to its original device. Recreate it
-    // for each recording so a Settings change takes effect without touching
-    // macOS's global input device.
-    if (self.audio_queue != null) {
-        _ = c.AudioQueueDispose(self.audio_queue, 1);
-        self.audio_queue = null;
+fn shrinkOversizedBufferLocked(self: *AudioCapture) void {
+    if (self.buffer.capacity > max_retained_capacity) {
+        self.buffer.shrinkAndFree(self.allocator, 0);
     }
-
-    // Audio format: 16kHz, mono, float32
-    var format = c.AudioStreamBasicDescription{
-        .mSampleRate = self.sample_rate,
-        .mFormatID = c.kAudioFormatLinearPCM,
-        .mFormatFlags = c.kAudioFormatFlagIsFloat | c.kAudioFormatFlagIsPacked,
-        .mBytesPerPacket = @sizeOf(f32),
-        .mFramesPerPacket = 1,
-        .mBytesPerFrame = @sizeOf(f32),
-        .mChannelsPerFrame = 1,
-        .mBitsPerChannel = 32,
-        .mReserved = 0,
-    };
-
-    // Create audio queue for input
-    var status = c.AudioQueueNewInput(
-        &format,
-        audioInputCallback,
-        self,
-        null,
-        null,
-        0,
-        &self.audio_queue,
-    );
-
-    if (status != c.noErr) {
-        std.log.err("AudioQueueNewInput failed: {}", .{status});
-        return error.AudioQueueCreationFailed;
-    }
-
-    if (self.device_uid) |device_uid| {
-        const device_uid_ref = c.CFStringCreateWithBytes(
-            null,
-            device_uid.ptr,
-            @intCast(device_uid.len),
-            c.kCFStringEncodingUTF8,
-            0,
-        ) orelse return error.InvalidInputDevice;
-        defer c.CFRelease(device_uid_ref);
-        var property_value: c.CFStringRef = device_uid_ref;
-        status = c.AudioQueueSetProperty(
-            self.audio_queue,
-            comptime fourCC("aqcd"),
-            @sizeOf(c.CFStringRef),
-            @ptrCast(&property_value),
-        );
-        if (status != c.noErr) {
-            // AudioQueueNewInput creates a usable queue already following the
-            // system default. Some devices and macOS versions reject the
-            // optional CurrentDevice property (notably with
-            // kAudioQueueErr_InvalidPropertySize). Do not turn that preference
-            // failure into a total recording failure.
-            self.device_selection_fell_back = true;
-            std.log.warn(
-                "AudioQueue rejected selected input UID (status {}); using system default",
-                .{status},
-            );
-        }
-    }
-
-    // Allocate and enqueue buffers
-    const buffer_duration_sec = @as(f64, @floatFromInt(self.buffer_duration_ms)) / 1000.0;
-    const buffer_size: u32 = @intFromFloat(self.sample_rate * buffer_duration_sec * @sizeOf(f32));
-    var buffers: [3]c.AudioQueueBufferRef = undefined;
-
-    for (&buffers) |*buf| {
-        status = c.AudioQueueAllocateBuffer(self.audio_queue, buffer_size, buf);
-        if (status != c.noErr) {
-            std.log.err("AudioQueueAllocateBuffer failed: {}", .{status});
-            return error.BufferAllocationFailed;
-        }
-
-        status = c.AudioQueueEnqueueBuffer(self.audio_queue, buf.*, 0, null);
-        if (status != c.noErr) {
-            std.log.err("AudioQueueEnqueueBuffer failed: {}", .{status});
-            return error.BufferEnqueueFailed;
-        }
-    }
-
-    // Start recording
-    status = c.AudioQueueStart(self.audio_queue, null);
-    if (status != c.noErr) {
-        std.log.err("AudioQueueStart failed: {} (check microphone permissions in System Settings)", .{status});
-        return error.AudioQueueStartFailed;
-    }
-    std.log.info("AudioQueue started successfully", .{});
 }
 
-fn startLinux(self: *AudioCapture) !void {
-    if (builtin.os.tag != .linux) return;
-    const device = self.device_name orelse "default";
-    var name_buf: [256:0]u8 = undefined;
-    if (device.len >= name_buf.len) return error.InvalidInputDevice;
-    @memcpy(name_buf[0..device.len], device);
-    name_buf[device.len] = 0;
-
-    var pcm: ?*c.SndPcm = null;
-    if (c.snd_pcm_open(&pcm, &name_buf, c.SND_PCM_STREAM_CAPTURE, 0) < 0) return error.AudioDeviceOpenFailed;
-    errdefer _ = c.snd_pcm_close(pcm);
-    if (c.snd_pcm_set_params(
-        pcm,
-        c.SND_PCM_FORMAT_FLOAT_LE,
-        c.SND_PCM_ACCESS_RW_INTERLEAVED,
-        1,
-        @intFromFloat(self.sample_rate),
-        1,
-        self.buffer_duration_ms * 1000,
-    ) < 0) return error.AudioDeviceConfigurationFailed;
-    self.linux_pcm = pcm;
-    self.linux_stop.store(false, .seq_cst);
-    self.linux_thread = try std.Thread.spawn(.{}, linuxCaptureLoop, .{self});
-}
-
-fn stopLinux(self: *AudioCapture) void {
-    if (builtin.os.tag != .linux) return;
-    self.linux_stop.store(true, .seq_cst);
-    if (self.linux_pcm) |pcm| _ = c.snd_pcm_drop(pcm);
-    if (self.linux_thread) |thread| thread.join();
-    self.linux_thread = null;
-    if (self.linux_pcm) |pcm| _ = c.snd_pcm_close(pcm);
-    self.linux_pcm = null;
-}
-
-fn linuxCaptureLoop(self: *AudioCapture) void {
-    var samples: [480]f32 = undefined;
-    while (!self.linux_stop.load(.seq_cst)) {
-        const read = c.snd_pcm_readi(self.linux_pcm, &samples, samples.len);
-        if (read < 0) {
-            if (c.snd_pcm_recover(self.linux_pcm, @intCast(read), 1) < 0) break;
-            continue;
-        }
-        const count: usize = @intCast(read);
-        if (count == 0) continue;
+fn drainLoop(self: *AudioCapture) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    while (!self.drain_stop.load(.acquire)) {
         self.mutex.lock();
-        self.buffer.appendSlice(self.allocator, samples[0..count]) catch {
-            std.log.err("Failed to append ALSA samples", .{});
-        };
-        const energy = simd.energy(samples[0..count]);
-        self.audio_level = @sqrt(energy.sum_of_squares / @as(f32, @floatFromInt(count)));
-        self.updateLiveMetrics(samples[0..count], energy.sum_of_squares);
-        if (!energy.all_zero) self.consecutive_zero_samples = 0 else self.consecutive_zero_samples +|= count;
+        self.drainStreamLocked();
         self.mutex.unlock();
+
+        std.Io.sleep(io, .fromNanoseconds(drain_interval_ns), .awake) catch {};
     }
 }
 
-fn stopCoreAudio(self: *AudioCapture) void {
-    if (builtin.os.tag != .macos) return;
-    if (self.audio_queue == null) return;
-
-    // Use non-immediate stop so CoreAudio can deliver the final input buffer
-    // and avoid truncating the last spoken words on key release.
-    _ = c.AudioQueueStop(self.audio_queue, 0);
-}
-
-// CoreAudio callback
-fn audioInputCallback(
-    userdata: ?*anyopaque,
-    queue: c.AudioQueueRef,
-    buffer: c.AudioQueueBufferRef,
-    _: *const c.AudioTimeStamp,
-    num_packets: u32,
-    _: ?*const c.AudioStreamPacketDescription,
-) callconv(.c) void {
-    const self: *AudioCapture = @ptrCast(@alignCast(userdata orelse return));
-
-    if (num_packets > 0 and buffer.*.mAudioData != null) {
-        const samples: [*]const f32 = @ptrCast(@alignCast(buffer.*.mAudioData));
-        const sample_count = num_packets;
-
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        self.buffer.appendSlice(self.allocator, samples[0..sample_count]) catch {
-            std.log.err("Failed to append audio samples", .{});
+fn drainStreamLocked(self: *AudioCapture) void {
+    const stream = self.stream orelse return;
+    var scratch: [2048]f32 = undefined;
+    while (true) {
+        const count = stream.read(&scratch);
+        if (count == 0) break;
+        const chunk = scratch[0..count];
+        self.buffer.appendSlice(self.allocator, chunk) catch {
+            std.log.err("Failed to append drained audio samples", .{});
+            break;
         };
-
-        // Single pass: RMS energy + exact-zero detection. The zero check
-        // surfaces a stuck microphone (dead route, denied permission at the
-        // system level, suspended driver). RMS alone is too noisy: a quiet mic
-        // still produces sub-1e-6 jitter, but a dead route is bit-exact zero.
-        // Vectorized because this runs on the realtime audio thread, under the
-        // mutex, for every buffer the device hands us.
-        const energy = simd.energy(samples[0..sample_count]);
-        self.audio_level = @sqrt(energy.sum_of_squares / @as(f32, @floatFromInt(sample_count)));
-        self.updateLiveMetrics(samples[0..sample_count], energy.sum_of_squares);
-        if (!energy.all_zero) {
-            self.consecutive_zero_samples = 0;
-        } else {
-            self.consecutive_zero_samples +|= sample_count;
-        }
+        self.updateLiveMetrics(chunk);
     }
-
-    _ = c.AudioQueueEnqueueBuffer(queue, buffer, 0, null);
 }
 
-// Signal processing moved to the audio library, which has no platform
-// dependencies and is tested on its own (`zig build test-audio`). Re-exported
-// here so existing callers keep working and there is still one implementation.
+fn updateLiveMetrics(self: *AudioCapture, samples: []const f32) void {
+    self.capture_peak = @max(self.capture_peak, simd.maxAbs(samples));
+
+    const noise_window_samples: usize = 8000;
+    const remaining = noise_window_samples -| self.noise_floor_sample_count;
+    const count = @min(remaining, samples.len);
+    if (count == 0) return;
+    self.noise_floor_sum_squares += simd.energy(samples[0..count]).sum_of_squares;
+    self.noise_floor_sample_count += count;
+}
+
+// Signal processing lives in the pure audio library (`zig build test-audio`).
+// Re-exported here so existing callers keep working with a single implementation.
 pub const detectVoiceActivity = vad.detectVoiceActivity;
 pub const TrimBounds = vad.TrimBounds;
 pub const trimSilenceBounds = vad.trimSilenceBounds;
 pub const computeNoiseFloor = vad.computeNoiseFloor;
 pub const peakNormalize = level.peakNormalize;
-pub const resample = resample_mod.resample;
+pub const resample = audio.resample;
+
+const FakeBackend = struct {
+    ring: *capture.Ring,
+    device_id: ?[]const u8 = null,
+    fell_back: std.atomic.Value(bool) = .init(false),
+    level: std.atomic.Value(u32) = .init(0),
+    zeros: std.atomic.Value(usize) = .init(0),
+
+    fn make(allocator: std.mem.Allocator, options: capture.Options, ring: *capture.Ring) capture.Error!capture.Backend {
+        const self = allocator.create(FakeBackend) catch return capture.Error.OutOfMemory;
+        self.* = .{ .ring = ring, .device_id = options.device_id };
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .start = startImpl,
+                .stop = stopImpl,
+                .destroy = destroyImpl,
+                .currentLevel = currentLevelImpl,
+                .consecutiveZeroSamples = consecutiveZeroSamplesImpl,
+                .didFallbackToDefaultDevice = didFallbackImpl,
+            },
+        };
+    }
+
+    fn startImpl(ptr: *anyopaque) capture.Error!void {
+        const self: *FakeBackend = @ptrCast(@alignCast(ptr));
+        if (self.device_id) |id| {
+            if (std.mem.eql(u8, id, "missing-uid")) {
+                self.fell_back.store(true, .release);
+            }
+        }
+        var block: [512]f32 = undefined;
+        @memset(&block, 0.25);
+        self.level.store(@bitCast(@as(f32, 0.25)), .release);
+        self.zeros.store(0, .release);
+        self.ring.write(&block);
+    }
+
+    fn stopImpl(ptr: *anyopaque) void {
+        const self: *FakeBackend = @ptrCast(@alignCast(ptr));
+        // Deliver a final trailing buffer during non-immediate stop.
+        var tail: [128]f32 = undefined;
+        @memset(&tail, 0.5);
+        self.ring.write(&tail);
+        self.level.store(0, .release);
+    }
+
+    fn destroyImpl(ptr: *anyopaque, allocator: std.mem.Allocator) void {
+        const self: *FakeBackend = @ptrCast(@alignCast(ptr));
+        allocator.destroy(self);
+    }
+
+    fn currentLevelImpl(ptr: *anyopaque) f32 {
+        const self: *FakeBackend = @ptrCast(@alignCast(ptr));
+        return @bitCast(self.level.load(.acquire));
+    }
+
+    fn consecutiveZeroSamplesImpl(ptr: *anyopaque) usize {
+        const self: *FakeBackend = @ptrCast(@alignCast(ptr));
+        return self.zeros.load(.acquire);
+    }
+
+    fn didFallbackImpl(ptr: *anyopaque) bool {
+        const self: *FakeBackend = @ptrCast(@alignCast(ptr));
+        return self.fell_back.load(.acquire);
+    }
+};
+
+test "AudioCapture drains lock-free stream, reports fallback, and preserves stop tail" {
+    var rec = try AudioCapture.initWithConfig(std.testing.allocator, .{
+        .device_uid = "missing-uid",
+    });
+    defer rec.deinit();
+
+    try rec.startWithBackend(FakeBackend.make);
+    try std.testing.expect(rec.isRecording());
+    try std.testing.expect(rec.didFallbackToDefaultDevice());
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), rec.getAudioLevel(), 0.0001);
+    try std.testing.expectEqual(@as(usize, 512), rec.getSampleCount());
+
+    var latest: [256]f32 = undefined;
+    const snap = rec.readLatestSamples(&latest);
+    try std.testing.expectEqual(@as(usize, 512), snap.sample_count);
+    try std.testing.expectEqual(@as(usize, 256), snap.copied_samples);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), snap.peak, 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), snap.noise_floor, 0.0001);
+
+    const copied = try rec.copySamplesFrom(std.testing.allocator, 400);
+    defer std.testing.allocator.free(copied.samples);
+    try std.testing.expectEqual(@as(usize, 112), copied.samples.len);
+    try std.testing.expectEqual(@as(usize, 512), copied.total);
+
+    rec.stop();
+    try std.testing.expect(!rec.isRecording());
+    try std.testing.expectEqual(@as(f32, 0), rec.getAudioLevel());
+
+    // Final 128-sample tail written during stop() must have been drained.
+    const samples = rec.getSamples();
+    try std.testing.expectEqual(@as(usize, 640), samples.len);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), samples[0], 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), samples[639], 0.0001);
+}
+
+test "AudioCapture shrinks retained high-water-mark buffer after long sessions" {
+    var rec = try AudioCapture.init(std.testing.allocator);
+    defer rec.deinit();
+
+    // Simulate a long session exceeding max_retained_capacity (>60s).
+    try rec.buffer.ensureTotalCapacity(std.testing.allocator, max_retained_capacity + 16000 * 30);
+    try std.testing.expect(rec.buffer.capacity > max_retained_capacity);
+
+    // clearBuffer() must shrink oversized buffers back to 0.
+    rec.clearBuffer();
+    try std.testing.expectEqual(@as(usize, 0), rec.buffer.capacity);
+
+    // Starting a new session after an oversized buffer must shrink back to initial capacity.
+    try rec.buffer.ensureTotalCapacity(std.testing.allocator, max_retained_capacity + 16000 * 30);
+    try rec.startWithBackend(FakeBackend.make);
+    try std.testing.expect(rec.buffer.capacity <= max_retained_capacity);
+    rec.stop();
+}

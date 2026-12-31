@@ -106,12 +106,28 @@ pub fn build(b: *std.Build) !void {
     }
 
     // Tests
+    const audio_module = b.addModule("whispy-audio", .{
+        .root_source_file = b.path("src/audio/main.zig"),
+        .target = config.target,
+        .optimize = config.optimize,
+    });
+    const capture_module = b.addModule("whispy-capture", .{
+        .root_source_file = b.path("src/capture/main.zig"),
+        .target = config.target,
+        .optimize = config.optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "audio", .module = audio_module }},
+    });
+    buildpkg.LibCapture.linkPlatformAudio(capture_module, config.target.result.os.tag);
+
     const test_root_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = config.target,
         .optimize = config.optimize,
     });
     test_root_module.addImport("asr", asr_module);
+    test_root_module.addImport("audio", audio_module);
+    test_root_module.addImport("capture", capture_module);
     const lib_tests = b.addTest(.{
         .root_module = test_root_module,
     });
@@ -177,11 +193,6 @@ pub fn build(b: *std.Build) !void {
     // platform audio API, no model fixture — which is why it has its own test
     // step: it is the one part of this project that can be worked on and
     // verified without an Apple toolchain or a microphone.
-    const audio_module = b.addModule("whispy-audio", .{
-        .root_source_file = b.path("src/audio/main.zig"),
-        .target = config.target,
-        .optimize = config.optimize,
-    });
     const audio_tests = b.addTest(.{ .root_module = audio_module });
     test_audio_step.dependOn(&b.addRunArtifact(audio_tests).step);
     test_step.dependOn(&b.addRunArtifact(audio_tests).step);
@@ -198,7 +209,10 @@ pub fn build(b: *std.Build) !void {
             .root_source_file = b.path("src/recording_ui.zig"),
             .target = config.target,
             .optimize = config.optimize,
-            .imports = &.{.{ .name = "vaxis", .module = vaxis_tests_dep.module("vaxis") }},
+            .imports = &.{
+                .{ .name = "audio", .module = audio_module },
+                .{ .name = "vaxis", .module = vaxis_tests_dep.module("vaxis") },
+            },
         }),
     });
     const run_recording_ui_tests = b.addRunArtifact(recording_ui_tests);
@@ -210,7 +224,10 @@ pub fn build(b: *std.Build) !void {
             .root_source_file = b.path("src/audio_inspector_ui.zig"),
             .target = config.target,
             .optimize = config.optimize,
-            .imports = &.{.{ .name = "vaxis", .module = vaxis_tests_dep.module("vaxis") }},
+            .imports = &.{
+                .{ .name = "audio", .module = audio_module },
+                .{ .name = "vaxis", .module = vaxis_tests_dep.module("vaxis") },
+            },
         }),
     });
     const run_audio_inspector_tests = b.addRunArtifact(audio_inspector_tests);
@@ -222,28 +239,45 @@ pub fn build(b: *std.Build) !void {
     // the platform audio API, so unlike the audio library it is not dependency
     // free — but the backend for an unsupported host reports a runtime error
     // rather than failing to build.
-    const capture_module = b.addModule("whispy-capture", .{
-        .root_source_file = b.path("src/capture/main.zig"),
-        .target = config.target,
-        .optimize = config.optimize,
-        .link_libc = true,
-        .imports = &.{.{ .name = "audio", .module = audio_module }},
-    });
-    if (config.target.result.os.tag == .linux) {
-        capture_module.linkSystemLibrary("asound", .{});
-    } else if (config.target.result.os.tag.isDarwin()) {
-        // Tests consume the capture module directly rather than through the
-        // LibCapture artifact, so its native framework dependencies must live
-        // on the module as well as on the installed shared/static libraries.
-        capture_module.linkFramework("AudioToolbox", .{});
-        capture_module.linkFramework("CoreFoundation", .{});
-    }
     const capture_tests = b.addTest(.{ .root_module = capture_module });
     if (config.target.result.os.tag.isDarwin()) {
         try buildpkg.AppleSdk.addPaths(b, capture_tests);
     }
     test_capture_step.dependOn(&b.addRunArtifact(capture_tests).step);
     test_step.dependOn(&b.addRunArtifact(capture_tests).step);
+
+    const audio_capture_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/audio/AudioCapture.zig"),
+            .target = config.target,
+            .optimize = config.optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "audio", .module = audio_module },
+                .{ .name = "capture", .module = capture_module },
+            },
+        }),
+    });
+    if (config.target.result.os.tag.isDarwin()) {
+        try buildpkg.AppleSdk.addPaths(b, audio_capture_tests);
+    }
+    test_capture_step.dependOn(&b.addRunArtifact(audio_capture_tests).step);
+    test_step.dependOn(&b.addRunArtifact(audio_capture_tests).step);
+
+    const audio_device_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/audio/AudioDevice.zig"),
+            .target = config.target,
+            .optimize = config.optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "capture", .module = capture_module }},
+        }),
+    });
+    if (config.target.result.os.tag.isDarwin()) {
+        try buildpkg.AppleSdk.addPaths(b, audio_device_tests);
+    }
+    test_capture_step.dependOn(&b.addRunArtifact(audio_device_tests).step);
+    test_step.dependOn(&b.addRunArtifact(audio_device_tests).step);
 
     // And its C ABI.
     const libcapture = try buildpkg.LibCapture.init(b, capture_module, config.target, config.optimize);
