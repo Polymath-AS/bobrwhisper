@@ -11,7 +11,7 @@ struct MenuBarView: View {
         formatter.timeStyle = .short
         return formatter
     }()
-    
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             // Status
@@ -20,6 +20,16 @@ struct MenuBarView: View {
                     .foregroundColor(statusColor)
                 Text(appState.statusText)
                     .font(.headline)
+
+                Spacer()
+
+                Text(appState.dictationMode.shortBadge)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.secondary.opacity(0.14))
+                    .clipShape(Capsule())
             }
             .padding(.horizontal)
             .padding(.top, 8)
@@ -45,7 +55,7 @@ struct MenuBarView: View {
             }
 
             Divider()
-            
+
             // Activity log
             if !appState.transcriptLog.isEmpty {
                 HStack {
@@ -54,7 +64,7 @@ struct MenuBarView: View {
                         .foregroundColor(.secondary)
 
                     Spacer()
-                
+
                     Button("Clear") {
                         appState.clearTranscriptLog()
                     }
@@ -65,7 +75,7 @@ struct MenuBarView: View {
 
                 ScrollView {
                     VStack(spacing: 0) {
-                        ForEach(appState.transcriptLog) { entry in
+                        ForEach(appState.transcriptLog.prefix(15)) { entry in
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(Self.logTimestampFormatter.string(from: entry.createdAt))
                                     .font(.system(size: 11, weight: .regular, design: .monospaced))
@@ -80,7 +90,7 @@ struct MenuBarView: View {
                             .padding(.horizontal)
                             .padding(.vertical, 8)
 
-                            if entry.id != appState.transcriptLog.last?.id {
+                            if entry.id != appState.transcriptLog.prefix(15).last?.id {
                                 Divider()
                             }
                         }
@@ -92,21 +102,40 @@ struct MenuBarView: View {
                     appState.copyToClipboard()
                 }
                 .padding(.horizontal)
-                
+
                 Divider()
             }
-            
+
             // Quick settings
-            Picker("Tone", selection: $appState.tone) {
-                ForEach(Tone.allCases) { tone in
-                    Text(tone.rawValue).tag(tone)
+            Picker("Mode", selection: $appState.dictationMode) {
+                ForEach(DictationMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
                 }
             }
             .pickerStyle(.menu)
             .padding(.horizontal)
-            
+
+            if appState.dictationMode == .general {
+                Picker("Tone", selection: $appState.tone) {
+                    ForEach(Tone.allCases) { tone in
+                        Text(tone.rawValue).tag(tone)
+                    }
+                }
+                .pickerStyle(.menu)
+                .padding(.horizontal)
+            }
+
+            Toggle("Quiet / Whisper Mode", isOn: $appState.whisperMode)
+                .padding(.horizontal)
+
+            if appState.hasInstalledCleanupModel {
+                Toggle("AI Cleanup", isOn: $appState.useLLMFormatting)
+                    .disabled(appState.dictationMode == .literal)
+                    .padding(.horizontal)
+            }
+
             Divider()
-            
+
             // Actions
             Button("Open Dashboard") {
                 openWindow(id: "dashboard")
@@ -141,7 +170,7 @@ struct MenuBarView: View {
         }
         .frame(width: 320)
     }
-    
+
     private var statusColor: Color {
         switch appState.status {
         case .idle: return .secondary
@@ -152,9 +181,6 @@ struct MenuBarView: View {
         }
     }
 
-    /// Compact status strip listing every non-granted permission. Yellow accent
-    /// matches the existing warning banner so users associate "yellow stripe in
-    /// the menu" with "something needs attention but isn't broken".
     private var permissionStatusRow: some View {
         VStack(alignment: .leading, spacing: 4) {
             if !permissions.micGranted {

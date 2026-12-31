@@ -6,6 +6,8 @@ import WhispyKit
 class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     let appState = AppState()
     let permissions = PermissionsCoordinator()
+    let dictionary = DictionaryStore()
+    let launchAtLogin = LaunchAtLoginController()
     private var hotkeyMonitor: Any?
     
     func applicationDidFinishLaunching(_ notification: Notification) {

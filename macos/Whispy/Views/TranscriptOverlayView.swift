@@ -30,8 +30,9 @@ struct NotchOverlayView: View {
             separator
             transcriptText
         }
-        .frame(width: isExpanded ? 320 : (hasWarning ? 280 : 180), alignment: .leading)
+        .frame(width: isExpanded ? 340 : (hasWarning ? 280 : 210), alignment: .leading)
         .background(pillBackground)
+        .overlay(pillBorder)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .onTapGesture {
@@ -55,41 +56,34 @@ struct NotchOverlayView: View {
         }
         .onChange(of: isExpanded) { expanded in
             if expanded {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    withAnimation(.timingCurve(0.65, 0, 0.35, 1, duration: 0.4)) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    withAnimation(.timingCurve(0.65, 0, 0.35, 1, duration: 0.35)) {
                         showTranscript = true
                         audioDetected = true
                     }
                 }
             } else {
-                showTranscript = false
+                withAnimation(.timingCurve(0.65, 0, 0.35, 1, duration: 0.25)) {
+                    showTranscript = false
+                }
             }
         }
         .onChange(of: appState.status) { status in
             if status == .ready {
-                withAnimation(.timingCurve(0.65, 0, 0.35, 1, duration: 0.2)) {
+                withAnimation(.timingCurve(0.65, 0, 0.35, 1, duration: 0.22)) {
                     showTranscript = false
                     audioDetected = false
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    withAnimation(.timingCurve(0.65, 0, 0.35, 1, duration: 0.5)) {
-                        _ = isExpanded
-                    }
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .animation(.timingCurve(0.65, 0, 0.35, 1, duration: 0.4), value: isExpanded)
-        .animation(.timingCurve(0.65, 0, 0.35, 1, duration: 0.4), value: showTranscript)
+        .animation(.timingCurve(0.65, 0, 0.35, 1, duration: 0.35), value: isExpanded)
+        .animation(.timingCurve(0.65, 0, 0.35, 1, duration: 0.35), value: showTranscript)
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: hasWarning)
     }
 
     // MARK: - Warning Banner
 
-    /// Transient yellow strip at the top of the pill carrying non-fatal
-    /// advisories (stuck mic, Bluetooth mic, ...). Auto-dismisses via
-    /// `AppState.presentWarning`; tapping the pill while a warning is up
-    /// dismisses it immediately. Animation matches the rest of the pill.
     @ViewBuilder
     private var warningBanner: some View {
         if let message = appState.warningMessage {
@@ -123,18 +117,20 @@ struct NotchOverlayView: View {
             ZStack(alignment: .leading) {
                 Text(statusLabel)
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.7))
+                    .foregroundStyle(.white.opacity(0.75))
                     .opacity(audioDetected ? 0 : 1)
                     .blur(radius: audioDetected ? 4 : 0)
 
                 if appState.status == .recording {
                     AudioVisualizerBars(audioLevel: appState.audioLevel)
-                        .opacity(audioDetected ? 0.7 : 0)
+                        .opacity(audioDetected ? 0.8 : 0)
                         .blur(radius: audioDetected ? 0 : 4)
                 }
             }
 
             Spacer(minLength: 0)
+
+            modeBadge
 
             if appState.status == .recording {
                 Text(formatDuration(elapsedSeconds))
@@ -145,6 +141,16 @@ struct NotchOverlayView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var modeBadge: some View {
+        Text(appState.dictationMode.shortBadge)
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(.white.opacity(0.78))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(.white.opacity(0.12))
+            .clipShape(Capsule())
     }
 
     private var statusDot: some View {
@@ -186,12 +192,15 @@ struct NotchOverlayView: View {
     }
 
     private var transcriptText: some View {
-        AnimatedTranscriptView(text: appState.lastTranscript)
-            .padding(.horizontal, 14)
-            .padding(.bottom, showTranscript ? 6 : 0)
-            .frame(maxWidth: .infinity, maxHeight: showTranscript ? .none : 0, alignment: .top)
-            .clipped()
-            .opacity(showTranscript ? 1 : 0)
+        AnimatedTranscriptView(
+            stableText: appState.stableTranscript,
+            unstableText: appState.unstableTranscript
+        )
+        .padding(.horizontal, 14)
+        .padding(.bottom, showTranscript ? 6 : 0)
+        .frame(maxWidth: .infinity, maxHeight: showTranscript ? .none : 0, alignment: .top)
+        .clipped()
+        .opacity(showTranscript ? 1 : 0)
     }
 
     // MARK: - Pill Shape
@@ -218,7 +227,8 @@ struct NotchOverlayView: View {
 // MARK: - Animated Transcript View
 
 struct AnimatedTranscriptView: View {
-    let text: String
+    let stableText: String
+    let unstableText: String
     @State private var words: [Word] = []
     @State private var contentHeight: CGFloat = 0
 
@@ -226,6 +236,10 @@ struct AnimatedTranscriptView: View {
     private let overflowThreshold: CGFloat = 80
     private var clampedHeight: CGFloat { min(contentHeight + 10, maxDisplayHeight) }
     private var isOverflowing: Bool { contentHeight + 10 > overflowThreshold }
+
+    private var combinedKey: String {
+        "\(stableText)\u{001F}\(unstableText)"
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -254,19 +268,27 @@ struct AnimatedTranscriptView: View {
             .onPreferenceChange(HeightKey.self) { newHeight in
                 contentHeight = newHeight
             }
-            .onChange(of: text) { newText in
-                updateWords(from: newText)
+            .onChange(of: combinedKey) { _ in
+                updateWords(stable: stableText, unstable: unstableText)
                 withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo("bottom", anchor: .bottom) }
+            }
+            .onAppear {
+                updateWords(stable: stableText, unstable: unstableText)
             }
         }
     }
 
-    private func updateWords(from newText: String) {
-        let incoming = newText.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+    private func updateWords(stable: String, unstable: String) {
+        let stableTokens = stable.split(separator: " ", omittingEmptySubsequences: true).map { (String($0), false) }
+        let unstableTokens = unstable.split(separator: " ", omittingEmptySubsequences: true).map { (String($0), true) }
+        let incoming = stableTokens + unstableTokens
         let old = words
-        words = incoming.enumerated().map { i, text in
-            if i < old.count, old[i].text == text { return old[i] }
-            return Word(text: text, isNew: i >= old.count)
+        words = incoming.enumerated().map { i, item in
+            let (text, isUnstable) = item
+            if i < old.count, old[i].text == text {
+                return Word(id: old[i].id, text: text, isNew: false, isUnstable: isUnstable)
+            }
+            return Word(id: UUID(), text: text, isNew: i >= old.count, isUnstable: isUnstable)
         }
     }
 
@@ -274,12 +296,17 @@ struct AnimatedTranscriptView: View {
         let word: Word
         @State private var appeared = false
 
+        private var targetOpacity: Double {
+            word.isUnstable ? 0.65 : 1.0
+        }
+
         var body: some View {
             Text(word.text)
                 .font(.system(size: 12))
-                .foregroundStyle(.white.opacity(appeared ? 1 : 0))
+                .foregroundStyle(.white.opacity(appeared ? targetOpacity : 0))
                 .blur(radius: appeared ? 0 : (word.isNew ? 3 : 0))
                 .offset(y: appeared ? 0 : (word.isNew ? 2 : 0))
+                .animation(.easeInOut(duration: 0.18), value: word.isUnstable)
                 .onAppear {
                     guard !appeared else { return }
                     withAnimation(word.isNew
@@ -291,9 +318,10 @@ struct AnimatedTranscriptView: View {
     }
 
     private struct Word: Identifiable {
-        let id = UUID()
+        let id: UUID
         let text: String
         let isNew: Bool
+        let isUnstable: Bool
     }
 
     private struct HeightKey: PreferenceKey {
@@ -375,7 +403,7 @@ class OverlayPanelController {
     private var hostingView: NSHostingView<NotchOverlayView>?
     private unowned let appState: AppState
     private var dismissWorkItem: DispatchWorkItem?
-    private var stateObserver: AnyCancellable?
+    private var layoutObserver: AnyCancellable?
     private var shouldBeVisible = false
 
     init(appState: AppState) {
@@ -466,15 +494,20 @@ class OverlayPanelController {
         self.panel = panel
         positionPanel()
 
-        stateObserver = appState.objectWillChange.sink { [weak self] _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                self?.updatePanelFrame()
-            }
+        // Only re-frame when structural overlay state changes (not 30 Hz audioLevel ticks).
+        layoutObserver = Publishers.CombineLatest3(
+            appState.$lastTranscript.map(\.isEmpty).removeDuplicates(),
+            appState.$warningMessage.map { $0 != nil }.removeDuplicates(),
+            appState.$status.removeDuplicates()
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _ in
+            self?.updatePanelFrame()
         }
     }
 
-    private static let panelWidth: CGFloat = 320
-    private static let panelHeight: CGFloat = 140
+    private static let panelWidth: CGFloat = 340
+    private static let panelHeight: CGFloat = 148
 
     private func updatePanelFrame() {
         guard let panel = panel, let screen = NSScreen.main else { return }

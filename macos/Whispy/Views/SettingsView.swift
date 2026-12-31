@@ -1,9 +1,12 @@
+import AppKit
 import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var permissions: PermissionsCoordinator
-    
+    @EnvironmentObject var dictionary: DictionaryStore
+    @EnvironmentObject var launchAtLogin: LaunchAtLoginController
+
     var body: some View {
         TabView {
             GeneralSettingsView()
@@ -12,19 +15,26 @@ struct SettingsView: View {
                 }
                 .environmentObject(appState)
                 .environmentObject(permissions)
-            
+                .environmentObject(launchAtLogin)
+
             ModelsSettingsView()
                 .tabItem {
                     Label("Models", systemImage: "cpu")
                 }
                 .environmentObject(appState)
-            
+
+            DictionarySettingsView()
+                .tabItem {
+                    Label("Dictionary", systemImage: "character.book.closed")
+                }
+                .environmentObject(dictionary)
+
             AboutView()
                 .tabItem {
                     Label("About", systemImage: "info.circle")
                 }
         }
-        .frame(width: 500, height: 420)
+        .frame(width: 600, height: 640)
     }
 }
 
@@ -90,10 +100,21 @@ struct PermissionStatusRow: View {
 struct GeneralSettingsView: View {
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var permissions: PermissionsCoordinator
-    @AppStorage("launchAtLogin") private var launchAtLogin = false
+    @EnvironmentObject var launchAtLogin: LaunchAtLoginController
     @AppStorage("autoPaste") private var autoPaste = true
     @AppStorage("hotkeyCombo") private var hotkeyCombo = "option+space"
-    
+
+    private var launchAtLoginBinding: Binding<Bool> {
+        Binding(
+            get: { launchAtLogin.isEnabled },
+            set: { newValue in
+                launchAtLogin.setEnabled(newValue) { warning in
+                    appState.presentWarning(warning)
+                }
+            }
+        )
+    }
+
     var body: some View {
         Form {
             Section("Permissions") {
@@ -138,10 +159,75 @@ struct GeneralSettingsView: View {
             }
 
             Section("Startup") {
-                Toggle("Launch at login", isOn: $launchAtLogin)
+                HStack {
+                    Toggle("Launch at login", isOn: launchAtLoginBinding)
+                    Spacer()
+                    if launchAtLogin.status == .requiresApproval {
+                        Button("Open Login Items") {
+                            launchAtLogin.openLoginItemsSettings()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
+                if launchAtLogin.status == .requiresApproval {
+                    Text("macOS requires your approval in System Settings → General → Login Items.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else if launchAtLogin.status == .notFound {
+                    Text("Launch at login is available when Whispy is installed in Applications.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
-            
-            Section("Behavior") {
+
+            Section("Dictation & Formatting") {
+                Picker("Mode", selection: $appState.dictationMode) {
+                    ForEach(DictationMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                Text(appState.dictationMode.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if appState.dictationMode == .general {
+                    Picker("Tone", selection: $appState.tone) {
+                        ForEach(Tone.allCases) { tone in
+                            Text(tone.rawValue).tag(tone)
+                        }
+                    }
+                }
+
+                Toggle(
+                    "Use local AI writing cleanup",
+                    isOn: Binding(
+                        get: { appState.hasInstalledCleanupModel && appState.useLLMFormatting },
+                        set: { appState.useLLMFormatting = $0 }
+                    )
+                )
+                .disabled(!appState.hasInstalledCleanupModel || appState.dictationMode == .literal)
+
+                if !appState.hasInstalledCleanupModel {
+                    Text("Download a cleanup model in the Models tab to enable on-device AI formatting.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if appState.dictationMode == .literal {
+                    Text("AI cleanup is bypassed in Literal mode.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if let active = appState.activeCleanupModel, appState.useLLMFormatting {
+                    Text("Active cleanup model: \(active.displayName) (\(active.sizeLabel))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Toggle("Whisper / Quiet speech mode", isOn: $appState.whisperMode)
+                Text("Relaxes voice-activity thresholds for soft or whispered dictation.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
                 Toggle("Auto-paste after transcription", isOn: $autoPaste)
                     .disabled(!permissions.accessibilityGranted)
                 if !permissions.accessibilityGranted {
@@ -149,14 +235,8 @@ struct GeneralSettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                
-                Picker("Tone", selection: $appState.tone) {
-                    ForEach(Tone.allCases) { tone in
-                        Text(tone.rawValue).tag(tone)
-                    }
-                }
             }
-            
+
             Section("Hotkey") {
                 Picker("Activation combo", selection: $hotkeyCombo) {
                     Text("Option (⌥) + Space").tag("option+space")
@@ -175,6 +255,8 @@ struct GeneralSettingsView: View {
         .padding()
         .onAppear {
             appState.refreshInputDevices()
+            appState.refreshCleanupModelInstallations()
+            launchAtLogin.refresh()
         }
     }
 }
@@ -182,17 +264,25 @@ struct GeneralSettingsView: View {
 struct ModelsSettingsView: View {
     @EnvironmentObject var appState: AppState
     @AppStorage("defaultModel") private var defaultModelKey: String = ""
-
-    /// Per-group variant override. Lets the user pick "English" on the Tiny
-    /// row without that choice leaking into other size groups. Keyed by the
-    /// group id (id with `.en` stripped). Empty until the user opens a
-    /// dropdown, at which point we remember their choice for the session.
     @State private var groupSelections: [String: String] = [:]
+    @State private var showLegacyCleanupModels: Bool = false
 
     private var defaultModelID: String {
         resolveLegacyStoredModelID(defaultModelKey)
     }
-    
+
+    private var nonWhisperModels: [SpeechModelDescriptor] {
+        appState.availableModels.filter { !$0.isWhisperFamily }
+    }
+
+    private var whisperModels: [SpeechModelDescriptor] {
+        appState.availableModels.filter(\.isWhisperFamily)
+    }
+
+    private var installedLegacyCleanupModels: [CleanupModelDescriptor] {
+        CleanupModelDescriptor.legacyCatalog.filter { appState.cleanupModelExists($0) }
+    }
+
     private func modelStatus(_ model: SpeechModelDescriptor) -> String {
         if appState.modelExists(model) {
             if defaultModelID == model.id {
@@ -203,34 +293,51 @@ struct ModelsSettingsView: View {
             return "Not downloaded"
         }
     }
-    
+
     var body: some View {
         Form {
-            Section("Speech Models") {
+            if !nonWhisperModels.isEmpty {
+                Section("Streaming Speech Models") {
+                    ForEach(nonWhisperModels) { model in
+                        standaloneSpeechModelRow(model)
+                    }
+                }
+            }
+
+            Section("Whisper Speech Models") {
                 ForEach(modelGroups) { group in
                     modelRow(group: group)
                 }
-                
+
                 if appState.isDownloading {
                     HStack {
                         ProgressView(value: appState.downloadProgress)
                             .progressViewStyle(.linear)
-                        
+
                         Button("Cancel") {
                             appState.cancelDownload()
                         }
                         .buttonStyle(.borderless)
                     }
                 }
-                
+
                 Text("Larger models are more accurate but slower. The last loaded model becomes the default and auto-loads on startup.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
 
-            Section("Writing Cleanup") {
-                ForEach(CleanupModelDescriptor.all) { model in
+            Section("Writing Cleanup (On-Device LLM)") {
+                ForEach(CleanupModelDescriptor.primaryCatalog) { model in
                     cleanupModelRow(model)
+                }
+
+                DisclosureGroup(
+                    "Legacy Compatible Models (\(installedLegacyCleanupModels.count) installed)",
+                    isExpanded: $showLegacyCleanupModels
+                ) {
+                    ForEach(CleanupModelDescriptor.legacyCatalog) { model in
+                        cleanupModelRow(model)
+                    }
                 }
 
                 if appState.isDownloadingCleanupModel {
@@ -245,17 +352,17 @@ struct ModelsSettingsView: View {
                     }
                 }
 
-                Text("Optional and entirely on-device. A cleanup model improves punctuation and wording after transcription; without one, Whispy keeps using deterministic cleanup.")
+                Text("Optional and entirely on-device. When installed, Whispy automatically enables AI cleanup for punctuation, self-corrections, and Prompting/Code polish.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
-            
+
             Section("Model Location") {
                 Text(appState.modelsDirectory.path)
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .textSelection(.enabled)
-                
+
                 Button("Open in Finder") {
                     NSWorkspace.shared.open(appState.modelsDirectory)
                 }
@@ -268,27 +375,51 @@ struct ModelsSettingsView: View {
         }
     }
 
-    // MARK: - Grouped row rendering
+    // MARK: - Non-Whisper runtime row (e.g. TinyASR)
 
-    /// Group key = the model id with any trailing `.en` removed. The
-    /// multilingual variant is always listed first so the picker defaults to
-    /// "Multilingual" before the user touches it.
+    @ViewBuilder
+    private func standaloneSpeechModelRow(_ model: SpeechModelDescriptor) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(model.displayName)
+                        .font(.system(size: 13, weight: .semibold))
+                    modelBadge(model.runtimeBadge, color: .accentColor)
+                    if model.supportsStreaming {
+                        modelBadge("Streaming", color: .green)
+                    }
+                    if let ram = model.ramBadge {
+                        modelBadge(ram, color: .secondary)
+                    }
+                }
+
+                Text("\(model.formattedSize) • \(modelStatus(model))")
+                    .font(.caption)
+                    .foregroundColor(appState.modelExists(model) ? .green : .secondary)
+            }
+
+            Spacer()
+
+            speechActionButton(for: model)
+        }
+        .padding(.vertical, 2)
+    }
+
+    // MARK: - Grouped Whisper row rendering
+
     private var modelGroups: [ModelSizeGroup] {
         var keyed: [String: [SpeechModelDescriptor]] = [:]
         var order: [String] = []
-        for model in appState.availableModels {
+        for model in whisperModels {
             let key = groupKey(for: model)
             if keyed[key] == nil { order.append(key) }
             keyed[key, default: []].append(model)
         }
         return order.compactMap { key in
             guard var variants = keyed[key], !variants.isEmpty else { return nil }
-            // Multilingual (no .en) before English-only.
             variants.sort { lhs, rhs in
                 !lhs.isEnglishOnly && rhs.isEnglishOnly
             }
-            // Strip the disambiguating " English" word so the row shows the
-            // common base name. The size annotation in parens stays.
             let baseName = variants[0].displayName
                 .replacingOccurrences(of: " English", with: "")
             return ModelSizeGroup(id: key, baseDisplayName: baseName, variants: variants)
@@ -299,11 +430,6 @@ struct ModelsSettingsView: View {
         model.isEnglishOnly ? String(model.id.dropLast(3)) : model.id
     }
 
-    /// The variant currently shown for this row. Resolution order:
-    /// 1. explicit user choice in this session
-    /// 2. the globally-selected model, if it belongs to this group
-    /// 3. the persisted default model, if it belongs to this group
-    /// 4. multilingual fallback (first entry)
     private func currentVariant(for group: ModelSizeGroup) -> SpeechModelDescriptor {
         if let chosen = groupSelections[group.id],
            let v = group.variants.first(where: { $0.id == chosen }) {
@@ -330,8 +456,13 @@ struct ModelsSettingsView: View {
         let current = currentVariant(for: group)
 
         HStack {
-            VStack(alignment: .leading) {
-                Text(group.baseDisplayName)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(group.baseDisplayName)
+                    if let ram = current.ramBadge {
+                        modelBadge(ram, color: .secondary)
+                    }
+                }
                 Text(modelStatus(current))
                     .font(.caption)
                     .foregroundColor(appState.modelExists(current) ? .green : .secondary)
@@ -348,41 +479,51 @@ struct ModelsSettingsView: View {
                 }
                 .pickerStyle(.menu)
                 .labelsHidden()
-                .frame(width: 130)
+                .frame(width: 120)
             }
 
-            if appState.modelExists(current) {
-                if appState.selectedModelID == current.id && appState.isModelLoaded {
-                    Button("Loaded") {}
-                        .disabled(true)
-                        .buttonStyle(.borderedProminent)
-                } else {
-                    Button("Load") {
-                        appState.selectedModelID = current.id
-                        appState.loadModel()
-                    }
-                    .buttonStyle(.bordered)
-                }
-            } else {
-                Button("Download") {
-                    appState.selectedModelID = current.id
-                    appState.downloadModel(current)
-                }
-                .disabled(appState.isDownloading)
-                .buttonStyle(.bordered)
-            }
+            speechActionButton(for: current)
         }
         .padding(.vertical, 2)
     }
 
     @ViewBuilder
+    private func speechActionButton(for model: SpeechModelDescriptor) -> some View {
+        if appState.modelExists(model) {
+            if appState.selectedModelID == model.id && appState.isModelLoaded {
+                Button("Loaded") {}
+                    .disabled(true)
+                    .buttonStyle(.borderedProminent)
+            } else {
+                Button("Load") {
+                    appState.selectedModelID = model.id
+                    appState.loadModel()
+                }
+                .buttonStyle(.bordered)
+            }
+        } else {
+            Button("Download") {
+                appState.selectedModelID = model.id
+                appState.downloadModel(model)
+            }
+            .disabled(appState.isDownloading || model.downloadURL == nil)
+            .buttonStyle(.bordered)
+        }
+    }
+
+    @ViewBuilder
     private func cleanupModelRow(_ model: CleanupModelDescriptor) -> some View {
         let installed = appState.cleanupModelExists(model)
-        let selected = installed && appState.selectedCleanupModelID == model.id
+        let selected = installed && appState.activeCleanupModel?.id == model.id
 
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text(model.displayName)
+                HStack(spacing: 6) {
+                    Text(model.displayName)
+                    if model.isRecommended {
+                        modelBadge("Recommended", color: .accentColor)
+                    }
+                }
                 Text("\(model.detail) • \(model.sizeLabel)")
                     .font(.caption)
                     .foregroundColor(.secondary)
@@ -412,13 +553,245 @@ struct ModelsSettingsView: View {
                 .disabled(appState.isDownloadingCleanupModel)
                 .buttonStyle(.bordered)
             }
+
+            if installed {
+                Button {
+                    appState.deleteCleanupModel(model)
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .disabled(appState.isRecording)
+                .help("Delete local GGUF file")
+            }
         }
         .padding(.vertical, 2)
     }
+
+    private func modelBadge(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.12))
+            .clipShape(Capsule())
+    }
 }
 
-/// One row in the Models settings list. May represent a single multilingual
-/// model OR a (multilingual, English-only) pair selectable via a dropdown.
+struct DictionarySettingsView: View {
+    @EnvironmentObject var dictionary: DictionaryStore
+    @State private var newPhrase: String = ""
+    @State private var newPhraseStarred: Bool = false
+    @State private var searchText: String = ""
+
+    private var filteredEntries: [DictionaryEntry] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return dictionary.entries }
+        return dictionary.entries.filter {
+            $0.phrase.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    private var budget: DictionaryDocument.PromptBudget {
+        dictionary.budget
+    }
+
+    private var includedIDs: Set<UUID> {
+        dictionary.includedEntryIDs
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    TextField("Add proper noun, product name, or technical term…", text: $newPhrase)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(addPhrase)
+
+                    Toggle(isOn: $newPhraseStarred) {
+                        Image(systemName: newPhraseStarred ? "star.fill" : "star")
+                            .foregroundStyle(newPhraseStarred ? .yellow : .secondary)
+                    }
+                    .toggleStyle(.button)
+                    .help("Starred phrases are placed first in the decoder prompt")
+
+                    Button("Add", action: addPhrase)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(newPhrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                budgetBar
+
+                HStack(spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(.secondary)
+                        TextField("Filter vocabulary", text: $searchText)
+                            .textFieldStyle(.plain)
+                        if !searchText.isEmpty {
+                            Button {
+                                searchText = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color(nsColor: .controlBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                    Text("\(filteredEntries.count) of \(dictionary.entries.count)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(16)
+
+            Divider()
+
+            if filteredEntries.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "character.book.closed")
+                        .font(.system(size: 24))
+                        .foregroundStyle(.secondary)
+                    Text(dictionary.entries.isEmpty ? "No custom vocabulary yet" : "No matching terms")
+                        .font(.headline)
+                    Text("Add names, acronyms, and project identifiers. Starred items are prioritized within the 768-byte decoder prompt.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 360)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List {
+                    ForEach(filteredEntries) { entry in
+                        let inBudget = includedIDs.contains(entry.id)
+                        HStack(spacing: 10) {
+                            Button {
+                                dictionary.toggleStar(id: entry.id)
+                            } label: {
+                                Image(systemName: entry.isStarred ? "star.fill" : "star")
+                                    .foregroundStyle(entry.isStarred ? .yellow : .secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help(entry.isStarred ? "Remove priority star" : "Prioritize first in prompt")
+
+                            Text(entry.phrase)
+                                .font(.system(size: 13))
+                                .foregroundStyle(inBudget ? .primary : .secondary)
+
+                            Spacer()
+
+                            if !inBudget {
+                                Text("Over budget")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.orange)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.14))
+                                    .clipShape(Capsule())
+                            }
+
+                            Button {
+                                dictionary.removeEntry(id: entry.id)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Remove phrase")
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+                .listStyle(.inset)
+            }
+
+            Divider()
+
+            HStack(spacing: 10) {
+                if let error = dictionary.lastError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                } else {
+                    Text(dictionary.fileURL.path)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Spacer()
+
+                Button("Reload") {
+                    dictionary.reload()
+                }
+                .controlSize(.small)
+
+                Button("Open File") {
+                    dictionary.ensureFileExistsForEditing()
+                    NSWorkspace.shared.open(dictionary.fileURL)
+                }
+                .controlSize(.small)
+
+                Button("Reveal") {
+                    dictionary.ensureFileExistsForEditing()
+                    NSWorkspace.shared.activateFileViewerSelecting([dictionary.fileURL])
+                }
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(Color(nsColor: .windowBackgroundColor))
+        }
+        .onAppear {
+            dictionary.reload()
+        }
+    }
+
+    private var budgetBar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Decoder prompt budget")
+                    .font(.caption.weight(.medium))
+                Spacer()
+                Text("\(budget.usedBytes) / \(budget.maxBytes) bytes (\(budget.includedCount)/\(budget.totalCount) active)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(budgetColor)
+            }
+
+            ProgressView(value: budget.fraction)
+                .tint(budgetColor)
+
+            if budget.isOverBudget {
+                Text("\(budget.truncatedCount) unstarred term(s) exceed the 768-byte decoder limit. Star critical terms to keep them active.")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private var budgetColor: Color {
+        if budget.isOverBudget { return .orange }
+        if budget.isNearLimit { return .yellow }
+        return .accentColor
+    }
+
+    private func addPhrase() {
+        if dictionary.addPhrase(newPhrase, starred: newPhraseStarred) {
+            newPhrase = ""
+        }
+    }
+}
+
 private struct ModelSizeGroup: Identifiable {
     let id: String
     let baseDisplayName: String
@@ -437,30 +810,30 @@ struct AboutView: View {
             Image(systemName: "waveform.circle.fill")
                 .font(.system(size: 64))
                 .foregroundColor(.accentColor)
-            
+
             Text("Whispy")
                 .font(.title)
                 .fontWeight(.bold)
-            
+
             Text("v0.1.0")
                 .foregroundColor(.secondary)
-            
+
             Text("100% local, privacy-first voice-to-text")
                 .font(.caption)
                 .foregroundColor(.secondary)
-            
+
             Divider()
                 .padding(.horizontal, 40)
-            
+
             VStack(alignment: .leading, spacing: 4) {
                 FeatureRow(icon: "lock.shield", text: "No cloud, no subscriptions")
-                FeatureRow(icon: "cpu", text: "Powered by Whisper.cpp")
+                FeatureRow(icon: "cpu", text: "Powered by Whisper.cpp & TinyASR")
                 FeatureRow(icon: "sparkles", text: "AI formatting via llama.cpp")
                 FeatureRow(icon: "globe", text: "100+ languages")
             }
-            
+
             Spacer()
-            
+
             Link("GitHub", destination: URL(string: "https://github.com/polymath-as/bobrwhisper")!)
                 .font(.caption)
         }
@@ -471,7 +844,7 @@ struct AboutView: View {
 struct FeatureRow: View {
     let icon: String
     let text: String
-    
+
     var body: some View {
         HStack {
             Image(systemName: icon)
@@ -487,4 +860,6 @@ struct FeatureRow: View {
     SettingsView()
         .environmentObject(AppState())
         .environmentObject(PermissionsCoordinator())
+        .environmentObject(DictionaryStore())
+        .environmentObject(LaunchAtLoginController(observeActivation: false))
 }

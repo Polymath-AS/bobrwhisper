@@ -10,18 +10,24 @@ struct WhispyApp: App {
             MainWindowView()
                 .environmentObject(appDelegate.appState)
                 .environmentObject(appDelegate.permissions)
+                .environmentObject(appDelegate.dictionary)
+                .environmentObject(appDelegate.launchAtLogin)
         }
 
         Settings {
             SettingsView()
                 .environmentObject(appDelegate.appState)
                 .environmentObject(appDelegate.permissions)
+                .environmentObject(appDelegate.dictionary)
+                .environmentObject(appDelegate.launchAtLogin)
         }
         
         MenuBarExtra {
             MenuBarView()
                 .environmentObject(appDelegate.appState)
                 .environmentObject(appDelegate.permissions)
+                .environmentObject(appDelegate.dictionary)
+                .environmentObject(appDelegate.launchAtLogin)
         } label: {
             // The label is the always-alive part of the MenuBarExtra scene —
             // it's instantiated on launch and kept alive for the app lifetime.

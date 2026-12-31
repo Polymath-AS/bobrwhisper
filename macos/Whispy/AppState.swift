@@ -9,8 +9,18 @@ class AppState: ObservableObject {
         let name: String
         let kind: String
     }
+
+    static let useLLMFormattingKey = "useLLMFormatting"
+    static let dictationModeKey = "dictationMode"
+    static let whisperModeKey = "whisperMode"
+    static let cleanupModelIDKey = "cleanupModelID"
+
     @Published private(set) var status: Status = .idle
     @Published private(set) var isRecording: Bool = false
+    /// Committed transcript prefix that will not be revised.
+    @Published private(set) var stableTranscript: String = ""
+    /// Live hypothesis suffix still being decoded or cleaned.
+    @Published private(set) var unstableTranscript: String = ""
     @Published private(set) var lastTranscript: String = ""
     @Published private(set) var errorMessage: String?
     /// Non-fatal advisory text (stuck mic, Bluetooth mic, etc.). Cleared
@@ -25,17 +35,47 @@ class AppState: ObservableObject {
     @Published var cleanupModelDownloadProgress: Double = 0
     @Published private(set) var installedCleanupModelIDs: Set<String> = []
     @Published private(set) var selectedCleanupModelID: String =
-        UserDefaults.standard.string(forKey: "cleanupModelID") ?? CleanupModelDescriptor.defaultID
+        UserDefaults.standard.string(forKey: AppState.cleanupModelIDKey) ?? CleanupModelDescriptor.defaultID
     @Published private(set) var transcriptLog: [TranscriptLogEntry] = []
-    
+
     @Published private(set) var availableModels: [SpeechModelDescriptor] = []
     @Published var selectedModelID: String = defaultSpeechModelID
+    @Published var dictationMode: DictationMode = DictationMode(
+        rawValue: UserDefaults.standard.string(forKey: AppState.dictationModeKey) ?? ""
+    ) ?? .general {
+        didSet {
+            UserDefaults.standard.set(dictationMode.rawValue, forKey: AppState.dictationModeKey)
+            persistSettings()
+        }
+    }
     @Published var tone: Tone = .neutral {
         didSet {
             persistSettings()
         }
     }
+    @Published var whisperMode: Bool = UserDefaults.standard.bool(forKey: AppState.whisperModeKey) {
+        didSet {
+            UserDefaults.standard.set(whisperMode, forKey: AppState.whisperModeKey)
+            persistSettings()
+        }
+    }
+    static func initialUseLLMFormatting(defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: useLLMFormattingKey) != nil {
+            return defaults.bool(forKey: useLLMFormattingKey)
+        }
+        return true
+    }
+
+    /// Enabled by default whenever at least one local cleanup GGUF is installed,
+    /// unless the user has explicitly turned it off in Settings.
+    @Published var useLLMFormatting: Bool = AppState.initialUseLLMFormatting() {
+        didSet {
+            UserDefaults.standard.set(useLLMFormatting, forKey: AppState.useLLMFormattingKey)
+            persistSettings()
+        }
+    }
     @Published private(set) var isModelLoaded: Bool = false
+    @Published private(set) var isLoadingModel: Bool = false
     @Published private(set) var audioLevel: Float = 0
     @Published private(set) var inputDevices: [InputDevice] = []
     @Published var selectedInputDeviceID: String = UserDefaults.standard.string(forKey: "inputDeviceID") ?? "" {
@@ -44,9 +84,9 @@ class AppState: ObservableObject {
             applySelectedInputDevice()
         }
     }
-    
+
     var overlayController: OverlayPanelController?
-    
+
     private var app: whispy_app_t?
     private var audioLevelTimer: Timer?
     private var modelsDirCString: UnsafeMutablePointer<CChar>?
@@ -57,11 +97,27 @@ class AppState: ObservableObject {
     private var downloadTask: URLSessionDownloadTask?
     private var cleanupDownloadSession: URLSession?
     private var cleanupDownloadTask: URLSessionDownloadTask?
-    private let transcriptLogLimit: Int = 50
+    private let transcriptLogLimit: Int = 200
     private var activeSessionID: UInt64 = 0
     private var latestSessionRevision: UInt64 = 0
     private var focusedFieldSession: FocusedFieldSession?
-    
+
+    var hasInstalledCleanupModel: Bool {
+        !installedCleanupModelIDs.isEmpty
+    }
+
+    var activeCleanupModel: CleanupModelDescriptor? {
+        if let selected = CleanupModelDescriptor.model(id: selectedCleanupModelID),
+           cleanupModelExists(selected) {
+            return selected
+        }
+        return CleanupModelDescriptor.preferredInstalledModel(installedIDs: installedCleanupModelIDs)
+    }
+
+    var isLLMFormattingEffective: Bool {
+        useLLMFormatting && hasInstalledCleanupModel && dictationMode != .literal
+    }
+
     var statusIcon: String {
         switch status {
         case .idle: return "waveform"
@@ -72,8 +128,11 @@ class AppState: ObservableObject {
         case .error: return "exclamationmark.triangle"
         }
     }
-    
+
     var statusText: String {
+        if isLoadingModel {
+            return "Loading model..."
+        }
         switch status {
         case .idle: return "Ready"
         case .recording: return "Recording..."
@@ -87,7 +146,12 @@ class AppState: ObservableObject {
     var latestTranscriptText: String {
         transcriptLog.first?.text ?? lastTranscript
     }
-    
+
+    var loadedSpeechModel: SpeechModelDescriptor? {
+        guard isModelLoaded else { return nil }
+        return resolveModel(id: selectedModelID)
+    }
+
     init() {}
 
     private func refreshAvailableModels() {
@@ -123,18 +187,17 @@ class AppState: ObservableObject {
     func resolveModel(id: String) -> SpeechModelDescriptor? {
         availableModels.first { $0.id == id }
     }
-    
+
     func createApp() {
-        let modelsDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".whispy/models").path
-        
+        let modelsDir = modelsDirectory.path
+
         // Ensure models directory exists
         try? FileManager.default.createDirectory(
             atPath: modelsDir,
             withIntermediateDirectories: true
         )
         refreshCleanupModelInstallations()
-        
+
         // Build runtime config with callbacks
         var config = whispy_runtime_config_s()
         config.userdata = Unmanaged.passUnretained(self).toOpaque()
@@ -163,6 +226,8 @@ class AppState: ObservableObject {
                 guard sessionID == appState.activeSessionID,
                       revision > appState.latestSessionRevision else { return }
                 appState.latestSessionRevision = revision
+                appState.stableTranscript = isFinal ? transcript : stable
+                appState.unstableTranscript = isFinal ? "" : unstable
                 appState.lastTranscript = transcript
                 appState.focusedFieldSession?.apply(text: transcript, isFinal: isFinal)
                 if isFinal {
@@ -210,26 +275,27 @@ class AppState: ObservableObject {
                 appState.presentWarning(warningMsg)
             }
         }
-        
+
         let vadModelPath = Bundle.main.path(forResource: "silero-v6.2.0", ofType: "bin")
-        
+
         let configDomain = Bundle.main.bundleIdentifier ?? "com.whispy.app"
 
         modelsDirCString = strdup(modelsDir)
         configDomainCString = strdup(configDomain)
         vadModelPathCString = vadModelPath.flatMap { strdup($0) }
-        if let selectedCleanupModel = CleanupModelDescriptor.model(id: selectedCleanupModelID),
-           cleanupModelExists(selectedCleanupModel) {
-            llmModelPathCString = strdup(cleanupModelPath(selectedCleanupModel).path)
+        if let activeCleanupModel = activeCleanupModel {
+            selectedCleanupModelID = activeCleanupModel.id
+            llmModelPathCString = strdup(cleanupModelPath(activeCleanupModel).path)
         }
 
         config.models_dir = UnsafePointer(modelsDirCString)
         config.config_path = UnsafePointer(configDomainCString)
         config.vad_model_path = UnsafePointer(vadModelPathCString)
         config.llm_model_path = UnsafePointer(llmModelPathCString)
-        
+        config.whisper_mode = whisperMode
+
         app = whispy_app_new(&config)
-        
+
         if app == nil {
             errorMessage = "Failed to create Whispy app"
             status = .error
@@ -273,17 +339,24 @@ class AppState: ObservableObject {
         guard let ptr = value.ptr, value.len > 0 else { return nil }
         return String(decoding: UnsafeRawBufferPointer(start: ptr, count: value.len), as: UTF8.self)
     }
-    
+
     private func loadDefaultModel() {
-        guard let key = UserDefaults.standard.string(forKey: "defaultModel") else { return }
-
-        let resolvedModelID = resolveLegacyStoredModelID(key)
-        guard let model = resolveModel(id: resolvedModelID), modelExists(model) else { return }
-
-        selectedModelID = model.id
-        loadModel()
+        if let key = UserDefaults.standard.string(forKey: "defaultModel") {
+            let resolvedModelID = resolveLegacyStoredModelID(key)
+            if let model = resolveModel(id: resolvedModelID), modelExists(model) {
+                selectedModelID = model.id
+                loadModel()
+                return
+            }
+        }
+        // Fallback: auto-load the first installed speech model (preferring TinyASR when present).
+        if let installed = availableModels.first(where: { $0.runtime == .tinyasr && modelExists($0) })
+            ?? availableModels.first(where: { modelExists($0) }) {
+            selectedModelID = installed.id
+            loadModel()
+        }
     }
-    
+
     func destroyApp() {
         if let app = app {
             whispy_app_free(app)
@@ -324,21 +397,29 @@ class AppState: ObservableObject {
     private func persistSettings() {
         guard let app = app else { return }
 
+        let params = dictationMode.recordingParameters(
+            tone: tone,
+            useLLMFormatting: useLLMFormatting,
+            hasInstalledCleanupModel: hasInstalledCleanupModel,
+            whisperMode: whisperMode
+        )
+
         var settings = whispy_settings_s()
-        settings.tone = tone.cValue
-        settings.remove_filler_words = true
-        settings.auto_punctuate = true
-        settings.use_llm_formatting = false
+        settings.tone = params.tone
+        settings.remove_filler_words = params.removeFillerWords
+        settings.auto_punctuate = params.autoPunctuate
+        settings.use_llm_formatting = params.useLLMFormatting
+        settings.whisper_mode = params.whisperMode
 
         if !whispy_settings_write(app, &settings) {
             errorMessage = "Failed to save settings"
         }
     }
-    
+
     func startRecording() {
         guard let app = app else { return }
         guard !isRecording, status != .transcribing, status != .formatting else { return }
-        
+
         let autoPasteEnabled = (UserDefaults.standard.object(forKey: "autoPaste") as? Bool) ?? true
         let fieldSession = FocusedFieldSession.capture(insertionEnabled: autoPasteEnabled)
         let context = fieldSession.context
@@ -361,12 +442,18 @@ class AppState: ObservableObject {
         recordingContext.selected_text = UnsafePointer(strings[5])
         recordingContext.is_secure = context.isSecure
 
+        let params = dictationMode.recordingParameters(
+            tone: tone,
+            useLLMFormatting: useLLMFormatting,
+            hasInstalledCleanupModel: hasInstalledCleanupModel,
+            whisperMode: whisperMode
+        )
+
         var options = whispy_recording_options_s()
         options.language = UnsafePointer(strings[0])
-        options.postprocess_mode = tone == .neutral
-            ? WHISPY_POSTPROCESS_CONSERVATIVE
-            : WHISPY_POSTPROCESS_POLISH
-        options.tone = tone.cValue
+        options.postprocess_mode = params.postprocessMode
+        options.tone = params.tone
+        options.whisper_mode = params.whisperMode
 
         let sessionID = withUnsafePointer(to: &recordingContext) { contextPointer -> UInt64 in
             options.context = contextPointer
@@ -377,6 +464,8 @@ class AppState: ObservableObject {
             latestSessionRevision = 0
             focusedFieldSession = fieldSession
             isRecording = true
+            stableTranscript = ""
+            unstableTranscript = ""
             lastTranscript = ""
             overlayController?.show()
             startAudioLevelPolling()
@@ -384,15 +473,15 @@ class AppState: ObservableObject {
             fieldSession.detach()
         }
     }
-    
+
     func stopRecording() {
         guard let app = app, isRecording else { return }
-        
+
         stopAudioLevelPolling()
         isRecording = false
         status = .transcribing
         let sessionID = activeSessionID
-        
+
         // Stop/transcribe off the main thread so the recording UI can update immediately.
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let success = whispy_recording_stop(app, sessionID)
@@ -407,51 +496,30 @@ class AppState: ObservableObject {
             }
         }
     }
-    
+
     private func startAudioLevelPolling() {
         audioLevelTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
             guard let self = self, let app = self.app else { return }
             self.audioLevel = whispy_get_audio_level(app)
         }
     }
-    
+
     private func stopAudioLevelPolling() {
         audioLevelTimer?.invalidate()
         audioLevelTimer = nil
         audioLevel = 0
     }
-    
-    func transcribe() {
-        guard let app = app else { return }
-        
-        let currentTone = tone
-        
-        DispatchQueue.global(qos: .userInitiated).async {
-            "en".withCString { langPtr in
-                var options = whispy_transcribe_options_s()
-                options.language = langPtr
-                options.tone = currentTone.cValue
-                options.remove_filler_words = true
-                options.auto_punctuate = true
-                options.use_llm_formatting = false
-                
-                _ = whispy_transcribe(app, &options)
-            }
-        }
-    }
-    
+
     func modelExists(_ model: SpeechModelDescriptor) -> Bool {
         guard let app = app else {
-            let modelsDir = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".whispy/models")
-            let modelPath = modelsDir.appendingPathComponent(model.localFilename)
+            let modelPath = modelsDirectory.appendingPathComponent(model.localFilename)
             return FileManager.default.fileExists(atPath: modelPath.path)
         }
         return model.id.withCString { modelIDPtr in
             whispy_model_exists_id(app, modelIDPtr)
         }
     }
-    
+
     func getModelPath(_ model: SpeechModelDescriptor) -> String? {
         guard let app = app else { return nil }
         let pathStr = model.id.withCString { modelIDPtr in
@@ -462,19 +530,21 @@ class AppState: ObservableObject {
         whispy_string_free(pathStr)
         return path
     }
-    
+
     func loadModel() {
         guard let app = app else { return }
         guard let model = resolveModel(id: selectedModelID) else { return }
+        isLoadingModel = true
         status = .transcribing  // Show loading state
-        
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let success = model.id.withCString { modelIDPtr in
                 whispy_model_load_id(app, modelIDPtr)
             }
-            
+
             DispatchQueue.main.async {
                 guard let self = self else { return }
+                self.isLoadingModel = false
                 if !success {
                     self.errorMessage = "Failed to load model"
                     self.status = .error
@@ -487,13 +557,13 @@ class AppState: ObservableObject {
             }
         }
     }
-    
+
     func unloadModel() {
         guard let app = app else { return }
         whispy_model_unload(app)
         isModelLoaded = false
     }
-    
+
     var modelsDirectory: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".whispy/models")
@@ -509,11 +579,17 @@ class AppState: ObservableObject {
     }
 
     func refreshCleanupModelInstallations() {
-        installedCleanupModelIDs = Set(
+        let installed = Set(
             CleanupModelDescriptor.all.filter {
                 FileManager.default.fileExists(atPath: cleanupModelPath($0).path)
             }.map(\.id)
         )
+        installedCleanupModelIDs = installed
+
+        if !installed.contains(selectedCleanupModelID),
+           let preferred = CleanupModelDescriptor.preferredInstalledModel(installedIDs: installed) {
+            selectedCleanupModelID = preferred.id
+        }
     }
 
     @discardableResult
@@ -526,8 +602,30 @@ class AppState: ObservableObject {
             return false
         }
         selectedCleanupModelID = model.id
-        UserDefaults.standard.set(model.id, forKey: "cleanupModelID")
+        UserDefaults.standard.set(model.id, forKey: Self.cleanupModelIDKey)
+        persistSettings()
         return true
+    }
+
+    func deleteCleanupModel(_ model: CleanupModelDescriptor) {
+        guard !isRecording else {
+            presentWarning("Stop recording before removing a model.")
+            return
+        }
+        let path = cleanupModelPath(model)
+        do {
+            if FileManager.default.fileExists(atPath: path.path) {
+                try FileManager.default.removeItem(at: path)
+            }
+            refreshCleanupModelInstallations()
+            if let next = activeCleanupModel, let app {
+                let nextPath = cleanupModelPath(next).path
+                _ = nextPath.withCString { whispy_llm_model_set_path(app, $0) }
+            }
+            persistSettings()
+        } catch {
+            presentWarning("Could not remove \(model.displayName): \(error.localizedDescription)")
+        }
     }
 
     func downloadCleanupModel(_ model: CleanupModelDescriptor) {
@@ -581,18 +679,18 @@ class AppState: ObservableObject {
         isDownloadingCleanupModel = false
         cleanupModelDownloadProgress = 0
     }
-    
+
     func downloadModel(_ model: SpeechModelDescriptor) {
         guard !isDownloading else { return }
         guard let url = model.downloadURL else { return }
-        
+
         isDownloading = true
         downloadProgress = 0
-        
+
         let destinationURL = modelsDirectory.appendingPathComponent(model.localFilename)
-        
+
         try? FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
-        
+
         // Store session to prevent deallocation
         downloadSession = URLSession(
             configuration: .default,
@@ -628,7 +726,7 @@ class AppState: ObservableObject {
         }
         downloadTask?.resume()
     }
-    
+
     func cancelDownload() {
         downloadTask?.cancel()
         downloadTask = nil
@@ -661,33 +759,15 @@ class AppState: ObservableObject {
             return .failure(error)
         }
     }
-    
+
     func copyToClipboard() {
+        copyTranscript(latestTranscriptText)
+    }
+
+    func copyTranscript(_ text: String) {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setString(latestTranscriptText, forType: .string)
-    }
-    
-    func pasteToActiveApp() {
-        copyToClipboard()
-
-        // Auto-paste is opt-out via Settings, but ALSO requires Accessibility
-        // permission. If either is missing we still copy (above) so the user
-        // can paste manually — silent no-op otherwise would surprise users who
-        // skipped Accessibility during onboarding.
-        let autoPasteEnabled = (UserDefaults.standard.object(forKey: "autoPaste") as? Bool) ?? true
-        guard autoPasteEnabled, AXIsProcessTrusted() else { return }
-
-        // Simulate Cmd+V
-        let source = CGEventSource(stateID: .hidSystemState)
-        let vKeyDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true)
-        let vKeyUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false)
-        
-        vKeyDown?.flags = .maskCommand
-        vKeyUp?.flags = .maskCommand
-        
-        vKeyDown?.post(tap: .cghidEventTap)
-        vKeyUp?.post(tap: .cghidEventTap)
+        pasteboard.setString(text, forType: .string)
     }
 
     func clearTranscriptLog() {
@@ -743,10 +823,16 @@ class AppState: ObservableObject {
     }
 }
 
-struct TranscriptLogEntry: Identifiable {
-    let id = UUID()
+struct TranscriptLogEntry: Identifiable, Equatable {
+    let id: UUID
     let text: String
     let createdAt: Date
+
+    init(id: UUID = UUID(), text: String, createdAt: Date) {
+        self.id = id
+        self.text = text
+        self.createdAt = createdAt
+    }
 }
 
 private struct TranscriptLogStoreEntry: Decodable {
@@ -758,6 +844,109 @@ private struct TranscriptLogStoreEntry: Decodable {
         case createdAtUnixMs = "created_at_unix_ms"
         case text
         case formattedText = "formatted_text"
+    }
+}
+
+struct RecordingParameters: Equatable {
+    let postprocessMode: whispy_postprocess_mode_e
+    let tone: whispy_tone_e
+    let removeFillerWords: Bool
+    let autoPunctuate: Bool
+    let useLLMFormatting: Bool
+    let whisperMode: Bool
+}
+
+enum DictationMode: String, CaseIterable, Identifiable {
+    case general = "general"
+    case prompting = "prompting"
+    case literal = "literal"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .general: return "General / Jarvis"
+        case .prompting: return "Prompting / Code"
+        case .literal: return "Literal"
+        }
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .general: return "Jarvis"
+        case .prompting: return "Code"
+        case .literal: return "Literal"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .general: return "waveform"
+        case .prompting: return "chevron.left.forwardslash.chevron.right"
+        case .literal: return "text.quote"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .general: return "Fast voice commands & everyday dictation"
+        case .prompting: return "Technical prompts, code identifiers & polish"
+        case .literal: return "Raw transcript with no AI rewriting"
+        }
+    }
+
+    func recordingParameters(
+        tone: Tone,
+        useLLMFormatting: Bool,
+        hasInstalledCleanupModel: Bool,
+        whisperMode: Bool
+    ) -> RecordingParameters {
+        let llmAllowed = useLLMFormatting && hasInstalledCleanupModel && self != .literal
+        switch self {
+        case .literal:
+            return RecordingParameters(
+                postprocessMode: WHISPY_POSTPROCESS_LITERAL,
+                tone: WHISPY_TONE_NEUTRAL,
+                removeFillerWords: false,
+                autoPunctuate: false,
+                useLLMFormatting: false,
+                whisperMode: whisperMode
+            )
+        case .general:
+            let mode: whispy_postprocess_mode_e
+            if !useLLMFormatting {
+                mode = WHISPY_POSTPROCESS_LITERAL
+            } else if llmAllowed && tone != .neutral {
+                mode = WHISPY_POSTPROCESS_POLISH
+            } else {
+                mode = WHISPY_POSTPROCESS_CONSERVATIVE
+            }
+            return RecordingParameters(
+                postprocessMode: mode,
+                tone: tone.cValue,
+                removeFillerWords: useLLMFormatting,
+                autoPunctuate: true,
+                useLLMFormatting: llmAllowed,
+                whisperMode: whisperMode
+            )
+        case .prompting:
+            let mode: whispy_postprocess_mode_e
+            if !useLLMFormatting {
+                mode = WHISPY_POSTPROCESS_LITERAL
+            } else if llmAllowed {
+                mode = WHISPY_POSTPROCESS_POLISH
+            } else {
+                mode = WHISPY_POSTPROCESS_CONSERVATIVE
+            }
+            return RecordingParameters(
+                postprocessMode: mode,
+                tone: WHISPY_TONE_CODE,
+                removeFillerWords: useLLMFormatting,
+                autoPunctuate: true,
+                useLLMFormatting: llmAllowed,
+                whisperMode: whisperMode
+            )
+        }
     }
 }
 
@@ -776,6 +965,8 @@ func resolveLegacyStoredModelID(_ storedValue: String) -> String {
 }
 
 struct SpeechModelDescriptor: Identifiable, Equatable {
+    static let streamPartialCapabilityBit: UInt64 = 1 << 2
+
     let id: String
     let displayName: String
     let family: String
@@ -786,6 +977,28 @@ struct SpeechModelDescriptor: Identifiable, Equatable {
     let capabilities: UInt64
     let availableOnThisDevice: Bool
 
+    init(
+        id: String,
+        displayName: String,
+        family: String,
+        runtime: ModelRuntime,
+        localFilename: String,
+        downloadURL: URL?,
+        sizeBytes: UInt64,
+        capabilities: UInt64,
+        availableOnThisDevice: Bool
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.family = family
+        self.runtime = runtime
+        self.localFilename = localFilename
+        self.downloadURL = downloadURL
+        self.sizeBytes = sizeBytes
+        self.capabilities = capabilities
+        self.availableOnThisDevice = availableOnThisDevice
+    }
+
     init?(rawDescriptor: whispy_model_descriptor_s) {
         guard let idPtr = rawDescriptor.id,
               let displayNamePtr = rawDescriptor.display_name,
@@ -794,10 +1007,11 @@ struct SpeechModelDescriptor: Identifiable, Equatable {
             return nil
         }
 
+        let familyString = String(cString: familyPtr)
         id = String(cString: idPtr)
         displayName = String(cString: displayNamePtr)
-        family = String(cString: familyPtr)
-        runtime = ModelRuntime(cValue: rawDescriptor.runtime)
+        family = familyString
+        runtime = ModelRuntime(cValue: rawDescriptor.runtime, family: familyString)
         localFilename = String(cString: localFilenamePtr)
         if let downloadURLPtr = rawDescriptor.download_url {
             downloadURL = URL(string: String(cString: downloadURLPtr))
@@ -809,18 +1023,46 @@ struct SpeechModelDescriptor: Identifiable, Equatable {
         availableOnThisDevice = rawDescriptor.available_on_this_device
     }
 
+    var isWhisperFamily: Bool {
+        family.lowercased() == "whisper"
+    }
+
+    var supportsStreaming: Bool {
+        (capabilities & Self.streamPartialCapabilityBit) != 0
+    }
+
+    var runtimeBadge: String {
+        runtime.rawValue
+    }
+
+    var ramBadge: String? {
+        switch runtime {
+        case .tinyasr:
+            return "~110 MB RAM"
+        case .whisperCpp:
+            guard sizeBytes > 0 else { return nil }
+            let ramBytes = Double(sizeBytes) * 1.25
+            return "~\(Self.formatBytes(ramBytes)) RAM"
+        case .coreml, .onnx, .server:
+            return nil
+        }
+    }
+
     var detailsText: String {
         "\(family.capitalized) • \(formattedSize)"
     }
 
-    private var formattedSize: String {
+    var formattedSize: String {
+        Self.formatBytes(Double(sizeBytes))
+    }
+
+    private static func formatBytes(_ size: Double) -> String {
         let gigabyte = 1024.0 * 1024.0 * 1024.0
         let megabyte = 1024.0 * 1024.0
-        let size = Double(sizeBytes)
-        if size >= gigabyte {
+        if size >= 1000.0 * megabyte {
             return String(format: "%.1f GB", size / gigabyte)
         }
-        return String(format: "%.0f MB", size / megabyte)
+        return String(format: "%.0f MB", max(1, size / megabyte))
     }
 }
 
@@ -831,56 +1073,95 @@ struct CleanupModelDescriptor: Identifiable, Equatable {
     let downloadURL: URL
     let sizeLabel: String
     let detail: String
+    let isRecommended: Bool
+    let isLegacy: Bool
 
-    static let defaultID = "qwen2.5-0.5b"
+    static let defaultID = "qwen3.5-0.8b"
 
     static let all: [CleanupModelDescriptor] = [
+        .init(
+            id: "qwen3.5-0.8b",
+            displayName: "Qwen 3.5 0.8B",
+            localFilename: "Qwen3.5-0.8B-Q4_K_M.gguf",
+            downloadURL: URL(string: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf")!,
+            sizeLabel: "~508 MB",
+            detail: "Recommended • Fast & low RAM",
+            isRecommended: true,
+            isLegacy: false
+        ),
+        .init(
+            id: "gemma3-1b",
+            displayName: "Gemma 3 1B IT",
+            localFilename: "gemma-3-1b-it-Q4_K_M.gguf",
+            downloadURL: URL(string: "https://huggingface.co/ggml-org/gemma-3-1b-it-GGUF/resolve/main/gemma-3-1b-it-Q4_K_M.gguf")!,
+            sizeLabel: "~769 MB",
+            detail: "Fast • Non-reasoning instruct",
+            isRecommended: false,
+            isLegacy: false
+        ),
+        .init(
+            id: "qwen3.5-2b",
+            displayName: "Qwen 3.5 2B",
+            localFilename: "Qwen3.5-2B-Q4_K_M.gguf",
+            downloadURL: URL(string: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf")!,
+            sizeLabel: "~1.22 GB",
+            detail: "High quality • Complex prompts",
+            isRecommended: false,
+            isLegacy: false
+        ),
         .init(
             id: "qwen2.5-0.5b",
             displayName: "Qwen 2.5 0.5B",
             localFilename: "qwen2.5-0.5b-instruct-q4_k_m.gguf",
             downloadURL: URL(string: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf")!,
-            sizeLabel: "~400 MB",
-            detail: "Fastest (Recommended)"
+            sizeLabel: "~469 MB",
+            detail: "Legacy compatible",
+            isRecommended: false,
+            isLegacy: true
         ),
         .init(
             id: "llama3.2-1b",
             displayName: "Llama 3.2 1B",
             localFilename: "llama-3.2-1b-q4_k_m.gguf",
             downloadURL: URL(string: "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf")!,
-            sizeLabel: "~700 MB",
-            detail: "Fast, good quality"
-        ),
-        .init(
-            id: "qwen2.5-1.5b",
-            displayName: "Qwen 2.5 1.5B",
-            localFilename: "qwen2.5-1.5b-instruct-q4_k_m.gguf",
-            downloadURL: URL(string: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf")!,
-            sizeLabel: "~1.1 GB",
-            detail: "Balanced"
-        ),
-        .init(
-            id: "llama3.2-3b",
-            displayName: "Llama 3.2 3B",
-            localFilename: "llama-3.2-3b-q4_k_m.gguf",
-            downloadURL: URL(string: "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf")!,
-            sizeLabel: "~2.0 GB",
-            detail: "Best quality, slowest"
+            sizeLabel: "~770 MB",
+            detail: "Legacy compatible",
+            isRecommended: false,
+            isLegacy: true
         ),
     ]
 
+    static var primaryCatalog: [CleanupModelDescriptor] {
+        all.filter { !$0.isLegacy }
+    }
+
+    static var legacyCatalog: [CleanupModelDescriptor] {
+        all.filter(\.isLegacy)
+    }
+
     static func model(id: String) -> CleanupModelDescriptor? {
         all.first { $0.id == id }
+    }
+
+    /// Pick the highest-priority installed cleanup model in catalog order.
+    static func preferredInstalledModel(installedIDs: Set<String>) -> CleanupModelDescriptor? {
+        all.first { installedIDs.contains($0.id) }
     }
 }
 
 enum ModelRuntime: String {
     case whisperCpp = "whisper.cpp"
+    case tinyasr = "TinyASR"
     case coreml = "Core ML"
     case onnx = "ONNX"
     case server = "Server"
 
-    init(cValue: whispy_model_runtime_e) {
+    init(cValue: whispy_model_runtime_e, family: String = "") {
+        let lowerFamily = family.lowercased()
+        if lowerFamily.contains("tinyasr") || lowerFamily.contains("zipformer") || cValue.rawValue == 4 {
+            self = .tinyasr
+            return
+        }
         switch cValue {
         case WHISPY_MODEL_RUNTIME_COREML:
             self = .coreml
@@ -915,12 +1196,12 @@ private class DownloadDelegate: NSObject, URLSessionDownloadDelegate, URLSession
     weak var appState: AppState?
     private let kind: ModelDownloadKind
     private var expectedBytes: Int64 = 0
-    
+
     init(appState: AppState, kind: ModelDownloadKind) {
         self.appState = appState
         self.kind = kind
     }
-    
+
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
         // Handle case where server doesn't send Content-Length
         let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : expectedBytes
@@ -940,12 +1221,12 @@ private class DownloadDelegate: NSObject, URLSessionDownloadDelegate, URLSession
             }
         }
     }
-    
+
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         expectedBytes = response.expectedContentLength
         completionHandler(.allow)
     }
-    
+
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
 }
 
@@ -956,7 +1237,7 @@ enum Status: Int {
     case formatting = 3
     case ready = 4
     case error = 5
-    
+
     init(cValue: whispy_status_e) {
         self = Status(rawValue: Int(cValue.rawValue)) ?? .idle
     }
@@ -967,9 +1248,9 @@ enum Tone: String, CaseIterable, Identifiable {
     case formal = "Formal"
     case casual = "Casual"
     case code = "Code"
-    
+
     var id: String { rawValue }
-    
+
     var cValue: whispy_tone_e {
         switch self {
         case .neutral: return WHISPY_TONE_NEUTRAL
