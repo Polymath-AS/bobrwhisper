@@ -31,6 +31,6 @@ clean:
 		zig-out \
 		.zig-cache \
 		macos/build \
-		macos/BobrWhisperKit.xcframework \
-		ios/BobrWhisperKit.xcframework \
-		~/Library/Developer/Xcode/DerivedData/BobrWhisper-*
+		macos/WhispyKit.xcframework \
+		ios/WhispyKit.xcframework \
+		~/Library/Developer/Xcode/DerivedData/Whispy-*

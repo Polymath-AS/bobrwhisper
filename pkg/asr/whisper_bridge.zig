@@ -1,6 +1,6 @@
 pub const Context = opaque {};
 
-/// Mirrors `bobrwhisper_token_s`. Written through an out-pointer so the C ABI
+/// Mirrors `whispy_token_s`. Written through an out-pointer so the C ABI
 /// never has to classify a small struct return.
 pub const TokenData = extern struct {
     identifier: i32,
@@ -8,10 +8,10 @@ pub const TokenData = extern struct {
     log_probability: f32,
 };
 
-pub extern fn bobrwhisper_whisper_disable_logging() void;
-pub extern fn bobrwhisper_whisper_init(model_path: [*:0]const u8, use_gpu: bool) ?*Context;
-pub extern fn bobrwhisper_whisper_free(ctx: *Context) void;
-pub extern fn bobrwhisper_whisper_transcribe(
+pub extern fn whispy_whisper_disable_logging() void;
+pub extern fn whispy_whisper_init(model_path: [*:0]const u8, use_gpu: bool) ?*Context;
+pub extern fn whispy_whisper_free(ctx: *Context) void;
+pub extern fn whispy_whisper_transcribe(
     ctx: *Context,
     samples: [*]const f32,
     sample_count: i32,
@@ -34,21 +34,21 @@ pub extern fn bobrwhisper_whisper_transcribe(
     abort_flag: ?*const bool,
 ) c_int;
 
-pub extern fn bobrwhisper_whisper_segment_count(ctx: *Context) i32;
-pub extern fn bobrwhisper_whisper_segment_text(ctx: *Context, segment_index: i32) ?[*:0]const u8;
+pub extern fn whispy_whisper_segment_count(ctx: *Context) i32;
+pub extern fn whispy_whisper_segment_text(ctx: *Context, segment_index: i32) ?[*:0]const u8;
 /// Centiseconds. Only meaningful when `timestamps` was set on the call.
-pub extern fn bobrwhisper_whisper_segment_start_cs(ctx: *Context, segment_index: i32) i64;
-pub extern fn bobrwhisper_whisper_segment_end_cs(ctx: *Context, segment_index: i32) i64;
-pub extern fn bobrwhisper_whisper_segment_no_speech_probability(ctx: *Context, segment_index: i32) f32;
-pub extern fn bobrwhisper_whisper_segment_token_count(ctx: *Context, segment_index: i32) i32;
-pub extern fn bobrwhisper_whisper_segment_token(
+pub extern fn whispy_whisper_segment_start_cs(ctx: *Context, segment_index: i32) i64;
+pub extern fn whispy_whisper_segment_end_cs(ctx: *Context, segment_index: i32) i64;
+pub extern fn whispy_whisper_segment_no_speech_probability(ctx: *Context, segment_index: i32) f32;
+pub extern fn whispy_whisper_segment_token_count(ctx: *Context, segment_index: i32) i32;
+pub extern fn whispy_whisper_segment_token(
     ctx: *Context,
     segment_index: i32,
     token_index: i32,
     out: *TokenData,
 ) void;
 /// Token ids at or above this are special and must be excluded from aggregates.
-pub extern fn bobrwhisper_whisper_special_token_floor(ctx: *Context) i32;
+pub extern fn whispy_whisper_special_token_floor(ctx: *Context) i32;
 /// Borrowed from whisper.cpp's static language table; valid for the process
 /// lifetime. Null when no language was resolved.
-pub extern fn bobrwhisper_whisper_detected_language(ctx: *Context) ?[*:0]const u8;
+pub extern fn whispy_whisper_detected_language(ctx: *Context) ?[*:0]const u8;

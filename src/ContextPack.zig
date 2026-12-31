@@ -220,9 +220,9 @@ test "prompt ranks starred dictionary before context candidates" {
 }
 
 test "context casing changes only directly evidenced tokens" {
-    var pack = try @This().init(std.testing.allocator, .{ .text_before_cursor = "BobrWhisper uses APIClient" });
+    var pack = try @This().init(std.testing.allocator, .{ .text_before_cursor = "Whispy uses APIClient" });
     defer pack.deinit();
-    const corrected = try pack.applyContextCasing(std.testing.allocator, "bobrwhisper and apiclient keep ordinary words");
+    const corrected = try pack.applyContextCasing(std.testing.allocator, "whispy and apiclient keep ordinary words");
     defer std.testing.allocator.free(corrected);
-    try std.testing.expectEqualStrings("BobrWhisper and APIClient keep ordinary words", corrected);
+    try std.testing.expectEqualStrings("Whispy and APIClient keep ordinary words", corrected);
 }

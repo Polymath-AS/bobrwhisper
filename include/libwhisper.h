@@ -10,10 +10,10 @@ extern "C" {
 #endif
 
 /**
- * libwhisper is BobrWhisper's embeddable, UI-independent transcription
+ * libwhisper is Whispy's embeddable, UI-independent transcription
  * library. Audio passed to this API must be mono 32-bit float PCM at 16 kHz.
  *
- * The shared library is installed as libbobrwhisper.so / libbobrwhisper.dylib
+ * The shared library is installed as libwhispy.so / libwhispy.dylib
  * to avoid colliding with whisper.cpp's own libwhisper; the API keeps the
  * libwhisper_ prefix, which does not collide with whisper.cpp's whisper_.
  *

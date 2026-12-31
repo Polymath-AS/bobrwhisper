@@ -1,12 +1,12 @@
 .{
-    .name = .bobrwhisper,
+    .name = .whispy,
     .version = "0.1.0",
-    .fingerprint = 0xd8360594ece6e7b,
+    .fingerprint = 0x18d87eb8087a4c87, // regenerated for the whispy package name
     .minimum_zig_version = "0.16.0",
 
     .dependencies = .{
-        // whisper.cpp v1.9.2. Keep nix/deps.nix in step; the `dep-pins` flake
-        // check fails if the rev or hash here is not mirrored there.
+        // whisper.cpp v1.9.2. Regenerate build.zig.zon.nix via `zon2nix` when
+        // changing any dependency; `zig build lint` fails on pin drift.
         .whisper = .{
             .url = "git+https://github.com/ggml-org/whisper.cpp#306c88f4d1286aec1bf96e544632897886af5501",
             .hash = "N-V-__8AAKtFZQKKnEaIgq64slwmJVLwca5fkteZI0LoU8mu",

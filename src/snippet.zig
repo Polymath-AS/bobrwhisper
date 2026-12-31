@@ -7,7 +7,7 @@
 //!   <out>/<id>.wav   16 kHz mono 16-bit PCM WAV
 //!   <out>/<id>.json  ground truth label + whisper flag + audio stats
 //!
-//! Default output dir is `~/.bobrwhisper/snippets`.
+//! Default output dir is `~/.whispy/snippets`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -141,7 +141,7 @@ pub fn run(init: std.process.Init, raw_args: []const []const u8) !void {
             std.debug.print("snippet: HOME is unset; pass --out <dir>\n", .{});
             return error.MissingHome;
         };
-        out_dir_storage = try std.fmt.allocPrint(allocator, "{s}/.bobrwhisper/snippets", .{home});
+        out_dir_storage = try std.fmt.allocPrint(allocator, "{s}/.whispy/snippets", .{home});
         break :blk out_dir_storage.?;
     };
     try ensureDir(out_dir);
@@ -408,7 +408,7 @@ fn printLevel(audio: *AudioCapture) void {
 
 fn printUsage() void {
     const usage =
-        \\Usage: bobrwhisper-cli snippet [options]
+        \\Usage: whispy-cli snippet [options]
         \\
         \\Records a single audio snippet with a live spectrogram and
         \\end-user metadata for the test corpus. Does NOT transcribe.
@@ -418,7 +418,7 @@ fn printUsage() void {
         \\  --whisper               Mark snippet as whispered audio
         \\  --no-whisper            Mark snippet as normal voice
         \\  --duration <secs>       Record fixed duration; otherwise stop on 'q'
-        \\  --out <dir>             Output directory (default: ~/.bobrwhisper/snippets)
+        \\  --out <dir>             Output directory (default: ~/.whispy/snippets)
         \\  --device <name>         Override auto-detected device label
         \\  --device-kind <kind>    internal | bluetooth | usb | unknown
         \\  --tag <name>            Add a tag (repeatable)

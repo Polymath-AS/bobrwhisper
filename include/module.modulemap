@@ -1,4 +1,4 @@
-module BobrWhisperKit {
-    umbrella header "bobrwhisper.h"
+module WhispyKit {
+    umbrella header "whispy.h"
     export *
 }

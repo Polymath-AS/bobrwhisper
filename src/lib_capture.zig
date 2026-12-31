@@ -51,11 +51,11 @@ const Device = extern struct {
     is_default: bool,
 };
 
-pub export fn bobrwhisper_capture_version() [*:0]const u8 {
+pub export fn whispy_capture_version() [*:0]const u8 {
     return version;
 }
 
-pub export fn bobrwhisper_capture_error_string(err: Error) [*:0]const u8 {
+pub export fn whispy_capture_error_string(err: Error) [*:0]const u8 {
     return switch (err) {
         .success => "success",
         .invalid_argument => "invalid argument",
@@ -71,11 +71,11 @@ pub export fn bobrwhisper_capture_error_string(err: Error) [*:0]const u8 {
 
 /// True when this build has a real backend. A caller can use it to disable a
 /// recording UI up front rather than discovering it at `open`.
-pub export fn bobrwhisper_capture_is_supported() bool {
+pub export fn whispy_capture_is_supported() bool {
     return capture.backend.supported;
 }
 
-pub export fn bobrwhisper_capture_options_init(options: ?*Options) void {
+pub export fn whispy_capture_options_init(options: ?*Options) void {
     const out = options orelse return;
     const defaults: capture.Options = .{};
     out.* = .{
@@ -87,7 +87,7 @@ pub export fn bobrwhisper_capture_options_init(options: ?*Options) void {
     };
 }
 
-pub export fn bobrwhisper_capture_open(
+pub export fn whispy_capture_open(
     options: ?*const Options,
     out_stream: ?*?*capture.Stream,
 ) Error {
@@ -111,30 +111,30 @@ pub export fn bobrwhisper_capture_open(
     return .success;
 }
 
-pub export fn bobrwhisper_capture_close(stream: ?*capture.Stream) void {
+pub export fn whispy_capture_close(stream: ?*capture.Stream) void {
     const handle = stream orelse return;
     handle.close();
 }
 
-pub export fn bobrwhisper_capture_start(stream: ?*capture.Stream) Error {
+pub export fn whispy_capture_start(stream: ?*capture.Stream) Error {
     const handle = stream orelse return .invalid_argument;
     handle.start() catch |err| return mapError(err);
     return .success;
 }
 
-pub export fn bobrwhisper_capture_stop(stream: ?*capture.Stream) void {
+pub export fn whispy_capture_stop(stream: ?*capture.Stream) void {
     const handle = stream orelse return;
     handle.stop();
 }
 
-pub export fn bobrwhisper_capture_is_running(stream: ?*capture.Stream) bool {
+pub export fn whispy_capture_is_running(stream: ?*capture.Stream) bool {
     const handle = stream orelse return false;
     return handle.isRunning();
 }
 
 /// Copy out up to `max_samples` captured samples, oldest first. Returns how many
 /// were written; 0 means nothing has arrived yet, which is not an error.
-pub export fn bobrwhisper_capture_read(
+pub export fn whispy_capture_read(
     stream: ?*capture.Stream,
     out_samples: ?[*]f32,
     max_samples: usize,
@@ -144,20 +144,20 @@ pub export fn bobrwhisper_capture_read(
     return handle.read(out[0..max_samples]);
 }
 
-pub export fn bobrwhisper_capture_available(stream: ?*capture.Stream) usize {
+pub export fn whispy_capture_available(stream: ?*capture.Stream) usize {
     const handle = stream orelse return 0;
     return handle.available();
 }
 
 /// Samples lost because the consumer did not keep up. Non-zero means read is
 /// being called too slowly, or buffer_ms is too small.
-pub export fn bobrwhisper_capture_dropped_samples(stream: ?*capture.Stream) u64 {
+pub export fn whispy_capture_dropped_samples(stream: ?*capture.Stream) u64 {
     const handle = stream orelse return 0;
     return handle.dropped();
 }
 
-/// Enumerate input devices. Release with `bobrwhisper_capture_free_devices`.
-pub export fn bobrwhisper_capture_list_devices(out_list: ?*DeviceList) Error {
+/// Enumerate input devices. Release with `whispy_capture_free_devices`.
+pub export fn whispy_capture_list_devices(out_list: ?*DeviceList) Error {
     const out = out_list orelse return .invalid_argument;
     out.* = .{ .devices = null, .count = 0 };
 
@@ -188,7 +188,7 @@ pub export fn bobrwhisper_capture_list_devices(out_list: ?*DeviceList) Error {
     return .success;
 }
 
-pub export fn bobrwhisper_capture_free_devices(list: DeviceList) void {
+pub export fn whispy_capture_free_devices(list: DeviceList) void {
     const devices = list.devices orelse return;
     for (devices[0..list.count]) |device| {
         allocator.free(std.mem.span(device.id));
@@ -212,58 +212,58 @@ test "error_string never faults on an unrecognized code" {
     const bogus: Error = @enumFromInt(9001);
     try std.testing.expectEqualStrings(
         "unrecognized error code",
-        std.mem.span(bobrwhisper_capture_error_string(bogus)),
+        std.mem.span(whispy_capture_error_string(bogus)),
     );
     try std.testing.expectEqualStrings(
         "audio capture is not implemented for this platform",
-        std.mem.span(bobrwhisper_capture_error_string(.unsupported_platform)),
+        std.mem.span(whispy_capture_error_string(.unsupported_platform)),
     );
 }
 
 test "null arguments are rejected rather than dereferenced" {
-    try std.testing.expectEqual(Error.invalid_argument, bobrwhisper_capture_open(null, null));
-    try std.testing.expectEqual(Error.invalid_argument, bobrwhisper_capture_start(null));
-    try std.testing.expectEqual(Error.invalid_argument, bobrwhisper_capture_list_devices(null));
-    try std.testing.expect(!bobrwhisper_capture_is_running(null));
-    try std.testing.expectEqual(@as(usize, 0), bobrwhisper_capture_available(null));
-    try std.testing.expectEqual(@as(u64, 0), bobrwhisper_capture_dropped_samples(null));
-    try std.testing.expectEqual(@as(usize, 0), bobrwhisper_capture_read(null, null, 0));
-    bobrwhisper_capture_close(null);
-    bobrwhisper_capture_stop(null);
-    bobrwhisper_capture_options_init(null);
-    bobrwhisper_capture_free_devices(.{ .devices = null, .count = 0 });
+    try std.testing.expectEqual(Error.invalid_argument, whispy_capture_open(null, null));
+    try std.testing.expectEqual(Error.invalid_argument, whispy_capture_start(null));
+    try std.testing.expectEqual(Error.invalid_argument, whispy_capture_list_devices(null));
+    try std.testing.expect(!whispy_capture_is_running(null));
+    try std.testing.expectEqual(@as(usize, 0), whispy_capture_available(null));
+    try std.testing.expectEqual(@as(u64, 0), whispy_capture_dropped_samples(null));
+    try std.testing.expectEqual(@as(usize, 0), whispy_capture_read(null, null, 0));
+    whispy_capture_close(null);
+    whispy_capture_stop(null);
+    whispy_capture_options_init(null);
+    whispy_capture_free_devices(.{ .devices = null, .count = 0 });
 }
 
 test "options_init stamps struct_size and a stale one is rejected" {
     var options: Options = undefined;
-    bobrwhisper_capture_options_init(&options);
+    whispy_capture_options_init(&options);
     try std.testing.expectEqual(@sizeOf(Options), options.struct_size);
     try std.testing.expectEqual(@as(u32, 16000), options.sample_rate);
     try std.testing.expect(options.device_id == null);
 
     var stream: ?*capture.Stream = @ptrFromInt(0x1000);
     options.struct_size -= 1;
-    try std.testing.expectEqual(Error.invalid_argument, bobrwhisper_capture_open(&options, &stream));
+    try std.testing.expectEqual(Error.invalid_argument, whispy_capture_open(&options, &stream));
     try std.testing.expect(stream == null);
 }
 
 test "nonsense options are rejected" {
     var options: Options = undefined;
-    bobrwhisper_capture_options_init(&options);
+    whispy_capture_options_init(&options);
     var stream: ?*capture.Stream = null;
 
     options.sample_rate = 0;
-    try std.testing.expectEqual(Error.invalid_argument, bobrwhisper_capture_open(&options, &stream));
+    try std.testing.expectEqual(Error.invalid_argument, whispy_capture_open(&options, &stream));
 
-    bobrwhisper_capture_options_init(&options);
+    whispy_capture_options_init(&options);
     options.channels = 0;
-    try std.testing.expectEqual(Error.invalid_argument, bobrwhisper_capture_open(&options, &stream));
+    try std.testing.expectEqual(Error.invalid_argument, whispy_capture_open(&options, &stream));
 }
 
 test "device enumeration round-trips through C strings" {
     var list: DeviceList = .{ .devices = @ptrFromInt(0x1000), .count = 42 };
-    try std.testing.expectEqual(Error.success, bobrwhisper_capture_list_devices(&list));
-    defer bobrwhisper_capture_free_devices(list);
+    try std.testing.expectEqual(Error.success, whispy_capture_list_devices(&list));
+    defer whispy_capture_free_devices(list);
 
     // Every backend reports at least a default entry, except the unsupported one.
     if (list.count > 0) {
@@ -279,9 +279,9 @@ test "an unsupported platform says so rather than failing obscurely" {
     // outcome depends on whether the machine has a sound card and, on macOS, on a
     // granted microphone permission, and it makes the ALSA library log to stderr.
     // examples/capture-smoke covers the supported path, tolerantly.
-    if (bobrwhisper_capture_is_supported()) return;
+    if (whispy_capture_is_supported()) return;
 
     var stream: ?*capture.Stream = null;
-    try std.testing.expectEqual(Error.unsupported_platform, bobrwhisper_capture_open(null, &stream));
+    try std.testing.expectEqual(Error.unsupported_platform, whispy_capture_open(null, &stream));
     try std.testing.expect(stream == null);
 }

@@ -67,7 +67,7 @@ pub fn init(allocator: std.mem.Allocator, config: Config) !WhisperCppAdapter {
     std.debug.assert(config.language.len > 0);
 
     // Suppress whisper.cpp logs
-    bridge.bobrwhisper_whisper_disable_logging();
+    bridge.whispy_whisper_disable_logging();
 
     const model_path_z = try allocator.dupeZ(u8, config.model_path);
     defer allocator.free(model_path_z);
@@ -82,7 +82,7 @@ pub fn init(allocator: std.mem.Allocator, config: Config) !WhisperCppAdapter {
         return error.ModelNotFound;
     };
 
-    const ctx = bridge.bobrwhisper_whisper_init(model_path_z.ptr, config.use_gpu orelse shouldUseGpu());
+    const ctx = bridge.whispy_whisper_init(model_path_z.ptr, config.use_gpu orelse shouldUseGpu());
     if (ctx == null) {
         std.log.err("Failed to initialize whisper context", .{});
         return error.WhisperInitFailed;
@@ -107,7 +107,7 @@ pub fn init(allocator: std.mem.Allocator, config: Config) !WhisperCppAdapter {
 
 pub fn deinit(self: *WhisperCppAdapter) void {
     if (self.ctx) |ctx| {
-        bridge.bobrwhisper_whisper_free(ctx);
+        bridge.whispy_whisper_free(ctx);
     }
     self.allocator.free(self.model_path);
     self.allocator.free(self.language);
@@ -207,9 +207,9 @@ pub fn transcribeDetailed(
 /// per-segment average log probability, so it has to be derived from the tokens,
 /// which is why the walk happens unconditionally rather than on request.
 fn collect(gpa: std.mem.Allocator, ctx: *bridge.Context, timestamps: bool) !Recognition {
-    const raw_segment_count = bridge.bobrwhisper_whisper_segment_count(ctx);
+    const raw_segment_count = bridge.whispy_whisper_segment_count(ctx);
     const segment_count: usize = if (raw_segment_count > 0) @intCast(raw_segment_count) else 0;
-    const special_floor = bridge.bobrwhisper_whisper_special_token_floor(ctx);
+    const special_floor = bridge.whispy_whisper_special_token_floor(ctx);
 
     var builder: Recognition.Builder = .init(gpa);
     defer builder.deinit();
@@ -218,15 +218,15 @@ fn collect(gpa: std.mem.Allocator, ctx: *bridge.Context, timestamps: bool) !Reco
     for (0..segment_count) |index| {
         const segment_index: i32 = @intCast(index);
 
-        if (bridge.bobrwhisper_whisper_segment_text(ctx, segment_index)) |text_ptr| {
+        if (bridge.whispy_whisper_segment_text(ctx, segment_index)) |text_ptr| {
             try builder.appendText(std.mem.span(text_ptr));
         }
 
-        const raw_token_count = bridge.bobrwhisper_whisper_segment_token_count(ctx, segment_index);
+        const raw_token_count = bridge.whispy_whisper_segment_token_count(ctx, segment_index);
         const token_count: usize = if (raw_token_count > 0) @intCast(raw_token_count) else 0;
         for (0..token_count) |token_index| {
             var token: bridge.TokenData = undefined;
-            bridge.bobrwhisper_whisper_segment_token(ctx, segment_index, @intCast(token_index), &token);
+            bridge.whispy_whisper_segment_token(ctx, segment_index, @intCast(token_index), &token);
             if (token.identifier >= special_floor) continue;
             builder.addToken(token.probability, token.log_probability);
         }
@@ -234,23 +234,23 @@ fn collect(gpa: std.mem.Allocator, ctx: *bridge.Context, timestamps: bool) !Reco
         try builder.finishSegment(.{
             .start_ms = if (timestamps)
                 Recognition.centisecondsToMilliseconds(
-                    bridge.bobrwhisper_whisper_segment_start_cs(ctx, segment_index),
+                    bridge.whispy_whisper_segment_start_cs(ctx, segment_index),
                 )
             else
                 null,
             .end_ms = if (timestamps)
                 Recognition.centisecondsToMilliseconds(
-                    bridge.bobrwhisper_whisper_segment_end_cs(ctx, segment_index),
+                    bridge.whispy_whisper_segment_end_cs(ctx, segment_index),
                 )
             else
                 null,
             .no_speech_probability = Recognition.validProbability(
-                bridge.bobrwhisper_whisper_segment_no_speech_probability(ctx, segment_index),
+                bridge.whispy_whisper_segment_no_speech_probability(ctx, segment_index),
             ),
         });
     }
 
-    const language = if (bridge.bobrwhisper_whisper_detected_language(ctx)) |ptr|
+    const language = if (bridge.whispy_whisper_detected_language(ctx)) |ptr|
         std.mem.span(ptr)
     else
         "";
@@ -286,7 +286,7 @@ fn runWhisper(
     const lang_len = @min(options.language.len, lang_buf.len - 1);
     @memcpy(lang_buf[0..lang_len], options.language[0..lang_len]);
 
-    const result = bridge.bobrwhisper_whisper_transcribe(
+    const result = bridge.whispy_whisper_transcribe(
         ctx,
         samples.ptr,
         @intCast(samples.len),
@@ -313,7 +313,7 @@ fn runWhisper(
 fn transcribeInternal(self: *WhisperCppAdapter, samples: []const f32, language: []const u8, live: bool) ![]u8 {
     const ctx = try self.runWhisper(samples, .{ .language = language, .live = live });
 
-    const n_segments = bridge.bobrwhisper_whisper_segment_count(ctx);
+    const n_segments = bridge.whispy_whisper_segment_count(ctx);
     if (n_segments == 0) {
         return try self.allocator.dupe(u8, "");
     }
@@ -322,7 +322,7 @@ fn transcribeInternal(self: *WhisperCppAdapter, samples: []const f32, language: 
     errdefer output.deinit(self.allocator);
 
     for (0..@as(usize, @intCast(n_segments))) |i| {
-        const segment_text = bridge.bobrwhisper_whisper_segment_text(ctx, @intCast(i));
+        const segment_text = bridge.whispy_whisper_segment_text(ctx, @intCast(i));
         if (segment_text) |text_ptr| {
             const text_slice = std.mem.span(text_ptr);
             try output.appendSlice(self.allocator, text_slice[0..text_slice.len]);

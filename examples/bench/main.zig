@@ -1,4 +1,4 @@
-//! End-to-end benchmark for BobrWhisper's installed C API.
+//! End-to-end benchmark for Whispy's installed C API.
 //!
 //! It goes through libwhisper.h and links the same combined static archive that
 //! `zig build libwhisper` installs, so the numbers include the ABI and

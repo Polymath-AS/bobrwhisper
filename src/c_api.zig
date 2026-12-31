@@ -1,4 +1,4 @@
-//! C ABI types matching include/bobrwhisper.h
+//! C ABI types matching include/whispy.h
 
 const std = @import("std");
 const asr = @import("asr");
@@ -206,21 +206,21 @@ pub const RuntimeConfig = extern struct {
         if (self.models_dir) |ptr| {
             return std.mem.span(ptr);
         }
-        return "~/.bobrwhisper/models";
+        return "~/.whispy/models";
     }
 
     pub fn getConfigDomain(self: RuntimeConfig) []const u8 {
         if (self.config_path) |ptr| {
             return std.mem.span(ptr);
         }
-        return "com.uzaaft.BobrWhisper";
+        return "com.uzaaft.Whispy";
     }
 
     pub fn getLlmModelPath(self: RuntimeConfig) []const u8 {
         if (self.llm_model_path) |ptr| {
             return std.mem.span(ptr);
         }
-        return "~/.bobrwhisper/models/llama-3.2-1b-q4.gguf";
+        return "~/.whispy/models/llama-3.2-1b-q4.gguf";
     }
 
     pub fn getVadModelPath(self: RuntimeConfig) ?[]const u8 {

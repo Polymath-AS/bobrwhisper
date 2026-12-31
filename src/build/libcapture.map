@@ -1,6 +1,6 @@
-LIBBOBRWHISPER_CAPTURE_0.1 {
+LIBWHISPY_CAPTURE_0.1 {
     global:
-        bobrwhisper_capture_*;
+        whispy_capture_*;
     local:
         *;
 };

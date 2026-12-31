@@ -1,4 +1,5 @@
 const std = @import("std");
+const AppleSdk = @import("AppleSdk.zig");
 const AsrBuild = @import("AsrBuild.zig");
 const CombineArchivesStep = @import("CombineArchivesStep.zig");
 const SharedDeps = @import("SharedDeps.zig");
@@ -10,7 +11,7 @@ pub const LibWhisper = @This();
 /// ABI, so sharing the name would make the two unco-installable. The C API keeps
 /// the `libwhisper_` symbol prefix, which does not collide with whisper.cpp's
 /// `whisper_`.
-pub const lib_name = "bobrwhisper";
+pub const lib_name = "whispy";
 
 shared: *std.Build.Step.Compile,
 static: *std.Build.Step.Compile,
@@ -82,7 +83,7 @@ pub fn addCExample(
     deps: *const SharedDeps,
     source: []const u8,
     name: []const u8,
-) *std.Build.Step.Compile {
+) !*std.Build.Step.Compile {
     const exe = b.addExecutable(.{
         .name = name,
         .root_module = b.createModule(.{
@@ -93,7 +94,7 @@ pub fn addCExample(
     });
     exe.root_module.addCSourceFiles(.{ .files = &.{source} });
     exe.root_module.addIncludePath(b.path("include"));
-    self.linkInstalledArchive(exe, deps);
+    try self.linkInstalledArchive(b, exe, deps);
     return exe;
 }
 
@@ -108,7 +109,7 @@ pub fn addZigExample(
     deps: *const SharedDeps,
     source: []const u8,
     name: []const u8,
-) *std.Build.Step.Compile {
+) !*std.Build.Step.Compile {
     const header = b.addTranslateC(.{
         .root_source_file = b.path("include/libwhisper.h"),
         .target = deps.target,
@@ -125,7 +126,7 @@ pub fn addZigExample(
         }),
     });
     exe.root_module.addImport("libwhisper", header.createModule());
-    self.linkInstalledArchive(exe, deps);
+    try self.linkInstalledArchive(b, exe, deps);
     return exe;
 }
 
@@ -133,21 +134,25 @@ pub fn addZigExample(
 /// exercises exactly the file consumers are given.
 fn linkInstalledArchive(
     self: *const LibWhisper,
+    b: *std.Build,
     exe: *std.Build.Step.Compile,
     deps: *const SharedDeps,
-) void {
+) !void {
     // The step dependency has to be explicit: an object file added to a module
     // does not order the exe after the Run step that produces it, so a cold
     // cache would link a missing file.
     exe.root_module.addObjectFile(self.static_output);
     self.static_output.addStepDependencies(&exe.step);
-    exe.root_module.linkSystemLibrary("c++", .{});
     if (deps.target.result.os.tag.isDarwin()) {
+        try AppleSdk.addPaths(b, exe);
+        try AppleSdk.linkCxxRuntime(b, exe);
         exe.root_module.linkFramework("Foundation", .{});
         exe.root_module.linkFramework("CoreFoundation", .{});
         exe.root_module.linkFramework("Accelerate", .{});
         exe.root_module.linkFramework("Metal", .{});
         exe.root_module.linkFramework("MetalKit", .{});
+    } else {
+        exe.root_module.linkSystemLibrary("c++", .{});
     }
 }
 

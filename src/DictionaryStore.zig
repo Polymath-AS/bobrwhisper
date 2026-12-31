@@ -16,7 +16,7 @@
 //!
 //!     # comments and blank lines are ignored
 //!     * Sourcegraph
-//!     * BobrWhisper
+//!     * Whispy
 //!     Polymath
 //!     ExampleProduct
 //!     Baseten

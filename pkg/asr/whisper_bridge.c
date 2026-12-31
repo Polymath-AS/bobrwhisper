@@ -10,36 +10,36 @@ typedef struct {
     int32_t identifier;
     float probability;
     float log_probability;
-} bobrwhisper_token_s;
+} whispy_token_s;
 
-static void bobrwhisper_whisper_null_log_callback(enum ggml_log_level level, const char * text, void * user_data) {
+static void whispy_whisper_null_log_callback(enum ggml_log_level level, const char * text, void * user_data) {
     (void) level;
     (void) text;
     (void) user_data;
 }
 
-void bobrwhisper_whisper_disable_logging(void) {
-    whisper_log_set(bobrwhisper_whisper_null_log_callback, NULL);
+void whispy_whisper_disable_logging(void) {
+    whisper_log_set(whispy_whisper_null_log_callback, NULL);
 }
 
-struct whisper_context * bobrwhisper_whisper_init(const char * model_path, bool use_gpu) {
+struct whisper_context * whispy_whisper_init(const char * model_path, bool use_gpu) {
     struct whisper_context_params params = whisper_context_default_params();
     params.use_gpu = use_gpu;
     return whisper_init_from_file_with_params(model_path, params);
 }
 
-void bobrwhisper_whisper_free(struct whisper_context * ctx) {
+void whispy_whisper_free(struct whisper_context * ctx) {
     whisper_free(ctx);
 }
 
 // Polled by ggml between compute steps. The flag is written by another thread,
 // hence volatile: the value must be re-read on every call.
-static bool bobrwhisper_whisper_abort_callback(void * user_data) {
+static bool whispy_whisper_abort_callback(void * user_data) {
     const volatile bool * abort_flag = (const volatile bool *) user_data;
     return abort_flag != NULL && *abort_flag;
 }
 
-int bobrwhisper_whisper_transcribe(
+int whispy_whisper_transcribe(
     struct whisper_context * ctx,
     const float * samples,
     int32_t sample_count,
@@ -95,48 +95,48 @@ int bobrwhisper_whisper_transcribe(
     // Optional cooperative cancellation. The pointer must outlive this call,
     // which it does: callers keep the flag alongside the context.
     if (abort_flag != NULL) {
-        params.abort_callback = bobrwhisper_whisper_abort_callback;
+        params.abort_callback = whispy_whisper_abort_callback;
         params.abort_callback_user_data = (void *) (uintptr_t) abort_flag;
     }
 
     return whisper_full(ctx, params, samples, sample_count);
 }
 
-int32_t bobrwhisper_whisper_segment_count(struct whisper_context * ctx) {
+int32_t whispy_whisper_segment_count(struct whisper_context * ctx) {
     return whisper_full_n_segments(ctx);
 }
 
-const char * bobrwhisper_whisper_segment_text(struct whisper_context * ctx, int32_t segment_index) {
+const char * whispy_whisper_segment_text(struct whisper_context * ctx, int32_t segment_index) {
     return whisper_full_get_segment_text(ctx, segment_index);
 }
 
 // Segment bounds, in whisper.cpp's native centiseconds. Meaningful only when
 // the transcribe call above ran with timestamps enabled; otherwise they degrade
 // to the boundaries of the 30-second decode window.
-int64_t bobrwhisper_whisper_segment_start_cs(struct whisper_context * ctx, int32_t segment_index) {
+int64_t whispy_whisper_segment_start_cs(struct whisper_context * ctx, int32_t segment_index) {
     return whisper_full_get_segment_t0(ctx, segment_index);
 }
 
-int64_t bobrwhisper_whisper_segment_end_cs(struct whisper_context * ctx, int32_t segment_index) {
+int64_t whispy_whisper_segment_end_cs(struct whisper_context * ctx, int32_t segment_index) {
     return whisper_full_get_segment_t1(ctx, segment_index);
 }
 
 // The probability the decoder assigned to "this segment is not speech". Filled
 // for every decoded segment regardless of params.no_timestamps, which is what
 // makes it usable as silence evidence on the cheap path.
-float bobrwhisper_whisper_segment_no_speech_probability(struct whisper_context * ctx, int32_t segment_index) {
+float whispy_whisper_segment_no_speech_probability(struct whisper_context * ctx, int32_t segment_index) {
     return whisper_full_get_segment_no_speech_prob(ctx, segment_index);
 }
 
-int32_t bobrwhisper_whisper_segment_token_count(struct whisper_context * ctx, int32_t segment_index) {
+int32_t whispy_whisper_segment_token_count(struct whisper_context * ctx, int32_t segment_index) {
     return whisper_full_n_tokens(ctx, segment_index);
 }
 
-void bobrwhisper_whisper_segment_token(
+void whispy_whisper_segment_token(
     struct whisper_context * ctx,
     int32_t segment_index,
     int32_t token_index,
-    bobrwhisper_token_s * out
+    whispy_token_s * out
 ) {
     const struct whisper_token_data data = whisper_full_get_token_data(ctx, segment_index, token_index);
     out->identifier = data.id;
@@ -148,13 +148,13 @@ void bobrwhisper_whisper_segment_token(
 // timestamp markers. whisper.cpp strips them from segment text but not from
 // token data, so probability aggregates have to skip them or they average in
 // the decoder's own bookkeeping.
-int32_t bobrwhisper_whisper_special_token_floor(struct whisper_context * ctx) {
+int32_t whispy_whisper_special_token_floor(struct whisper_context * ctx) {
     return whisper_token_eot(ctx);
 }
 
 // Static string owned by whisper.cpp, valid for the process lifetime. NULL when
 // no language was resolved.
-const char * bobrwhisper_whisper_detected_language(struct whisper_context * ctx) {
+const char * whispy_whisper_detected_language(struct whisper_context * ctx) {
     const int lang_id = whisper_full_lang_id(ctx);
     if (lang_id < 0) {
         return NULL;

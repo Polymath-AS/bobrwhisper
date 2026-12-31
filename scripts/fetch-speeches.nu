@@ -9,7 +9,7 @@
 #
 # Then, for example:
 #   zig build bench-libwhisper -Doptimize=ReleaseFast -- \
-#     ~/.bobrwhisper/models/ggml-tiny.bin corpus/speeches/<file>.wav
+#     ~/.whispy/models/ggml-tiny.bin corpus/speeches/<file>.wav
 #
 # LibriVox is the only source here, and deliberately so: every LibriVox
 # recording is public domain worldwide, so there is nothing to attribute and

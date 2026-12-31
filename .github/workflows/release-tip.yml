@@ -19,7 +19,7 @@ jobs:
       ZIG_LOCAL_CACHE_DIR: /Users/runner/zig/local-cache
       ZIG_GLOBAL_CACHE_DIR: /Users/runner/zig/global-cache
       XCODE_DERIVED_DATA_PATH: build/DerivedData
-      VAD_CACHE_DIR: /Users/runner/.cache/bobrwhisper
+      VAD_CACHE_DIR: /Users/runner/.cache/whispy
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -40,14 +40,14 @@ jobs:
           path: |
             build/DerivedData
             /Users/runner/Library/Developer/Xcode/DerivedData/CompilationCache.noindex
-          key: ${{ runner.os }}-xcode-${{ hashFiles('macos/BobrWhisper.xcodeproj/project.pbxproj', 'macos/BobrWhisper/**/*.swift', 'macos/BobrWhisper/**/*.plist') }}
+          key: ${{ runner.os }}-xcode-${{ hashFiles('macos/Whispy.xcodeproj/project.pbxproj', 'macos/Whispy/**/*.swift', 'macos/Whispy/**/*.plist') }}
           restore-keys: |
             ${{ runner.os }}-xcode-
 
       - name: Cache VAD Model
         uses: actions/cache@v4
         with:
-          path: /Users/runner/.cache/bobrwhisper
+          path: /Users/runner/.cache/whispy
           key: ${{ runner.os }}-vad-v6.2.0
 
       - name: Install Nix
@@ -78,8 +78,8 @@ jobs:
       - name: Build macOS App (without Nix)
         run: |
           xcodebuild \
-            -project macos/BobrWhisper.xcodeproj \
-            -scheme BobrWhisper \
+            -project macos/Whispy.xcodeproj \
+            -scheme Whispy \
             -configuration Release \
             -derivedDataPath "$XCODE_DERIVED_DATA_PATH" \
             COMPILATION_CACHE_CAS_PATH=/Users/runner/Library/Developer/Xcode/DerivedData/CompilationCache.noindex \
@@ -89,7 +89,7 @@ jobs:
 
       - name: Package App
         run: |
-          app_path="build/DerivedData/Build/Products/Release/BobrWhisper.app"
+          app_path="build/DerivedData/Build/Products/Release/Whispy.app"
           package_dir="build/package"
 
           if [ ! -d "$app_path" ]; then
@@ -99,15 +99,15 @@ jobs:
 
           rm -rf "$package_dir"
           mkdir -p "$package_dir"
-          cp -R "$app_path" "$package_dir/BobrWhisper.app"
+          cp -R "$app_path" "$package_dir/Whispy.app"
 
           cd "$package_dir"
 
           nix --extra-experimental-features 'nix-command flakes' \
-            shell nixpkgs#zip -c zip -q -9 -r bobrwhisper-macos-arm64.zip BobrWhisper.app
+            shell nixpkgs#zip -c zip -q -9 -r whispy-macos-arm64.zip Whispy.app
 
-          if ! unzip -Z1 bobrwhisper-macos-arm64.zip | grep -q "^BobrWhisper.app/$"; then
-            echo "Release archive is missing BobrWhisper.app at archive root"
+          if ! unzip -Z1 whispy-macos-arm64.zip | grep -q "^Whispy.app/$"; then
+            echo "Release archive is missing Whispy.app at archive root"
             exit 1
           fi
 
@@ -122,9 +122,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: tip
-          name: BobrWhisper Tip
+          name: Whispy Tip
           prerelease: true
           target_commitish: ${{ github.sha }}
-          files: build/package/bobrwhisper-macos-arm64.zip
+          files: build/package/whispy-macos-arm64.zip
           fail_on_unmatched_files: true
           overwrite_files: true

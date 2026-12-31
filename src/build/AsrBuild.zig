@@ -30,7 +30,7 @@ pub fn addWhisperBridge(
 
 /// Module-level variant, needed for `b.addModule` exports: a public module has
 /// no Compile step of its own, but must still carry the bridge or every
-/// consumer hits undefined `bobrwhisper_whisper_*` symbols.
+/// consumer hits undefined `whispy_whisper_*` symbols.
 pub fn addWhisperBridgeToModule(
     b: *std.Build,
     module: *std.Build.Module,

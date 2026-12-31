@@ -1,5 +1,5 @@
-#ifndef BOBRWHISPER_APPLE_SDK_MATH_H
-#define BOBRWHISPER_APPLE_SDK_MATH_H
+#ifndef WHISPY_APPLE_SDK_MATH_H
+#define WHISPY_APPLE_SDK_MATH_H
 
 // Continue header lookup after this compatibility directory so the selected
 // Xcode SDK still supplies the real math declarations.

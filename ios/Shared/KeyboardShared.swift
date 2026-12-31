@@ -1,7 +1,7 @@
 import Foundation
 
 enum KeyboardSharedState {
-    static let appGroupID = "group.com.bobrwhisper.shared"
+    static let appGroupID = "group.com.whispy.shared"
 
     private static let transcriptKey = "keyboard.transcript"
     private static let statusKey = "keyboard.status"

@@ -3,7 +3,7 @@ const AppleSdk = @import("AppleSdk.zig");
 
 pub const LibCapture = @This();
 
-pub const lib_name = "bobrwhisper-capture";
+pub const lib_name = "whispy-capture";
 
 shared: *std.Build.Step.Compile,
 static: *std.Build.Step.Compile,
@@ -81,7 +81,7 @@ fn pkgConfig(b: *std.Build, os_tag: std.Target.Os.Tag) std.Build.LazyPath {
         \\URL: https://github.com/polymath-as/bobrwhisper
         \\Description: Microphone capture for local speech recognition
         \\Version: 0.1.0
-        \\Requires: bobrwhisper-audio
+        \\Requires: whispy-audio
         \\Cflags: -I${{includedir}}
         \\Libs: -L${{libdir}} -l{s}
         \\Libs.private: {s}
@@ -96,8 +96,8 @@ pub fn install(self: *const LibCapture, b: *std.Build, step: *std.Build.Step) vo
         "lib" ++ lib_name ++ ".a",
     ).step);
     step.dependOn(&b.addInstallHeaderFile(
-        b.path("include/bobrwhisper/capture.h"),
-        "bobrwhisper/capture.h",
+        b.path("include/whispy/capture.h"),
+        "whispy/capture.h",
     ).step);
     step.dependOn(&b.addInstallFileWithDir(
         self.pkg_config,
@@ -113,7 +113,7 @@ pub fn addCExample(
     optimize: std.builtin.OptimizeMode,
     source: []const u8,
     name: []const u8,
-) *std.Build.Step.Compile {
+) !*std.Build.Step.Compile {
     const exe = b.addExecutable(.{
         .name = name,
         .root_module = b.createModule(.{
@@ -125,5 +125,8 @@ pub fn addCExample(
     exe.root_module.addCSourceFiles(.{ .files = &.{source} });
     exe.root_module.addIncludePath(b.path("include"));
     exe.root_module.linkLibrary(self.static);
+    if (target.result.os.tag.isDarwin()) {
+        try AppleSdk.addPaths(b, exe);
+    }
     return exe;
 }

@@ -196,7 +196,7 @@ pub fn run(allocator: std.mem.Allocator, raw_args: []const []const u8) !void {
             std.debug.print("tune: HOME unset; pass --snippets <dir>\n", .{});
             return error.MissingHome;
         };
-        dir_storage = try std.fmt.allocPrint(allocator, "{s}/.bobrwhisper/snippets", .{home});
+        dir_storage = try std.fmt.allocPrint(allocator, "{s}/.whispy/snippets", .{home});
         break :blk dir_storage.?;
     };
 
@@ -249,7 +249,7 @@ pub fn run(allocator: std.mem.Allocator, raw_args: []const []const u8) !void {
     const vad_path = cli.getVadModelPath(allocator);
     defer if (vad_path) |p| allocator.free(p);
     if (vad_path == null) {
-        std.debug.print("tune: WARNING - VAD model not found at ~/.bobrwhisper/models/silero-v6.2.0.bin; VAD presets will be ignored\n\n", .{});
+        std.debug.print("tune: WARNING - VAD model not found at ~/.whispy/models/silero-v6.2.0.bin; VAD presets will be ignored\n\n", .{});
     }
 
     // Load model once; mutate VAD fields per call.
@@ -667,7 +667,7 @@ fn wordEditDistance(allocator: std.mem.Allocator, a: []const []const u8, b: []co
 
 fn printUsage() void {
     const usage =
-        \\Usage: bobrwhisper-cli tune [options]
+        \\Usage: whispy-cli tune [options]
         \\
         \\Runs labeled snippets recorded with `snippet` against the Zig core
         \\under several VAD presets and reports WER vs. the ground truth.
@@ -675,7 +675,7 @@ fn printUsage() void {
         \\Does NOT modify any files; results are printed to stdout.
         \\
         \\Options:
-        \\  --snippets <dir>    Snippet directory (default: ~/.bobrwhisper/snippets)
+        \\  --snippets <dir>    Snippet directory (default: ~/.whispy/snippets)
         \\  --model <name>      Whisper model (default: small)
         \\  --preset <name>     Run a single preset (default: all)
         \\  --gain <mode>       Pre-amplify audio: none (default), auto (peak to 0.95), or a number

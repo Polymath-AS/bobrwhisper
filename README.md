@@ -1,4 +1,4 @@
-# BobrWhisper
+# Whispy
 
 100% local, privacy-first voice-to-text. A subscription-free alternative to SuperWhisper and Wispr Flow.
 
@@ -20,7 +20,7 @@
 └─────────────────┬───────────────────────┘
                   │ C ABI / FFI
 ┌─────────────────▼───────────────────────┐
-│         Zig Core (libbobrwhisper)       │
+│         Zig Core (libwhispy-core)       │
 │  ┌─────────┐ ┌─────────┐ ┌───────────┐  │
 │  │ Audio   │ │ Whisper │ │ llama.cpp │  │
 │  │ Capture │→│  STT    │→│ Formatter │  │
@@ -31,23 +31,23 @@
 ## Requirements
 
 - macOS 15+ (Apple Silicon recommended)
-- Zig 0.15.0+
+- Zig 0.16.0 (or `nix develop`)
 - Xcode 15+
 
 ## Quick Start
 
 ```bash
 # Clone
-git clone https://github.com/uzaaft/bobrwhisper
-cd bobrwhisper
+git clone https://github.com/polymath-as/bobrwhisper whispy
+cd whispy
 
 # Build Zig library + CLI
 zig build
 
 # Test CLI
-./zig-out/bin/bobrwhisper-cli help
-./zig-out/bin/bobrwhisper-cli models      # Show model download URLs
-./zig-out/bin/bobrwhisper-cli languages   # Show supported languages
+./zig-out/bin/whispy-cli help
+./zig-out/bin/whispy-cli models      # Show model download URLs
+./zig-out/bin/whispy-cli languages   # Show supported languages
 ```
 
 ## Libraries
@@ -55,14 +55,14 @@ zig build
 Three concerns, three libraries, all first-party code under `src/` — the app is a
 consumer of them too, so they live next to everything else that builds them
 rather than in a separate tree. Each has a C ABI root at `src/lib_*.zig` and a
-header under `include/bobrwhisper/`, following ghostty's `src/lib_vt.zig` and
-`include/ghostty/vt.h`.
+header under `include/whispy/`, following Ghostty's `ghostty/src/lib_vt.zig` and
+`ghostty/include/ghostty/vt.h` layout.
 
 | library | what it is | dependencies |
 |---|---|---|
-| `libbobrwhisper-audio` | WAV decode, resample, downmix, level, VAD, chunking | none |
-| `libbobrwhisper-capture` | microphone capture (CoreAudio, ALSA) | audio |
-| `libbobrwhisper` | Whisper transcription (see below) | whisper.cpp + ggml |
+| `libwhispy-audio` | WAV decode, resample, downmix, level, VAD, chunking | none |
+| `libwhispy-capture` | microphone capture (CoreAudio, ALSA) | audio |
+| `libwhispy` | Whisper transcription (see below) | whisper.cpp + ggml |
 
 The graph is shallow on purpose. **audio** depends on nothing, which makes it the
 easiest thing to work on: `zig build test-audio` needs no model, no microphone
@@ -77,12 +77,12 @@ zig build test-audio    # or test-capture, or test-libwhisper
 ```
 
 Capture is polled rather than callback-driven: a backend fills a fixed-size ring
-and you drain it with `bobrwhisper_capture_read` when convenient. A callback
+and you drain it with `whispy_capture_read` when convenient. A callback
 would run on the audio thread, where an embedder that blocks or allocates causes
 dropouts, and across a C ABI there is no way to stop one. Falling behind costs
-the oldest audio, reported by `bobrwhisper_capture_dropped_samples`, rather than
+the oldest audio, reported by `whispy_capture_dropped_samples`, rather than
 glitching the recording. Hosts without a backend — Windows for now — link and
-load, and report `UNSUPPORTED_PLATFORM`; check `bobrwhisper_capture_is_supported`
+load, and report `UNSUPPORTED_PLATFORM`; check `whispy_capture_is_supported`
 up front.
 
 ## libwhisper
@@ -101,7 +101,7 @@ zig build test-libwhisper
 
 # Benchmark the public C ABI with a 16 kHz WAV file.
 zig build bench-libwhisper -Doptimize=ReleaseFast -- \
-  ~/.bobrwhisper/models/ggml-tiny.bin sample.wav
+  ~/.whispy/models/ggml-tiny.bin sample.wav
 
 # Reproducible Nix package (Debug and ReleaseSafe variants are also exposed).
 nix build .#libwhisper
@@ -109,17 +109,17 @@ nix build .#libwhisper
 
 Installed outputs:
 
-- `lib/libbobrwhisper.{so,dylib}` and `lib/libbobrwhisper.a`
+- `lib/libwhispy.{so,dylib}` and `lib/libwhispy.a`
 - `include/libwhisper.h`
-- `share/pkgconfig/bobrwhisper.pc`
+- `share/pkgconfig/whispy.pc`
 
 The shared library needs nothing beyond libc and libm — Zig links libc++ into it
 statically. Linking the **static** archive additionally requires libc++
-(`pkg-config --static --libs bobrwhisper` reports `-lc++`); libstdc++ cannot
+(`pkg-config --static --libs whispy` reports `-lc++`); libstdc++ cannot
 substitute, because the archive references `std::__1::` symbols from libc++'s
 inline namespace.
 
-The file is named `libbobrwhisper` because whisper.cpp installs its own
+The file is named `libwhispy` because whisper.cpp installs its own
 `libwhisper.so` with SONAME `libwhisper.so.0` and an unrelated ABI, so sharing
 the name would make the two unco-installable. The API keeps the `libwhisper_`
 prefix, which does not collide with whisper.cpp's `whisper_`.
@@ -214,13 +214,13 @@ zon2nix --16 --nix=build.zig.zon.nix build.zig.zon
 Because the Nix pins are derived rather than restated, they cannot drift from
 `build.zig.zon`.
 
-As a Zig package dependency, import the `bobrwhisper` module; it carries the
+As a Zig package dependency, import the `whispy` module; it carries the
 whisper.cpp bridge and its link dependencies, so no extra artifact wiring is
 needed:
 
 ```zig
-const bobrwhisper = b.dependency("bobrwhisper", .{ .target = target, .optimize = optimize });
-exe.root_module.addImport("bobrwhisper", bobrwhisper.module("bobrwhisper"));
+const whispy = b.dependency("whispy", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("whispy", whispy.module("whispy"));
 ```
 
 ## Code Signing Builds
@@ -248,11 +248,11 @@ If `-Dxcode-sign=true` is set without `-Dapple-team-id`, the build fails fast wi
 
 ### Whisper Models
 
-Download a Whisper model to `~/.bobrwhisper/models/`:
+Download a Whisper model to `~/.whispy/models/`:
 
 ```bash
-mkdir -p ~/.bobrwhisper/models
-cd ~/.bobrwhisper/models
+mkdir -p ~/.whispy/models
+cd ~/.whispy/models
 
 # Tiny (75 MB) - fastest, lower accuracy
 curl -LO https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin
@@ -266,21 +266,21 @@ curl -LO https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3
 
 ### LLM for Formatting (Optional)
 
-Download a GGUF model to `~/.bobrwhisper/models/`:
+Download a GGUF model to `~/.whispy/models/`:
 
 ```bash
 # Llama 3.2 1B (700 MB) - recommended
-curl -L -o ~/.bobrwhisper/models/llama-3.2-1b-q4_k_m.gguf \
+curl -L -o ~/.whispy/models/llama-3.2-1b-q4_k_m.gguf \
   https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf
 
 # Or Qwen 2.5 0.5B (400 MB) - faster, smaller
-curl -L -o ~/.bobrwhisper/models/qwen2.5-0.5b-q4_k_m.gguf \
+curl -L -o ~/.whispy/models/qwen2.5-0.5b-q4_k_m.gguf \
   https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
 ```
 
 ## Usage
 
-1. Launch BobrWhisper (menubar app)
+1. Launch Whispy (menubar app)
 2. Hold **Fn** key and speak
 3. Release to transcribe
 4. Text is auto-pasted to active app
@@ -294,7 +294,7 @@ curl -L -o ~/.bobrwhisper/models/qwen2.5-0.5b-q4_k_m.gguf \
 
 ## Comparison
 
-| Feature | SuperWhisper | Wispr Flow | BobrWhisper |
+| Feature | SuperWhisper | Wispr Flow | Whispy |
 |---------|-------------|------------|-------------|
 | Price | $249 lifetime | $15/mo | **Free** |
 | Open Source | ❌ | ❌ | ✅ |
@@ -305,22 +305,24 @@ curl -L -o ~/.bobrwhisper/models/qwen2.5-0.5b-q4_k_m.gguf \
 ## Project Structure
 
 ```
-bobrwhisper/
+whispy/
 ├── build.zig           # Zig build configuration
 ├── build.zig.zon       # Dependencies
 ├── include/
-│   ├── bobrwhisper.h   # C API header
+│   ├── whispy.h   # C API header
 │   └── module.modulemap
 ├── src/
 │   ├── main.zig        # C API exports
 │   ├── c_api.zig       # C type definitions
 │   ├── App.zig         # Main application
-│   ├── Transcriber.zig # Whisper integration
 │   ├── audio/
 │   │   └── AudioCapture.zig
 │   └── build/           # Build helpers (whisper.cpp, llama.cpp)
+├── pkg/
+│   └── asr/
+│       └── WhisperCppAdapter.zig # Whisper.cpp integration
 └── macos/
-    └── BobrWhisper/
+    └── Whispy/
         ├── App.swift
         ├── AppDelegate.swift
         ├── AppState.swift

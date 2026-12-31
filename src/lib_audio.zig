@@ -33,7 +33,7 @@ const Error = enum(c_int) {
 };
 
 /// An owned buffer of mono f32 samples. Release with
-/// `bobrwhisper_audio_buffer_free`; `ptr == NULL` means empty and needs no
+/// `whispy_audio_buffer_free`; `ptr == NULL` means empty and needs no
 /// release.
 const Buffer = extern struct {
     ptr: ?[*]f32,
@@ -84,15 +84,15 @@ const Prepared = extern struct {
     threshold: f32,
 };
 
-pub export fn bobrwhisper_audio_version() [*:0]const u8 {
+pub export fn whispy_audio_version() [*:0]const u8 {
     return version;
 }
 
-pub export fn bobrwhisper_audio_asr_sample_rate() u32 {
+pub export fn whispy_audio_asr_sample_rate() u32 {
     return audio.asr_sample_rate;
 }
 
-pub export fn bobrwhisper_audio_error_string(err: Error) [*:0]const u8 {
+pub export fn whispy_audio_error_string(err: Error) [*:0]const u8 {
     return switch (err) {
         .success => "success",
         .invalid_argument => "invalid argument",
@@ -106,14 +106,14 @@ pub export fn bobrwhisper_audio_error_string(err: Error) [*:0]const u8 {
     };
 }
 
-pub export fn bobrwhisper_audio_buffer_free(buffer: Buffer) void {
+pub export fn whispy_audio_buffer_free(buffer: Buffer) void {
     const ptr = buffer.ptr orelse return;
     allocator.free(ptr[0..buffer.len]);
 }
 
 /// Decode a RIFF/WAVE file to mono f32. `target_rate` of 0 keeps the file's own
 /// rate. `out_info` is optional and describes the file as stored.
-pub export fn bobrwhisper_audio_decode_wav(
+pub export fn whispy_audio_decode_wav(
     bytes: ?[*]const u8,
     len: usize,
     target_rate: u32,
@@ -142,7 +142,7 @@ pub export fn bobrwhisper_audio_decode_wav(
 }
 
 /// Downmix interleaved channels and resample to the ASR rate in one step.
-pub export fn bobrwhisper_audio_to_asr_format(
+pub export fn whispy_audio_to_asr_format(
     interleaved: ?[*]const f32,
     len: usize,
     channels: u16,
@@ -160,7 +160,7 @@ pub export fn bobrwhisper_audio_to_asr_format(
     return .success;
 }
 
-pub export fn bobrwhisper_audio_resample(
+pub export fn whispy_audio_resample(
     samples: ?[*]const f32,
     len: usize,
     from_rate: f64,
@@ -178,14 +178,14 @@ pub export fn bobrwhisper_audio_resample(
     return .success;
 }
 
-pub export fn bobrwhisper_audio_measure(samples: ?[*]const f32, len: usize) Level {
+pub export fn whispy_audio_measure(samples: ?[*]const f32, len: usize) Level {
     const input = samples orelse return .{ .peak = 0, .rms = 0 };
     const measured = audio.measureLevel(input[0..len]);
     return .{ .peak = measured.peak, .rms = measured.rms };
 }
 
 /// In-place. Returns the gain applied; 1.0 means the buffer was left alone.
-pub export fn bobrwhisper_audio_peak_normalize(
+pub export fn whispy_audio_peak_normalize(
     samples: ?[*]f32,
     len: usize,
     target_peak: f32,
@@ -195,7 +195,7 @@ pub export fn bobrwhisper_audio_peak_normalize(
     return audio.peakNormalize(input[0..len], target_peak);
 }
 
-pub export fn bobrwhisper_audio_detect_voice(
+pub export fn whispy_audio_detect_voice(
     samples: ?[*]const f32,
     len: usize,
     threshold: f32,
@@ -204,12 +204,12 @@ pub export fn bobrwhisper_audio_detect_voice(
     return audio.detectVoiceActivity(input[0..len], threshold);
 }
 
-pub export fn bobrwhisper_audio_noise_floor(samples: ?[*]const f32, len: usize) f32 {
+pub export fn whispy_audio_noise_floor(samples: ?[*]const f32, len: usize) f32 {
     const input = samples orelse return 0;
     return audio.computeNoiseFloor(input[0..len]);
 }
 
-pub export fn bobrwhisper_audio_trim_silence(
+pub export fn whispy_audio_trim_silence(
     samples: ?[*]const f32,
     len: usize,
     threshold: f32,
@@ -219,7 +219,7 @@ pub export fn bobrwhisper_audio_trim_silence(
     return .{ .start = bounds.start, .end = bounds.end };
 }
 
-pub export fn bobrwhisper_audio_prepare_options_init(options: ?*PrepareOptions) void {
+pub export fn whispy_audio_prepare_options_init(options: ?*PrepareOptions) void {
     const out = options orelse return;
     const defaults: audio.PrepareOptions = .{};
     out.* = .{
@@ -233,7 +233,7 @@ pub export fn bobrwhisper_audio_prepare_options_init(options: ?*PrepareOptions) 
 
 /// Normalize, measure the noise floor, and locate the speech, modifying
 /// `samples` in place. Pass NULL options for the defaults.
-pub export fn bobrwhisper_audio_prepare_for_asr(
+pub export fn whispy_audio_prepare_for_asr(
     samples: ?[*]f32,
     len: usize,
     options: ?*const PrepareOptions,
@@ -265,7 +265,7 @@ pub export fn bobrwhisper_audio_prepare_for_asr(
     return .success;
 }
 
-pub export fn bobrwhisper_audio_chunker_create(
+pub export fn whispy_audio_chunker_create(
     chunk_len: usize,
     overlap_len: usize,
     out_chunker: ?*?*audio.Chunker,
@@ -283,13 +283,13 @@ pub export fn bobrwhisper_audio_chunker_create(
     return .success;
 }
 
-pub export fn bobrwhisper_audio_chunker_destroy(chunker: ?*audio.Chunker) void {
+pub export fn whispy_audio_chunker_destroy(chunker: ?*audio.Chunker) void {
     const handle = chunker orelse return;
     handle.deinit();
     allocator.destroy(handle);
 }
 
-pub export fn bobrwhisper_audio_chunker_push(
+pub export fn whispy_audio_chunker_push(
     chunker: ?*audio.Chunker,
     samples: ?[*]const f32,
     len: usize,
@@ -302,7 +302,7 @@ pub export fn bobrwhisper_audio_chunker_push(
 
 /// Borrow the next chunk. Returns false when one is not complete yet. The
 /// samples stay valid until the next push or reset.
-pub export fn bobrwhisper_audio_chunker_next(
+pub export fn whispy_audio_chunker_next(
     chunker: ?*audio.Chunker,
     out_samples: ?*[*]const f32,
     out_len: ?*usize,
@@ -316,7 +316,7 @@ pub export fn bobrwhisper_audio_chunker_next(
 
 /// Samples that do not fill a chunk, for end of stream. Borrowed, same lifetime
 /// rules as `chunker_next`.
-pub export fn bobrwhisper_audio_chunker_flush(
+pub export fn whispy_audio_chunker_flush(
     chunker: ?*audio.Chunker,
     out_samples: ?*[*]const f32,
     out_len: ?*usize,
@@ -328,12 +328,12 @@ pub export fn bobrwhisper_audio_chunker_flush(
     return rest.len;
 }
 
-pub export fn bobrwhisper_audio_chunker_ready(chunker: ?*audio.Chunker) usize {
+pub export fn whispy_audio_chunker_ready(chunker: ?*audio.Chunker) usize {
     const handle = chunker orelse return 0;
     return handle.ready();
 }
 
-pub export fn bobrwhisper_audio_chunker_reset(chunker: ?*audio.Chunker) void {
+pub export fn whispy_audio_chunker_reset(chunker: ?*audio.Chunker) void {
     const handle = chunker orelse return;
     handle.reset();
 }
@@ -353,11 +353,11 @@ test "error_string never faults on an unrecognized code" {
     const bogus: Error = @enumFromInt(4242);
     try std.testing.expectEqualStrings(
         "unrecognized error code",
-        std.mem.span(bobrwhisper_audio_error_string(bogus)),
+        std.mem.span(whispy_audio_error_string(bogus)),
     );
     try std.testing.expectEqualStrings(
         "not a RIFF/WAVE file",
-        std.mem.span(bobrwhisper_audio_error_string(.not_riff_wave)),
+        std.mem.span(whispy_audio_error_string(.not_riff_wave)),
     );
 }
 
@@ -365,21 +365,21 @@ test "null arguments are rejected rather than dereferenced" {
     var buffer: Buffer = .{ .ptr = @ptrFromInt(0xdeadbee0), .len = 99 };
     try std.testing.expectEqual(
         Error.invalid_argument,
-        bobrwhisper_audio_decode_wav(null, 0, 0, &buffer, null),
+        whispy_audio_decode_wav(null, 0, 0, &buffer, null),
     );
     try std.testing.expect(buffer.ptr == null);
     try std.testing.expectEqual(@as(usize, 0), buffer.len);
 
     try std.testing.expectEqual(
         Error.invalid_argument,
-        bobrwhisper_audio_decode_wav(null, 0, 0, null, null),
+        whispy_audio_decode_wav(null, 0, 0, null, null),
     );
-    try std.testing.expectEqual(@as(f32, 1.0), bobrwhisper_audio_peak_normalize(null, 0, 0.95));
-    try std.testing.expect(!bobrwhisper_audio_detect_voice(null, 0, 0.01));
-    try std.testing.expectEqual(@as(f32, 0), bobrwhisper_audio_noise_floor(null, 0));
-    bobrwhisper_audio_buffer_free(.empty);
-    bobrwhisper_audio_chunker_destroy(null);
-    bobrwhisper_audio_prepare_options_init(null);
+    try std.testing.expectEqual(@as(f32, 1.0), whispy_audio_peak_normalize(null, 0, 0.95));
+    try std.testing.expect(!whispy_audio_detect_voice(null, 0, 0.01));
+    try std.testing.expectEqual(@as(f32, 0), whispy_audio_noise_floor(null, 0));
+    whispy_audio_buffer_free(.empty);
+    whispy_audio_chunker_destroy(null);
+    whispy_audio_prepare_options_init(null);
 }
 
 test "an empty result is reported as a null pointer, not a dangling one" {
@@ -388,11 +388,11 @@ test "an empty result is reported as a null pointer, not a dangling one" {
     // non-null zero-length pointer.
     try std.testing.expectEqual(
         Error.success,
-        bobrwhisper_audio_resample(&[_]f32{}, 0, 48000, 16000, &buffer),
+        whispy_audio_resample(&[_]f32{}, 0, 48000, 16000, &buffer),
     );
     try std.testing.expect(buffer.ptr == null);
     try std.testing.expectEqual(@as(usize, 0), buffer.len);
-    bobrwhisper_audio_buffer_free(buffer);
+    whispy_audio_buffer_free(buffer);
 }
 
 test "decode_wav round-trips and reports the source format" {
@@ -404,9 +404,9 @@ test "decode_wav round-trips and reports the source format" {
     var info: WavInfo = undefined;
     try std.testing.expectEqual(
         Error.success,
-        bobrwhisper_audio_decode_wav(encoded.ptr, encoded.len, 0, &buffer, &info),
+        whispy_audio_decode_wav(encoded.ptr, encoded.len, 0, &buffer, &info),
     );
-    defer bobrwhisper_audio_buffer_free(buffer);
+    defer whispy_audio_buffer_free(buffer);
 
     try std.testing.expectEqual(@as(u32, 16000), info.sample_rate);
     try std.testing.expectEqual(@as(u16, 1), info.channels);
@@ -419,14 +419,14 @@ test "decode_wav rejects a non-wav and leaves the output empty" {
     const junk = "definitely not a wav";
     try std.testing.expectEqual(
         Error.not_riff_wave,
-        bobrwhisper_audio_decode_wav(junk.ptr, junk.len, 0, &buffer, null),
+        whispy_audio_decode_wav(junk.ptr, junk.len, 0, &buffer, null),
     );
     try std.testing.expect(buffer.ptr == null);
 }
 
 test "prepare_options_init stamps struct_size and a stale one is rejected" {
     var options: PrepareOptions = undefined;
-    bobrwhisper_audio_prepare_options_init(&options);
+    whispy_audio_prepare_options_init(&options);
     try std.testing.expectEqual(@sizeOf(PrepareOptions), options.struct_size);
 
     var samples = [_]f32{0.0} ** 100;
@@ -434,7 +434,7 @@ test "prepare_options_init stamps struct_size and a stale one is rejected" {
     options.struct_size -= 1;
     try std.testing.expectEqual(
         Error.invalid_argument,
-        bobrwhisper_audio_prepare_for_asr(&samples, samples.len, &options, &result),
+        whispy_audio_prepare_for_asr(&samples, samples.len, &options, &result),
     );
 }
 
@@ -445,7 +445,7 @@ test "prepare_for_asr accepts null options as defaults" {
     var result: Prepared = undefined;
     try std.testing.expectEqual(
         Error.success,
-        bobrwhisper_audio_prepare_for_asr(&samples, samples.len, null, &result),
+        whispy_audio_prepare_for_asr(&samples, samples.len, null, &result),
     );
     try std.testing.expect(result.gain > 1.0);
     try std.testing.expect(result.bounds.end > result.bounds.start);
@@ -453,23 +453,23 @@ test "prepare_for_asr accepts null options as defaults" {
 
 test "chunker drives through the C surface" {
     var chunker: ?*audio.Chunker = null;
-    try std.testing.expectEqual(Error.invalid_argument, bobrwhisper_audio_chunker_create(0, 0, &chunker));
-    try std.testing.expectEqual(Error.invalid_argument, bobrwhisper_audio_chunker_create(4, 4, &chunker));
-    try std.testing.expectEqual(Error.success, bobrwhisper_audio_chunker_create(4, 0, &chunker));
-    defer bobrwhisper_audio_chunker_destroy(chunker);
+    try std.testing.expectEqual(Error.invalid_argument, whispy_audio_chunker_create(0, 0, &chunker));
+    try std.testing.expectEqual(Error.invalid_argument, whispy_audio_chunker_create(4, 4, &chunker));
+    try std.testing.expectEqual(Error.success, whispy_audio_chunker_create(4, 0, &chunker));
+    defer whispy_audio_chunker_destroy(chunker);
 
     const samples = [_]f32{ 1, 2, 3, 4, 5, 6 };
-    try std.testing.expectEqual(Error.success, bobrwhisper_audio_chunker_push(chunker, &samples, samples.len));
-    try std.testing.expectEqual(@as(usize, 1), bobrwhisper_audio_chunker_ready(chunker));
+    try std.testing.expectEqual(Error.success, whispy_audio_chunker_push(chunker, &samples, samples.len));
+    try std.testing.expectEqual(@as(usize, 1), whispy_audio_chunker_ready(chunker));
 
     var ptr: [*]const f32 = undefined;
     var len: usize = 0;
-    try std.testing.expect(bobrwhisper_audio_chunker_next(chunker, &ptr, &len));
+    try std.testing.expect(whispy_audio_chunker_next(chunker, &ptr, &len));
     try std.testing.expectEqual(@as(usize, 4), len);
     try std.testing.expectEqual(@as(f32, 1), ptr[0]);
-    try std.testing.expect(!bobrwhisper_audio_chunker_next(chunker, &ptr, &len));
+    try std.testing.expect(!whispy_audio_chunker_next(chunker, &ptr, &len));
 
-    try std.testing.expectEqual(@as(usize, 2), bobrwhisper_audio_chunker_flush(chunker, &ptr, &len));
+    try std.testing.expectEqual(@as(usize, 2), whispy_audio_chunker_flush(chunker, &ptr, &len));
 }
 
 test "to_asr_format converts 48 kHz stereo across the boundary" {
@@ -477,11 +477,11 @@ test "to_asr_format converts 48 kHz stereo across the boundary" {
     var buffer: Buffer = .empty;
     try std.testing.expectEqual(
         Error.success,
-        bobrwhisper_audio_to_asr_format(&stereo, stereo.len, 2, 48000, &buffer),
+        whispy_audio_to_asr_format(&stereo, stereo.len, 2, 48000, &buffer),
     );
-    defer bobrwhisper_audio_buffer_free(buffer);
+    defer whispy_audio_buffer_free(buffer);
     try std.testing.expectEqual(@as(usize, 160), buffer.len);
-    try std.testing.expectEqual(@as(u32, 16000), bobrwhisper_audio_asr_sample_rate());
+    try std.testing.expectEqual(@as(u32, 16000), whispy_audio_asr_sample_rate());
 }
 
 test "to_asr_format rejects nonsense parameters" {
@@ -489,10 +489,10 @@ test "to_asr_format rejects nonsense parameters" {
     var buffer: Buffer = .empty;
     try std.testing.expectEqual(
         Error.invalid_argument,
-        bobrwhisper_audio_to_asr_format(&mono, mono.len, 0, 48000, &buffer),
+        whispy_audio_to_asr_format(&mono, mono.len, 0, 48000, &buffer),
     );
     try std.testing.expectEqual(
         Error.invalid_argument,
-        bobrwhisper_audio_to_asr_format(&mono, mono.len, 1, 0, &buffer),
+        whispy_audio_to_asr_format(&mono, mono.len, 1, 0, &buffer),
     );
 }

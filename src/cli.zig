@@ -1,4 +1,4 @@
-//! CLI for testing BobrWhisper
+//! CLI for testing Whispy
 
 const std = @import("std");
 const compat = @import("compat.zig");
@@ -66,7 +66,7 @@ pub const WhisperModel = enum {
 
     pub fn getPath(self: WhisperModel, allocator: std.mem.Allocator) ![]const u8 {
         const home = compat.getenv("HOME") orelse "/tmp";
-        return std.fmt.allocPrint(allocator, "{s}/.bobrwhisper/models/{s}", .{ home, self.filename() });
+        return std.fmt.allocPrint(allocator, "{s}/.whispy/models/{s}", .{ home, self.filename() });
     }
 
     pub fn ensureDownloaded(self: WhisperModel, allocator: std.mem.Allocator) ![]const u8 {
@@ -84,7 +84,7 @@ pub const WhisperModel = enum {
 
 pub fn getVadModelPath(allocator: std.mem.Allocator) ?[]const u8 {
     const home = compat.getenv("HOME") orelse return null;
-    const path = std.fmt.allocPrint(allocator, "{s}/.bobrwhisper/models/silero-v6.2.0.bin", .{home}) catch return null;
+    const path = std.fmt.allocPrint(allocator, "{s}/.whispy/models/silero-v6.2.0.bin", .{home}) catch return null;
 
     compat.accessAbsolute(path) catch {
         allocator.free(path);
@@ -133,7 +133,7 @@ pub const LlamaModel = enum {
 
     pub fn getPath(self: LlamaModel, allocator: std.mem.Allocator) ![]const u8 {
         const home = compat.getenv("HOME") orelse "/tmp";
-        return std.fmt.allocPrint(allocator, "{s}/.bobrwhisper/models/{s}", .{ home, self.filename() });
+        return std.fmt.allocPrint(allocator, "{s}/.whispy/models/{s}", .{ home, self.filename() });
     }
 
     pub fn ensureDownloaded(self: LlamaModel, allocator: std.mem.Allocator) ![]const u8 {
@@ -254,9 +254,9 @@ pub fn main(init: std.process.Init) !void {
 
 fn printUsage() void {
     const usage =
-        \\BobrWhisper CLI - Local voice-to-text
+        \\Whispy CLI - Local voice-to-text
         \\
-        \\Usage: bobrwhisper-cli <command> [options]
+        \\Usage: whispy-cli <command> [options]
         \\
         \\Commands:
         \\  live [--format] [model]         Live transcription (auto-downloads model)
@@ -290,10 +290,10 @@ fn printUsage() void {
         \\  --no-inspect                    Skip the post-recording spectrogram review
         \\
         \\Examples:
-        \\  bobrwhisper-cli live            # Uses small whisper model
-        \\  bobrwhisper-cli live tiny       # Uses tiny model (faster, less accurate)
-        \\  bobrwhisper-cli live --format   # With LLM formatting (llama3.2-1b)
-        \\  bobrwhisper-cli live --format qwen2.5-0.5b  # Faster LLM
+        \\  whispy-cli live            # Uses small whisper model
+        \\  whispy-cli live tiny       # Uses tiny model (faster, less accurate)
+        \\  whispy-cli live --format   # With LLM formatting (llama3.2-1b)
+        \\  whispy-cli live --format qwen2.5-0.5b  # Faster LLM
         \\
     ;
     std.debug.print("{s}", .{usage});
@@ -301,7 +301,7 @@ fn printUsage() void {
 
 fn transcribeCommand(allocator: std.mem.Allocator, args: []const []const u8) !void {
     if (args.len < 2) {
-        std.debug.print("Usage: bobrwhisper-cli transcribe <model_path> <audio.wav>\n", .{});
+        std.debug.print("Usage: whispy-cli transcribe <model_path> <audio.wav>\n", .{});
         return;
     }
 
@@ -339,7 +339,7 @@ fn transcribeCommand(allocator: std.mem.Allocator, args: []const []const u8) !vo
 
 fn transcribeRawCommand(allocator: std.mem.Allocator, args: []const []const u8) !void {
     if (args.len < 2) {
-        std.debug.print("Usage: bobrwhisper-cli transcribe-raw <model_path> <audio.raw>\n", .{});
+        std.debug.print("Usage: whispy-cli transcribe-raw <model_path> <audio.raw>\n", .{});
         return;
     }
 
@@ -493,7 +493,7 @@ const LoadedInspectionAudio = struct {
 fn inspectAudioCommand(init: std.process.Init, args: []const []const u8) !void {
     const allocator = init.gpa;
     if (args.len == 0) {
-        std.debug.print("Usage: bobrwhisper-cli inspect-audio <audio.wav|audio.raw> [--sample-rate <hz>]\n", .{});
+        std.debug.print("Usage: whispy-cli inspect-audio <audio.wav|audio.raw> [--sample-rate <hz>]\n", .{});
         return;
     }
 
@@ -883,7 +883,7 @@ fn testWhisperCommand(allocator: std.mem.Allocator, args: []const []const u8) !v
     const file = try std.Io.Dir.cwd().createFile(compat.io(), output_path, .{});
     defer file.close(compat.io());
     try file.writeStreamingAll(compat.io(), std.mem.sliceAsBytes(samples));
-    std.debug.print("Raw audio saved to: {s} (replay with: bobrwhisper-cli transcribe-raw <model> {s})\n\n", .{ output_path, output_path });
+    std.debug.print("Raw audio saved to: {s} (replay with: whispy-cli transcribe-raw <model> {s})\n\n", .{ output_path, output_path });
 
     // Transcribe
     std.debug.print("Transcribing...\n", .{});
@@ -925,7 +925,7 @@ fn modelsCommand(allocator: std.mem.Allocator) !void {
     _ = allocator;
 
     const models =
-        \\Whisper Models (download to ~/.bobrwhisper/models/):
+        \\Whisper Models (download to ~/.whispy/models/):
         \\
         \\  tiny    (75 MB)   - Fastest, lower accuracy
         \\  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin
@@ -946,8 +946,8 @@ fn modelsCommand(allocator: std.mem.Allocator) !void {
         \\  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin
         \\
         \\Download example:
-        \\  mkdir -p ~/.bobrwhisper/models
-        \\  curl -L -o ~/.bobrwhisper/models/ggml-small.bin \
+        \\  mkdir -p ~/.whispy/models
+        \\  curl -L -o ~/.whispy/models/ggml-small.bin \
         \\    https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin
         \\
     ;

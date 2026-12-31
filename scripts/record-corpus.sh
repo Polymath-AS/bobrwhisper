@@ -4,18 +4,18 @@
 #
 # Records 12 phrases × 2 modes (normal + whispered) = 24 snippets total.
 # Phrases are tagged short / question / technical so the corpus can be
-# sliced via:  bobrwhisper-cli tune --group-by tag
+# sliced via:  whispy-cli tune --group-by tag
 #
 # Usage:
 #   ./scripts/record-corpus.sh             # press 'q' + Enter to stop each take
 #   ./scripts/record-corpus.sh -d 5        # fixed 5-second takes (no 'q' needed)
 #
 # Environment:
-#   CLI=path/to/bobrwhisper-cli            # override binary location
+#   CLI=path/to/whispy-cli            # override binary location
 
 set -u
 
-CLI="${CLI:-./zig-out/bin/bobrwhisper-cli}"
+CLI="${CLI:-./zig-out/bin/whispy-cli}"
 DURATION=()
 
 while getopts "d:h" opt; do

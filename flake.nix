@@ -1,5 +1,5 @@
 {
-  description = "BobrWhisper - local-first voice-to-text";
+  description = "Whispy - local-first voice-to-text";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -48,7 +48,7 @@
         system:
         import nixpkgs {
           inherit system;
-          # BobrWhisper is BSL-1.1. Permit only this package while retaining
+          # Whispy is BSL-1.1. Permit only this package while retaining
           # accurate license metadata on the derivation.
           config.allowUnfreePredicate = pkg: lib.getName pkg == "libwhisper";
         };

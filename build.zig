@@ -2,6 +2,15 @@ const std = @import("std");
 const builtin = @import("builtin");
 const buildpkg = @import("src/build/main.zig");
 
+comptime {
+    if (builtin.zig_version.major != 0 or builtin.zig_version.minor != 16) {
+        @compileError(
+            "Whispy requires Zig 0.16.x (run inside `nix develop` or install Zig 0.16.0); found " ++
+                builtin.zig_version_string,
+        );
+    }
+}
+
 pub fn build(b: *std.Build) !void {
     const config = buildpkg.Config.init(b);
     // whisper.cpp and llama.cpp are lazy dependencies. On a first run they are
@@ -19,6 +28,7 @@ pub fn build(b: *std.Build) !void {
     const macos_step = b.step("macos", "Build macOS app via Xcode");
     const ios_step = b.step("ios", "Build iOS app via Xcode");
     const test_step = b.step("test", "Run unit tests");
+    const lint_step = b.step("lint", "Run architectural, naming, ABI, and dependency-pin lints");
     const test_libwhisper_step = b.step("test-libwhisper", "Run standalone libwhisper tests");
     const test_audio_step = b.step("test-audio", "Run audio processing library tests (no model or device needed)");
     const test_capture_step = b.step("test-capture", "Run capture library tests (no device needed)");
@@ -33,8 +43,8 @@ pub fn build(b: *std.Build) !void {
 
     // Public Zig module for dependency consumers. It carries the whisper bridge
     // and its link dependencies, so importing it is sufficient — a bare module
-    // would leave every consumer with undefined `bobrwhisper_whisper_*` symbols.
-    const public_module = b.addModule("bobrwhisper", .{
+    // would leave every consumer with undefined `whispy_whisper_*` symbols.
+    const public_module = b.addModule("whispy", .{
         .root_source_file = b.path("pkg/asr/main.zig"),
         .target = config.target,
         .optimize = config.optimize,
@@ -49,14 +59,15 @@ pub fn build(b: *std.Build) !void {
     const libwhisper = try buildpkg.LibWhisper.init(b, &deps);
     libwhisper.install(b, libwhisper_step);
 
-    // Library
-    const lib = try buildpkg.BobrWhisperLib.init(b, &deps);
+    // App-core FFI library (`libwhispy-core.a` + `include/whispy.h`), kept
+    // distinct from `LibWhisper`'s `libwhispy.{a,dylib,so}` in `lib/`.
+    const lib = try buildpkg.WhispyLib.init(b, &deps);
     if (lib.lib) |l| b.installArtifact(l);
-    b.installFile("include/bobrwhisper.h", "include/bobrwhisper.h");
+    b.installFile("include/whispy.h", "include/whispy.h");
     b.installFile("include/module.modulemap", "include/module.modulemap");
 
     // CLI
-    const cli = try buildpkg.BobrWhisperCLI.init(b, &deps);
+    const cli = try buildpkg.WhispyCLI.init(b, &deps);
     cli.install(b);
     run_cli_step.dependOn(&cli.addRunStep(b).step);
 
@@ -65,17 +76,17 @@ pub fn build(b: *std.Build) !void {
     if (builtin.os.tag == .macos) {
         // Neither can be null here: SharedDeps.init above already forced the
         // lazy fetch, so returning early cannot strand the steps declared below.
-        const macos_xcframework = try buildpkg.BobrWhisperXCFramework.init(b, &config, .macos) orelse return;
+        const macos_xcframework = try buildpkg.WhispyXCFramework.init(b, &config, .macos) orelse return;
         xcframework_step.dependOn(macos_xcframework.step);
 
-        const ios_xcframework = try buildpkg.BobrWhisperXCFramework.init(b, &config, .ios) orelse return;
+        const ios_xcframework = try buildpkg.WhispyXCFramework.init(b, &config, .ios) orelse return;
         xcframework_ios_step.dependOn(ios_xcframework.step);
 
-        const macos_app = buildpkg.BobrWhisperXcodebuild.init(b, &config, &macos_xcframework, .macos);
+        const macos_app = buildpkg.WhispyXcodebuild.init(b, &config, &macos_xcframework, .macos);
         macos_step.dependOn(macos_app.step);
-        run_step.dependOn(&buildpkg.BobrWhisperXcodebuild.addRunStep(b, &macos_app).step);
+        run_step.dependOn(&buildpkg.WhispyXcodebuild.addRunStep(b, &macos_app).step);
 
-        const ios_app = buildpkg.BobrWhisperXcodebuild.init(b, &config, &ios_xcframework, .ios);
+        const ios_app = buildpkg.WhispyXcodebuild.init(b, &config, &ios_xcframework, .ios);
         ios_step.dependOn(ios_app.step);
     } else {
         // Fail loudly instead of reporting success for a step that built
@@ -109,10 +120,9 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
 
     // Sensibility decides whether a transcript ever reaches the user, and it is
-    // pure std — no whisper, no ggml, no model. It gets its own step for the
-    // same reason the audio and capture libraries do, plus a sharper one: the
-    // test binary above currently cannot link on macOS, so routing this policy
-    // only through it would leave it unverified.
+    // pure std — no whisper, no ggml, no model. It gets its own fast step for
+    // the same reason the audio and lint tests do: quick iteration without
+    // compiling or linking the native inference stack.
     const sensibility_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/Sensibility.zig"),
@@ -123,6 +133,19 @@ pub fn build(b: *std.Build) !void {
     const run_sensibility_tests = b.addRunArtifact(sensibility_tests);
     test_sensibility_step.dependOn(&run_sensibility_tests.step);
     test_step.dependOn(&run_sensibility_tests.step);
+
+    // Pure-std architectural, naming, C ABI, pin-sync, and doc-freshness lints.
+    // Runs on every host with zero native or model dependencies.
+    const lint_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/lint.zig"),
+            .target = config.target,
+            .optimize = config.optimize,
+        }),
+    });
+    const run_lint_tests = b.addRunArtifact(lint_tests);
+    lint_step.dependOn(&run_lint_tests.step);
+    test_step.dependOn(&run_lint_tests.step);
 
     const libwhisper_test_module = b.createModule(.{
         .root_source_file = b.path("src/libwhisper.zig"),
@@ -139,7 +162,7 @@ pub fn build(b: *std.Build) !void {
 
     // Smoke-test the C ABI from a real C translation unit against the installed
     // static archive. The Zig tests cannot catch header/ABI drift on their own.
-    const c_smoke = libwhisper.addCExample(
+    const c_smoke = try libwhisper.addCExample(
         b,
         &deps,
         "examples/c-smoke/main.c",
@@ -154,7 +177,7 @@ pub fn build(b: *std.Build) !void {
     // platform audio API, no model fixture — which is why it has its own test
     // step: it is the one part of this project that can be worked on and
     // verified without an Apple toolchain or a microphone.
-    const audio_module = b.addModule("bobrwhisper-audio", .{
+    const audio_module = b.addModule("whispy-audio", .{
         .root_source_file = b.path("src/audio/main.zig"),
         .target = config.target,
         .optimize = config.optimize,
@@ -199,7 +222,7 @@ pub fn build(b: *std.Build) !void {
     // the platform audio API, so unlike the audio library it is not dependency
     // free — but the backend for an unsupported host reports a runtime error
     // rather than failing to build.
-    const capture_module = b.addModule("bobrwhisper-capture", .{
+    const capture_module = b.addModule("whispy-capture", .{
         .root_source_file = b.path("src/capture/main.zig"),
         .target = config.target,
         .optimize = config.optimize,
@@ -216,6 +239,9 @@ pub fn build(b: *std.Build) !void {
         capture_module.linkFramework("CoreFoundation", .{});
     }
     const capture_tests = b.addTest(.{ .root_module = capture_module });
+    if (config.target.result.os.tag.isDarwin()) {
+        try buildpkg.AppleSdk.addPaths(b, capture_tests);
+    }
     test_capture_step.dependOn(&b.addRunArtifact(capture_tests).step);
     test_step.dependOn(&b.addRunArtifact(capture_tests).step);
 
@@ -232,15 +258,18 @@ pub fn build(b: *std.Build) !void {
             .imports = &.{.{ .name = "capture", .module = capture_module }},
         }),
     });
+    if (config.target.result.os.tag.isDarwin()) {
+        try buildpkg.AppleSdk.addPaths(b, libcapture_abi_tests);
+    }
     test_capture_step.dependOn(&b.addRunArtifact(libcapture_abi_tests).step);
     test_step.dependOn(&b.addRunArtifact(libcapture_abi_tests).step);
 
-    const capture_smoke = libcapture.addCExample(
+    const capture_smoke = try libcapture.addCExample(
         b,
         config.target,
         config.optimize,
         "examples/capture-smoke/main.c",
-        "bobrwhisper-capture-smoke",
+        "whispy-capture-smoke",
     );
     const run_capture_smoke = b.addRunArtifact(capture_smoke);
     // .inherit rather than an exit-code check: the check variant also inspects
@@ -251,8 +280,8 @@ pub fn build(b: *std.Build) !void {
     test_capture_step.dependOn(&run_capture_smoke.step);
     test_step.dependOn(&run_capture_smoke.step);
 
-    // Its C ABI, installed as libbobrwhisper-audio with a header under
-    // include/bobrwhisper/, following ghostty's include/ghostty/vt.h layout.
+    // Its C ABI, installed as libwhispy-audio with a header under
+    // include/whispy/, following ghostty's include/ghostty/vt.h layout.
     const libaudio = buildpkg.LibAudio.init(b, audio_module, config.target, config.optimize);
     libaudio.install(b, libaudio_step);
 
@@ -275,7 +304,7 @@ pub fn build(b: *std.Build) !void {
         config.target,
         config.optimize,
         "examples/audio-smoke/main.c",
-        "bobrwhisper-audio-smoke",
+        "whispy-audio-smoke",
     );
     const run_audio_smoke = b.addRunArtifact(audio_smoke);
     run_audio_smoke.expectExitCode(0);
@@ -326,7 +355,7 @@ pub fn build(b: *std.Build) !void {
     // static archive that `zig build libwhisper` installs. Arguments after `--`
     // are forwarded to the runner, for example:
     //   zig build bench-libwhisper -Doptimize=ReleaseFast -- model.bin audio.wav
-    const bench = libwhisper.addZigExample(
+    const bench = try libwhisper.addZigExample(
         b,
         &deps,
         "examples/bench/main.zig",
@@ -341,4 +370,5 @@ pub fn build(b: *std.Build) !void {
     // Compile (but do not run) it with the regular libwhisper checks so C API
     // or build-wiring drift is caught without requiring a model fixture in CI.
     test_libwhisper_step.dependOn(&bench.step);
+    test_step.dependOn(&bench.step);
 }

@@ -2,9 +2,9 @@ const std = @import("std");
 
 pub const LibAudio = @This();
 
-/// Installed file name. Prefixed for the same reason libbobrwhisper is: a bare
+/// Installed file name. Prefixed for the same reason libwhispy is: a bare
 /// `libaudio` would be asking for a collision.
-pub const lib_name = "bobrwhisper-audio";
+pub const lib_name = "whispy-audio";
 
 shared: *std.Build.Step.Compile,
 static: *std.Build.Step.Compile,
@@ -80,14 +80,14 @@ pub fn install(self: *const LibAudio, b: *std.Build, step: *std.Build.Step) void
     step.dependOn(&b.addInstallArtifact(self.shared, .{}).step);
     // Installed under the plain name rather than the Compile step's, which
     // carries a `-static` suffix only to keep the two artifacts distinct in the
-    // build graph. A consumer links -lbobrwhisper-audio either way.
+    // build graph. A consumer links -lwhispy-audio either way.
     step.dependOn(&b.addInstallLibFile(
         self.static.getEmittedBin(),
         "lib" ++ lib_name ++ ".a",
     ).step);
     step.dependOn(&b.addInstallHeaderFile(
-        b.path("include/bobrwhisper/audio.h"),
-        "bobrwhisper/audio.h",
+        b.path("include/whispy/audio.h"),
+        "whispy/audio.h",
     ).step);
     step.dependOn(&b.addInstallFileWithDir(
         self.pkg_config,
