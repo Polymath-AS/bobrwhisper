@@ -20,6 +20,13 @@
 		B100000000000024 /* KeyboardShared.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000022 /* KeyboardShared.swift */; };
 		B100000000000025 /* KeyboardState.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000023 /* KeyboardState.swift */; };
 		B100000000000026 /* WhispyKeyboard.appex in CopyFiles */ = {isa = PBXBuildFile; fileRef = B200000000000024 /* WhispyKeyboard.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		B100000000000027 /* DarwinNotifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000028 /* DarwinNotifier.swift */; };
+		B100000000000028 /* DarwinNotifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000028 /* DarwinNotifier.swift */; };
+		B100000000000029 /* KeyboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000029 /* KeyboardView.swift */; };
+		B100000000000030 /* DarwinNotifierTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000031 /* DarwinNotifierTests.swift */; };
+		B100000000000031 /* KeyboardSharedTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000032 /* KeyboardSharedTests.swift */; };
+		B100000000000032 /* LiveInsertionTrackerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000033 /* LiveInsertionTrackerTests.swift */; };
+		B100000000000033 /* ZigRuntimeCompat.c in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000035 /* ZigRuntimeCompat.c */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -29,6 +36,13 @@
 			proxyType = 1;
 			remoteGlobalIDString = B500000000000002;
 			remoteInfo = WhispyKeyboard;
+		};
+		B900000000000009 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = B800000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = B500000000000001;
+			remoteInfo = Whispy;
 		};
 /* End PBXContainerItemProxy section */
 
@@ -60,6 +74,14 @@
 		B200000000000025 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		B200000000000026 /* WhispyKeyboard.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = WhispyKeyboard.entitlements; sourceTree = "<group>"; };
 		B200000000000027 /* Whispy.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Whispy.entitlements; sourceTree = "<group>"; };
+		B200000000000028 /* DarwinNotifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DarwinNotifier.swift; sourceTree = "<group>"; };
+		B200000000000029 /* KeyboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardView.swift; sourceTree = "<group>"; };
+		B200000000000030 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		B200000000000031 /* DarwinNotifierTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DarwinNotifierTests.swift; sourceTree = "<group>"; };
+		B200000000000032 /* KeyboardSharedTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardSharedTests.swift; sourceTree = "<group>"; };
+		B200000000000033 /* LiveInsertionTrackerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveInsertionTrackerTests.swift; sourceTree = "<group>"; };
+		B200000000000034 /* WhispyTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = WhispyTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		B200000000000035 /* ZigRuntimeCompat.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = ZigRuntimeCompat.c; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -78,6 +100,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		B300000000000003 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -87,6 +116,7 @@
 				B400000000000002 /* Whispy */,
 				B400000000000005 /* Shared */,
 				B400000000000006 /* WhispyKeyboard */,
+				B400000000000007 /* WhispyTests */,
 				B400000000000003 /* Frameworks */,
 				B400000000000004 /* Products */,
 			);
@@ -99,6 +129,8 @@
 				B200000000000002 /* AppState.swift */,
 				B200000000000003 /* ContentView.swift */,
 				B200000000000004 /* SettingsView.swift */,
+				B200000000000035 /* ZigRuntimeCompat.c */,
+				B200000000000030 /* Info.plist */,
 				B200000000000027 /* Whispy.entitlements */,
 				B200000000000011 /* Assets.xcassets */,
 				B200000000000012 /* silero-v6.2.0.bin */,
@@ -119,6 +151,7 @@
 			children = (
 				B200000000000020 /* Whispy.app */,
 				B200000000000024 /* WhispyKeyboard.appex */,
+				B200000000000034 /* WhispyTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -126,6 +159,7 @@
 		B400000000000005 /* Shared */ = {
 			isa = PBXGroup;
 			children = (
+				B200000000000028 /* DarwinNotifier.swift */,
 				B200000000000022 /* KeyboardShared.swift */,
 				B200000000000023 /* KeyboardState.swift */,
 			);
@@ -135,11 +169,22 @@
 		B400000000000006 /* WhispyKeyboard */ = {
 			isa = PBXGroup;
 			children = (
+				B200000000000029 /* KeyboardView.swift */,
 				B200000000000021 /* KeyboardViewController.swift */,
 				B200000000000025 /* Info.plist */,
 				B200000000000026 /* WhispyKeyboard.entitlements */,
 			);
 			path = WhispyKeyboard;
+			sourceTree = "<group>";
+		};
+		B400000000000007 /* WhispyTests */ = {
+			isa = PBXGroup;
+			children = (
+				B200000000000031 /* DarwinNotifierTests.swift */,
+				B200000000000032 /* KeyboardSharedTests.swift */,
+				B200000000000033 /* LiveInsertionTrackerTests.swift */,
+			);
+			path = WhispyTests;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -180,6 +225,23 @@
 			productReference = B200000000000024 /* WhispyKeyboard.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
+		B500000000000003 /* WhispyTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B700000000000004 /* Build configuration list for PBXNativeTarget "WhispyTests" */;
+			buildPhases = (
+				B600000000000005 /* Sources */,
+				B300000000000003 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				B900000000000010 /* PBXTargetDependency */,
+			);
+			name = WhispyTests;
+			productName = WhispyTests;
+			productReference = B200000000000034 /* WhispyTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -195,6 +257,10 @@
 					};
 					B500000000000002 = {
 						CreatedOnToolsVersion = 15.0;
+					};
+					B500000000000003 = {
+						CreatedOnToolsVersion = 15.0;
+						TestTargetID = B500000000000001;
 					};
 				};
 			};
@@ -213,6 +279,7 @@
 			targets = (
 				B500000000000001 /* Whispy */,
 				B500000000000002 /* WhispyKeyboard */,
+				B500000000000003 /* WhispyTests */,
 			);
 		};
 /* End PBXProject section */
@@ -238,6 +305,8 @@
 				B100000000000002 /* AppState.swift in Sources */,
 				B100000000000003 /* ContentView.swift in Sources */,
 				B100000000000004 /* SettingsView.swift in Sources */,
+				B100000000000033 /* ZigRuntimeCompat.c in Sources */,
+				B100000000000027 /* DarwinNotifier.swift in Sources */,
 				B100000000000021 /* KeyboardShared.swift in Sources */,
 				B100000000000022 /* KeyboardState.swift in Sources */,
 			);
@@ -247,9 +316,21 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				B100000000000029 /* KeyboardView.swift in Sources */,
 				B100000000000023 /* KeyboardViewController.swift in Sources */,
+				B100000000000028 /* DarwinNotifier.swift in Sources */,
 				B100000000000024 /* KeyboardShared.swift in Sources */,
 				B100000000000025 /* KeyboardState.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B600000000000005 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B100000000000030 /* DarwinNotifierTests.swift in Sources */,
+				B100000000000031 /* KeyboardSharedTests.swift in Sources */,
+				B100000000000032 /* LiveInsertionTrackerTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -260,6 +341,11 @@
 			isa = PBXTargetDependency;
 			target = B500000000000002 /* WhispyKeyboard */;
 			targetProxy = B900000000000007 /* PBXContainerItemProxy */;
+		};
+		B900000000000010 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = B500000000000001 /* Whispy */;
+			targetProxy = B900000000000009 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -308,7 +394,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -356,7 +442,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				SDKROOT = iphoneos;
@@ -379,15 +465,14 @@
 					"$(PROJECT_DIR)",
 				);
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Whispy/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Whispy;
-				INFOPLIST_KEY_CFBundleURLTypes = "{\n    CFBundleURLName = whispy;\n    CFBundleURLSchemes =     (\n        whispy\n    );\n}";
-				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Whispy needs microphone access for voice transcription.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
-				IPHONEOS_DEPLOYMENT_TARGET = 18.6;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -429,15 +514,14 @@
 					"$(PROJECT_DIR)",
 				);
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Whispy/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Whispy;
-				INFOPLIST_KEY_CFBundleURLTypes = "{\n    CFBundleURLName = whispy;\n    CFBundleURLSchemes =     (\n        whispy\n    );\n}";
-				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Whispy needs microphone access for voice transcription.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
-				IPHONEOS_DEPLOYMENT_TARGET = 18.6;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -475,7 +559,7 @@
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WhispyKeyboard/Resources/Info.plist;
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Whispy needs microphone access for voice transcription.";
-				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.whispy.ios.keyboard;
 				PRODUCT_BUNDLE_PACKAGE_TYPE = "XPC!";
@@ -498,7 +582,7 @@
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WhispyKeyboard/Resources/Info.plist;
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Whispy needs microphone access for voice transcription.";
-				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.whispy.ios.keyboard;
 				PRODUCT_BUNDLE_PACKAGE_TYPE = "XPC!";
@@ -508,6 +592,40 @@
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				WRAPPER_EXTENSION = appex;
+			};
+			name = Release;
+		};
+		B900000000000011 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = FCWK5WR45W;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.whispy.ios.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Whispy.app/Whispy";
+			};
+			name = Debug;
+		};
+		B900000000000012 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = FCWK5WR45W;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.whispy.ios.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Whispy.app/Whispy";
 			};
 			name = Release;
 		};
@@ -537,6 +655,15 @@
 			buildConfigurations = (
 				B900000000000005 /* Debug */,
 				B900000000000006 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		B700000000000004 /* Build configuration list for PBXNativeTarget "WhispyTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B900000000000011 /* Debug */,
+				B900000000000012 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

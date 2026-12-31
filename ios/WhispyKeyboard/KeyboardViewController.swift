@@ -1,155 +1,163 @@
+import SwiftUI
 import UIKit
 
+/// 100% public-API keyboard extension driving live dictation through App Group
+/// shared state and CoreFoundation Darwin notifications (zero polling timers,
+/// zero private selectors).
 final class KeyboardViewController: UIInputViewController {
-    private let containerView = UIView()
-    private let titleLabel = UILabel()
-    private let statusLabel = UILabel()
-    private let micButton = UIButton(type: .system)
-    private let configureButton = UIButton(type: .system)
-    private let nextKeyboardButton = UIButton(type: .system)
-
-    private var transcriptTimer: Timer?
-    private var lastInsertedTranscript = ""
+    private let viewModel = KeyboardViewModel()
+    private var hostingController: UIHostingController<KeyboardView>?
+    private var insertionTracker = LiveInsertionTracker()
+    private var darwinTokens: [DarwinNotificationToken] = []
+    private let impactFeedback = UIImpactFeedbackGenerator(style: .light)
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        setupViews()
-        updateUI()
-        startPolling()
+        configureCallbacks()
+        embedSwiftUIView()
+        registerDarwinObservers()
+        refreshFromSharedStore(applyTranscript: false)
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        viewModel.needsInputModeSwitchKey = needsInputModeSwitchKey
+        viewModel.hasFullAccess = hasFullAccess
+        refreshFromSharedStore(applyTranscript: false)
+        // Probe whether the host app already has an active background audio session.
+        DarwinNotifier.post(.cmdPing)
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        stopPolling()
+    }
+
+    deinit {
+        for token in darwinTokens {
+            token.invalidate()
+        }
     }
 
     override func textWillChange(_ textInput: UITextInput?) {
         super.textWillChange(textInput)
-        lastInsertedTranscript = ""
-        updateUI()
+        // Reset live range ownership when switching input fields so we never
+        // delete text from a newly focused field.
+        insertionTracker.reset()
+        viewModel.detachedInsertText = nil
+        viewModel.needsInputModeSwitchKey = needsInputModeSwitchKey
     }
 
-    private func setupViews() {
-        view.backgroundColor = UIColor.systemBackground
-        containerView.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(containerView)
+    // MARK: - Setup
 
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.text = "Whispy"
-        titleLabel.font = UIFont.preferredFont(forTextStyle: .headline)
+    private func embedSwiftUIView() {
+        let rootView = KeyboardView(viewModel: viewModel)
+        let host = UIHostingController(rootView: rootView)
+        host.view.translatesAutoresizingMaskIntoConstraints = false
+        host.view.backgroundColor = .clear
 
-        statusLabel.translatesAutoresizingMaskIntoConstraints = false
-        statusLabel.font = UIFont.preferredFont(forTextStyle: .subheadline)
-        statusLabel.textColor = UIColor.secondaryLabel
-        statusLabel.numberOfLines = 2
-
-        micButton.translatesAutoresizingMaskIntoConstraints = false
-        micButton.setTitle("Start", for: .normal)
-        micButton.titleLabel?.font = UIFont.preferredFont(forTextStyle: .headline)
-        micButton.setTitleColor(.white, for: .normal)
-        micButton.backgroundColor = UIColor.systemRed
-        micButton.layer.cornerRadius = 24
-        micButton.contentEdgeInsets = UIEdgeInsets(top: 8, left: 20, bottom: 8, right: 20)
-        micButton.addTarget(self, action: #selector(handleMicTap), for: .touchUpInside)
-
-        configureButton.translatesAutoresizingMaskIntoConstraints = false
-        configureButton.setTitle("Open Whispy", for: .normal)
-        configureButton.titleLabel?.font = UIFont.preferredFont(forTextStyle: .subheadline)
-        configureButton.addTarget(self, action: #selector(handleOpenApp), for: .touchUpInside)
-
-        nextKeyboardButton.translatesAutoresizingMaskIntoConstraints = false
-        nextKeyboardButton.setTitle("Next", for: .normal)
-        nextKeyboardButton.titleLabel?.font = UIFont.preferredFont(forTextStyle: .subheadline)
-        nextKeyboardButton.addTarget(self, action: #selector(handleNextKeyboard), for: .touchUpInside)
-
-        let stack = UIStackView(arrangedSubviews: [titleLabel, statusLabel, micButton, configureButton, nextKeyboardButton])
-        stack.axis = .vertical
-        stack.spacing = 10
-        stack.alignment = .center
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        containerView.addSubview(stack)
+        addChild(host)
+        view.addSubview(host.view)
+        host.didMove(toParent: self)
 
         NSLayoutConstraint.activate([
-            containerView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            containerView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            containerView.topAnchor.constraint(equalTo: view.topAnchor),
-            containerView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-
-            stack.centerXAnchor.constraint(equalTo: containerView.centerXAnchor),
-            stack.topAnchor.constraint(equalTo: containerView.topAnchor, constant: 16),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: containerView.bottomAnchor, constant: -16),
-            stack.leadingAnchor.constraint(greaterThanOrEqualTo: containerView.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: containerView.trailingAnchor, constant: -16)
+            host.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            host.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            host.view.topAnchor.constraint(equalTo: view.topAnchor),
+            host.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
+
+        hostingController = host
     }
 
-    private func updateUI() {
-        let state = KeyboardStateSnapshot()
-        let canRecord = state.isModelLoaded && state.selectedModelID != nil
-
-        micButton.isEnabled = canRecord
-        micButton.alpha = canRecord ? 1.0 : 0.5
-        micButton.backgroundColor = state.isRecording ? UIColor.systemGray : UIColor.systemRed
-        micButton.setTitle(state.isRecording ? "Stop" : "Start", for: .normal)
-
-        configureButton.isHidden = canRecord
-
-        if !canRecord {
-            statusLabel.text = "Open Whispy to download and load a model."
-            return
+    private func configureCallbacks() {
+        viewModel.onStartWarm = { [weak self] in
+            self?.impactFeedback.impactOccurred()
+            self?.viewModel.detachedInsertText = nil
+            DarwinNotifier.post(.cmdStart)
         }
 
-        if state.isRecording {
-            statusLabel.text = "Recording…"
-        } else {
-            statusLabel.text = "Ready"
+        viewModel.onStop = { [weak self] in
+            self?.impactFeedback.impactOccurred()
+            DarwinNotifier.post(.cmdStop)
         }
-    }
 
-    private func startPolling() {
-        transcriptTimer = Timer.scheduledTimer(timeInterval: 0.5, target: self, selector: #selector(handlePoll), userInfo: nil, repeats: true)
-    }
-
-    private func stopPolling() {
-        transcriptTimer?.invalidate()
-        transcriptTimer = nil
-    }
-
-    @objc private func handlePoll() {
-        updateUI()
-        let state = KeyboardStateSnapshot()
-        guard !state.transcript.isEmpty else {
-            return
+        viewModel.onCancel = { [weak self] in
+            self?.impactFeedback.impactOccurred()
+            self?.insertionTracker.reset()
+            self?.viewModel.detachedInsertText = nil
+            DarwinNotifier.post(.cmdCancel)
         }
-        guard state.transcript != lastInsertedTranscript else { return }
-        let delta = state.transcript.replacingPrefix(lastInsertedTranscript)
-        guard !delta.isEmpty else {
-            lastInsertedTranscript = state.transcript
-            return
+
+        viewModel.onInsertDetached = { [weak self] text in
+            guard let self else { return }
+            self.textDocumentProxy.insertText(text)
+            self.insertionTracker.markManualInsertCompleted()
+            self.viewModel.detachedInsertText = nil
         }
-        textDocumentProxy.insertText(delta)
-        lastInsertedTranscript = state.transcript
-    }
 
-    @objc private func handleMicTap() {
-        handleOpenApp()
-    }
+        viewModel.onDismissDetached = { [weak self] in
+            self?.viewModel.detachedInsertText = nil
+        }
 
-    @objc private func handleOpenApp() {
-        let url = URL(string: "whispy://record")
-        if let url = url {
-            extensionContext?.open(url, completionHandler: nil)
+        viewModel.onInsertSpace = { [weak self] in
+            self?.textDocumentProxy.insertText(" ")
+        }
+
+        viewModel.onInsertReturn = { [weak self] in
+            self?.textDocumentProxy.insertText("\n")
+        }
+
+        viewModel.onDeleteBackward = { [weak self] in
+            self?.textDocumentProxy.deleteBackward()
+        }
+
+        viewModel.onNextKeyboard = { [weak self] in
+            self?.advanceToNextInputMode()
         }
     }
 
-    @objc private func handleNextKeyboard() {
-        advanceToNextInputMode()
-    }
-}
+    // MARK: - Darwin Notification IPC
 
-private extension String {
-    func replacingPrefix(_ prefix: String) -> String {
-        guard hasPrefix(prefix) else { return self }
-        return String(dropFirst(prefix.count))
+    private func registerDarwinObservers() {
+        darwinTokens = [
+            DarwinNotifier.observe(.stateChanged) { [weak self] in
+                self?.refreshFromSharedStore(applyTranscript: false)
+            },
+            DarwinNotifier.observe(.transcriptChanged) { [weak self] in
+                self?.refreshFromSharedStore(applyTranscript: true)
+            },
+            DarwinNotifier.observe(.hostPong) { [weak self] in
+                guard let self else { return }
+                let snapshot = KeyboardSharedState.readSnapshot()
+                self.viewModel.applySnapshot(snapshot, forceWarm: true)
+            },
+        ]
+    }
+
+    private func refreshFromSharedStore(applyTranscript: Bool) {
+        let snapshot = KeyboardSharedState.readSnapshot()
+        viewModel.applySnapshot(snapshot)
+
+        guard applyTranscript else { return }
+
+        let action = insertionTracker.apply(
+            snapshot: snapshot,
+            documentContextBeforeInput: textDocumentProxy.documentContextBeforeInput
+        )
+
+        switch action {
+        case .none:
+            break
+        case let .edit(deleteBackwardCount, insertText):
+            for _ in 0..<deleteBackwardCount {
+                textDocumentProxy.deleteBackward()
+            }
+            if !insertText.isEmpty {
+                textDocumentProxy.insertText(insertText)
+            }
+            viewModel.detachedInsertText = nil
+        case let .detached(availableText):
+            viewModel.detachedInsertText = availableText
+        }
     }
 }

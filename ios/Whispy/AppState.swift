@@ -1,53 +1,100 @@
-import Foundation
 import AVFoundation
+import Foundation
 import UIKit
 import WhispyKit
 
-class AppState: ObservableObject {
+final class AppState: ObservableObject {
     @Published private(set) var status: Status = .idle
     @Published private(set) var isRecording: Bool = false
+    @Published private(set) var stableTranscript: String = ""
+    @Published private(set) var unstableTranscript: String = ""
     @Published private(set) var lastTranscript: String = ""
     @Published private(set) var errorMessage: String?
+    @Published private(set) var warningMessage: String?
     @Published private(set) var isModelLoaded: Bool = false
+    @Published private(set) var isLoadingModel: Bool = false
     @Published private(set) var isDownloading: Bool = false
     @Published var downloadProgress: Double = 0
+    @Published private(set) var audioLevel: Float = 0
     @Published private(set) var transcriptLog: [TranscriptLogEntry] = []
-    
+    @Published private(set) var launchedFromKeyboard: Bool = false
+    @Published private(set) var isWarmForKeyboard: Bool = false
+
     @Published private(set) var availableModels: [SpeechModelDescriptor] = []
-    @Published var selectedModelID: String = defaultSpeechModelID
-    @Published var tone: Tone = .neutral
-    @Published var removeFillerWords: Bool = true
-    @Published var autoPunctuate: Bool = true
-    
+    @Published var selectedModelID: String = defaultMobileSpeechModelID
+    @Published var tone: Tone = .neutral {
+        didSet {
+            UserDefaults.standard.set(tone.rawValue, forKey: "tone")
+            persistSettings()
+        }
+    }
+    @Published var removeFillerWords: Bool = true {
+        didSet {
+            UserDefaults.standard.set(removeFillerWords, forKey: "removeFillerWords")
+            persistSettings()
+        }
+    }
+    @Published var autoPunctuate: Bool = true {
+        didSet {
+            UserDefaults.standard.set(autoPunctuate, forKey: "autoPunctuate")
+            persistSettings()
+        }
+    }
+    @Published var whisperMode: Bool = false {
+        didSet {
+            UserDefaults.standard.set(whisperMode, forKey: "whisperMode")
+            persistSettings()
+        }
+    }
+
     private var app: whispy_app_t?
     private var downloadSession: URLSession?
     private var downloadTask: URLSessionDownloadTask?
     private var modelsDirCString: UnsafeMutablePointer<CChar>?
+    private var configDomainCString: UnsafeMutablePointer<CChar>?
     private var vadModelPathCString: UnsafeMutablePointer<CChar>?
-    private let transcriptLogLimit: Int = 50
-    
+    private let transcriptLogLimit: Int = 100
+
+    private var activeSessionID: UInt64 = 0
+    private var latestSessionRevision: UInt64 = 0
+    private var activeTranscriptPhase: TranscriptPhase = .recognizing
+    var pendingModelLoadGate = PendingModelLoadRecordingGate()
+
+    private var audioLevelTimer: Timer?
+    private var lastSharedAudioLevelPush: TimeInterval = 0
+    private var warningClearWorkItem: DispatchWorkItem?
+    private var heartbeatTimer: Timer?
+    private var idleAudioSessionWorkItem: DispatchWorkItem?
+    private var darwinTokens: [DarwinNotificationToken] = []
+    private var audioSessionObservers: [NSObjectProtocol] = []
+
+    /// Keep the background audio session warm briefly after keyboard dictation
+    /// stops so follow-up dictations start with zero app-switching, then
+    /// deactivate cleanly to conserve battery.
+    private let warmIdleTimeoutSeconds: TimeInterval = 120
+
     var statusText: String {
         switch status {
         case .idle: return isModelLoaded ? "Ready" : "Load a model to start"
-        case .recording: return "Recording..."
-        case .transcribing: return "Transcribing..."
-        case .formatting: return "Formatting..."
+        case .recording: return "Listening…"
+        case .transcribing: return "Transcribing…"
+        case .formatting: return "Formatting…"
         case .ready: return "Done"
         case .error: return errorMessage ?? "Error"
         }
     }
-    
+
     var statusIcon: String {
         switch status {
         case .idle: return "waveform"
         case .recording: return "waveform.circle.fill"
         case .transcribing: return "text.bubble"
         case .formatting: return "sparkles"
-        case .ready: return "checkmark.circle"
-        case .error: return "exclamationmark.triangle"
+        case .ready: return "checkmark.circle.fill"
+        case .error: return "exclamationmark.triangle.fill"
         }
     }
-    
+
     var statusColor: UIColor {
         switch status {
         case .idle: return .secondaryLabel
@@ -61,22 +108,599 @@ class AppState: ObservableObject {
     var latestTranscriptText: String {
         transcriptLog.first?.text ?? lastTranscript
     }
-    
-    init() {
-        setupAudioSession()
+
+    var activeModelDisplayName: String {
+        resolveModel(id: selectedModelID)?.shortLabel ?? selectedModelID
     }
+
+    var modelsDirectory: URL {
+        KeyboardSharedState.modelsDirectory()
+    }
+
+    init() {
+        restoreUserPreferences()
+        registerAudioSessionObservers()
+        registerDarwinObservers()
+    }
+
+    deinit {
+        stopAudioLevelPolling()
+        stopHeartbeat()
+        idleAudioSessionWorkItem?.cancel()
+        for token in darwinTokens {
+            token.invalidate()
+        }
+        for observer in audioSessionObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    // MARK: - Core Lifecycle
+
+    func createApp() {
+        guard app == nil else {
+            publishSharedState(notifyTranscript: false)
+            return
+        }
+
+        let modelsDir = modelsDirectory.path
+        try? FileManager.default.createDirectory(atPath: modelsDir, withIntermediateDirectories: true)
+
+        #if targetEnvironment(simulator)
+        setenv("GGML_METAL_DISABLE", "1", 1)
+        #endif
+
+        var config = whispy_runtime_config_s()
+        config.userdata = Unmanaged.passUnretained(self).toOpaque()
+        config.on_status_change = { userdata, newStatus in
+            guard let userdata else { return }
+            let appState = Unmanaged<AppState>.fromOpaque(userdata).takeUnretainedValue()
+            DispatchQueue.main.async {
+                appState.status = Status(cValue: newStatus)
+                appState.publishSharedState(notifyTranscript: false)
+            }
+        }
+        config.on_transcript = nil
+        config.on_transcript_update = { userdata, update in
+            guard let userdata else { return }
+            let stable = AppState.copyWhispyString(update.stable_text)
+            let unstable = AppState.copyWhispyString(update.unstable_text)
+            let sessionID = update.session_id
+            let revision = update.revision
+            let phase = AppState.mapTranscriptPhase(update.phase)
+            let isFinal = update.phase == WHISPY_TRANSCRIPT_FINAL
+            let appState = Unmanaged<AppState>.fromOpaque(userdata).takeUnretainedValue()
+            DispatchQueue.main.async {
+                guard sessionID == appState.activeSessionID,
+                      revision > appState.latestSessionRevision else { return }
+                appState.latestSessionRevision = revision
+                appState.activeTranscriptPhase = phase
+                appState.stableTranscript = stable
+                appState.unstableTranscript = unstable
+                let combined = stable + unstable
+                appState.lastTranscript = combined
+
+                // Publish to App Group BEFORE resetting activeSessionID so the
+                // keyboard receives the exact sessionID + FINAL phase.
+                appState.publishSharedState(
+                    sessionIDOverride: sessionID,
+                    revisionOverride: revision,
+                    phaseOverride: phase,
+                    notifyTranscript: true
+                )
+
+                if isFinal {
+                    let finalTranscript = combined.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !finalTranscript.isEmpty {
+                        // Zig core owns sqlite persistence; Swift updates in-memory log.
+                        appState.appendTranscriptLogEntry(finalTranscript, persistToStore: false)
+                    }
+                    appState.activeSessionID = 0
+                    appState.scheduleIdleAudioSessionDeactivation()
+                }
+            }
+        }
+        config.on_error = { userdata, error in
+            guard let userdata else { return }
+            let errorMsg = AppState.copyOptionalWhispyString(error)
+            let appState = Unmanaged<AppState>.fromOpaque(userdata).takeUnretainedValue()
+            DispatchQueue.main.async {
+                appState.errorMessage = errorMsg
+                appState.status = .error
+                appState.publishSharedState(notifyTranscript: false)
+            }
+        }
+        config.on_warning = { userdata, warning in
+            guard let userdata else { return }
+            let warningMsg = AppState.copyOptionalWhispyString(warning)
+            let appState = Unmanaged<AppState>.fromOpaque(userdata).takeUnretainedValue()
+            DispatchQueue.main.async {
+                appState.presentWarning(warningMsg)
+            }
+        }
+
+        let vadModelPath = Bundle.main.path(forResource: "silero-v6.2.0", ofType: "bin")
+        let configDomain = Bundle.main.bundleIdentifier ?? "com.whispy.ios"
+
+        modelsDirCString = strdup(modelsDir)
+        configDomainCString = strdup(configDomain)
+        vadModelPathCString = vadModelPath.flatMap { strdup($0) }
+
+        config.models_dir = UnsafePointer(modelsDirCString)
+        config.config_path = UnsafePointer(configDomainCString)
+        config.vad_model_path = UnsafePointer(vadModelPathCString)
+        config.whisper_mode = whisperMode
+
+        app = whispy_app_new(&config)
+        if app == nil {
+            errorMessage = "Failed to initialize Whispy core"
+            status = .error
+            publishSharedState(notifyTranscript: false)
+            return
+        }
+
+        refreshAvailableModels()
+        loadTranscriptLogFromStore()
+        persistSettings()
+        loadDefaultModel()
+        startHeartbeat()
+        publishSharedState(notifyTranscript: false)
+    }
+
+    func destroyApp() {
+        stopAudioLevelPolling()
+        stopHeartbeat()
+        deactivateAudioSession()
+        if let app {
+            whispy_app_free(app)
+            self.app = nil
+        }
+        if let ptr = modelsDirCString { free(ptr); modelsDirCString = nil }
+        if let ptr = configDomainCString { free(ptr); configDomainCString = nil }
+        if let ptr = vadModelPathCString { free(ptr); vadModelPathCString = nil }
+        isRecording = false
+        isModelLoaded = false
+        isLoadingModel = false
+        pendingModelLoadGate.clear()
+        isWarmForKeyboard = false
+        publishSharedState(notifyTranscript: false)
+    }
+
+    // MARK: - URL Scheme & Scene Lifecycle
+
+    func handleIncomingURL(_ url: URL) {
+        guard url.scheme == "whispy" else { return }
+        createApp()
+
+        switch url.host {
+        case "record":
+            launchedFromKeyboard = true
+            if isRecording {
+                stopRecording()
+            } else {
+                startRecording(triggeredByKeyboard: true)
+            }
+        case "start":
+            launchedFromKeyboard = true
+            if !isRecording {
+                startRecording(triggeredByKeyboard: true)
+            }
+        case "stop":
+            pendingModelLoadGate.clear()
+            if isRecording {
+                stopRecording()
+            }
+        case "cancel":
+            pendingModelLoadGate.clear()
+            if isRecording {
+                cancelRecording()
+            }
+        default:
+            break
+        }
+    }
+
+    func handleSceneBackgrounded() {
+        if isRecording || isWarmForKeyboard {
+            // Keep heartbeat fresh while background audio mode is active.
+            publishSharedState(notifyTranscript: false)
+        }
+    }
+
+    func handleSceneActive() {
+        publishSharedState(notifyTranscript: false)
+    }
+
+    func dismissKeyboardBanner() {
+        launchedFromKeyboard = false
+    }
+
+    // MARK: - Recording (Modern C ABI)
+
+    func startRecording(triggeredByKeyboard: Bool = false) {
+        guard let app else { return }
+        if isLoadingModel {
+            // Cold launch from whispy://record, whispy://start, or Darwin
+            // cmdStart while the default model is loading asynchronously:
+            // queue the recording so loadModel()'s completion starts it.
+            if triggeredByKeyboard {
+                launchedFromKeyboard = true
+                pendingModelLoadGate.enqueueKeyboardStart()
+                publishSharedState(notifyTranscript: false)
+            }
+            return
+        }
+        guard !isRecording, status != .transcribing, status != .formatting else { return }
+        guard isModelLoaded else {
+            presentWarning("Load a speech model in Settings before dictating.")
+            return
+        }
+
+        if triggeredByKeyboard {
+            launchedFromKeyboard = true
+        }
+
+        idleAudioSessionWorkItem?.cancel()
+        idleAudioSessionWorkItem = nil
+
+        guard configureAndActivateAudioSession() else {
+            return
+        }
+
+        let languageCString = strdup("en")
+        defer { free(languageCString) }
+
+        var options = whispy_recording_options_s()
+        options.language = UnsafePointer(languageCString)
+        options.postprocess_mode = tone == .neutral
+            ? WHISPY_POSTPROCESS_CONSERVATIVE
+            : WHISPY_POSTPROCESS_POLISH
+        options.tone = tone.cValue
+        options.whisper_mode = whisperMode
+        options.context = nil
+
+        let sessionID = whispy_recording_start(app, &options)
+        if sessionID != 0 {
+            activeSessionID = sessionID
+            latestSessionRevision = 0
+            activeTranscriptPhase = .recognizing
+            isRecording = true
+            isWarmForKeyboard = true
+            stableTranscript = ""
+            unstableTranscript = ""
+            lastTranscript = ""
+            errorMessage = nil
+            startAudioLevelPolling()
+            startHeartbeat()
+            publishSharedState(
+                sessionIDOverride: sessionID,
+                revisionOverride: 0,
+                phaseOverride: .recognizing,
+                notifyTranscript: true
+            )
+        } else {
+            presentWarning("Could not start microphone capture on this device.")
+            publishSharedState(notifyTranscript: false)
+        }
+    }
+
+    func stopRecording() {
+        pendingModelLoadGate.clear()
+        guard let app, isRecording else { return }
+
+        stopAudioLevelPolling()
+        isRecording = false
+        status = .transcribing
+        let sessionID = activeSessionID
+        publishSharedState(notifyTranscript: false)
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let success = whispy_recording_stop(app, sessionID)
+            guard !success else { return }
+
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.activeSessionID = 0
+                self.errorMessage = "Failed to transcribe recording"
+                self.status = .error
+                self.publishSharedState(notifyTranscript: false)
+                self.scheduleIdleAudioSessionDeactivation()
+            }
+        }
+    }
+
+    func cancelRecording() {
+        pendingModelLoadGate.clear()
+        guard let app, isRecording else { return }
+        let sessionID = activeSessionID
+        stopAudioLevelPolling()
+        isRecording = false
+        activeSessionID = 0
+        latestSessionRevision = 0
+        stableTranscript = ""
+        unstableTranscript = ""
+        lastTranscript = ""
+        status = .idle
+        whispy_recording_cancel(app, sessionID)
+        publishSharedState(
+            sessionIDOverride: 0,
+            revisionOverride: 0,
+            phaseOverride: .final,
+            notifyTranscript: true
+        )
+        scheduleIdleAudioSessionDeactivation()
+    }
+
+    // MARK: - Audio Session (100% Public AVAudioSession API)
+
+    @discardableResult
+    private func configureAndActivateAudioSession() -> Bool {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(
+                .playAndRecord,
+                mode: .measurement,
+                options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers]
+            )
+            try session.setActive(true, options: [])
+            isWarmForKeyboard = true
+            return true
+        } catch {
+            presentWarning("Audio session error: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private func scheduleIdleAudioSessionDeactivation() {
+        idleAudioSessionWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.isRecording else { return }
+            self.deactivateAudioSession()
+        }
+        idleAudioSessionWorkItem = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + warmIdleTimeoutSeconds,
+            execute: work
+        )
+    }
+
+    private func deactivateAudioSession() {
+        idleAudioSessionWorkItem?.cancel()
+        idleAudioSessionWorkItem = nil
+        isWarmForKeyboard = false
+        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        publishSharedState(notifyTranscript: false)
+    }
+
+    private func registerAudioSessionObservers() {
+        let center = NotificationCenter.default
+        let interruption = center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            self?.handleAudioInterruption(notification)
+        }
+        let routeChange = center.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            self?.handleAudioRouteChange(notification)
+        }
+        audioSessionObservers = [interruption, routeChange]
+    }
+
+    private func handleAudioInterruption(_ notification: Notification) {
+        guard let info = notification.userInfo,
+              let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+
+        switch type {
+        case .began:
+            if isRecording {
+                presentWarning("Audio interrupted by system; finalizing transcript.")
+                stopRecording()
+            }
+        case .ended:
+            if let rawOptions = info[AVAudioSessionInterruptionOptionKey] as? UInt,
+               AVAudioSession.InterruptionOptions(rawValue: rawOptions).contains(.shouldResume),
+               isWarmForKeyboard {
+                _ = configureAndActivateAudioSession()
+                publishSharedState(notifyTranscript: false)
+            }
+        @unknown default:
+            break
+        }
+    }
+
+    private func handleAudioRouteChange(_ notification: Notification) {
+        guard let info = notification.userInfo,
+              let rawReason = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
+
+        if reason == .oldDeviceUnavailable && isRecording {
+            presentWarning("Audio input route changed.")
+        }
+    }
+
+    // MARK: - Darwin Notification IPC (Host Side)
+
+    private func registerDarwinObservers() {
+        darwinTokens = [
+            DarwinNotifier.observe(.cmdPing) { [weak self] in
+                guard let self else { return }
+                self.publishSharedState(notifyTranscript: false)
+                DarwinNotifier.post(.hostPong)
+            },
+            DarwinNotifier.observe(.cmdStart) { [weak self] in
+                self?.startRecording(triggeredByKeyboard: true)
+            },
+            DarwinNotifier.observe(.cmdStop) { [weak self] in
+                self?.stopRecording()
+            },
+            DarwinNotifier.observe(.cmdCancel) { [weak self] in
+                self?.cancelRecording()
+            },
+        ]
+    }
+
+    private func startHeartbeat() {
+        heartbeatTimer?.invalidate()
+        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if self.isRecording || self.isWarmForKeyboard || UIApplication.shared.applicationState == .active {
+                self.publishSharedState(notifyTranscript: false)
+            }
+        }
+    }
+
+    private func stopHeartbeat() {
+        heartbeatTimer?.invalidate()
+        heartbeatTimer = nil
+    }
+
+    private func publishSharedState(
+        sessionIDOverride: UInt64? = nil,
+        revisionOverride: UInt64? = nil,
+        phaseOverride: TranscriptPhase? = nil,
+        notifyTranscript: Bool
+    ) {
+        let now = SharedLiveSnapshot.nowUnixMs()
+        let heartbeat: Int64 = (isRecording || isWarmForKeyboard || UIApplication.shared.applicationState == .active)
+            ? now
+            : 0
+        let snapshot = SharedLiveSnapshot(
+            sessionID: sessionIDOverride ?? activeSessionID,
+            revision: revisionOverride ?? latestSessionRevision,
+            stableText: stableTranscript,
+            unstableText: unstableTranscript,
+            phase: phaseOverride ?? activeTranscriptPhase,
+            isRecording: isRecording,
+            statusRaw: status.rawValue,
+            audioLevel: audioLevel,
+            warning: warningMessage,
+            hostHeartbeatUnixMs: heartbeat,
+            selectedModelID: isModelLoaded ? selectedModelID : nil,
+            isModelLoaded: isModelLoaded,
+            updatedAtUnixMs: now
+        )
+        KeyboardSharedState.writeSnapshot(snapshot)
+        DarwinNotifier.post(.stateChanged)
+        if notifyTranscript {
+            DarwinNotifier.post(.transcriptChanged)
+        }
+    }
+
+    // MARK: - Audio Level & Warnings
+
+    private func startAudioLevelPolling() {
+        audioLevelTimer?.invalidate()
+        audioLevelTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            guard let self, let app = self.app else { return }
+            let level = whispy_get_audio_level(app)
+            self.audioLevel = level
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - self.lastSharedAudioLevelPush >= 0.1 {
+                self.lastSharedAudioLevelPush = now
+                self.publishSharedState(notifyTranscript: false)
+            }
+        }
+    }
+
+    private func stopAudioLevelPolling() {
+        audioLevelTimer?.invalidate()
+        audioLevelTimer = nil
+        audioLevel = 0
+    }
+
+    func presentWarning(_ message: String?) {
+        warningClearWorkItem?.cancel()
+        warningMessage = message
+        publishSharedState(notifyTranscript: false)
+        guard message != nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.warningMessage = nil
+            self.warningClearWorkItem = nil
+            self.publishSharedState(notifyTranscript: false)
+        }
+        warningClearWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.5, execute: work)
+    }
+
+    func dismissWarning() {
+        warningClearWorkItem?.cancel()
+        warningClearWorkItem = nil
+        warningMessage = nil
+        publishSharedState(notifyTranscript: false)
+    }
+
+    // MARK: - Settings Persistence
+
+    private func restoreUserPreferences() {
+        let defaults = UserDefaults.standard
+        if let rawTone = defaults.string(forKey: "tone"), let storedTone = Tone(rawValue: rawTone) {
+            tone = storedTone
+        }
+        if defaults.object(forKey: "removeFillerWords") != nil {
+            removeFillerWords = defaults.bool(forKey: "removeFillerWords")
+        }
+        if defaults.object(forKey: "autoPunctuate") != nil {
+            autoPunctuate = defaults.bool(forKey: "autoPunctuate")
+        }
+        if defaults.object(forKey: "whisperMode") != nil {
+            whisperMode = defaults.bool(forKey: "whisperMode")
+        }
+    }
+
+    private func persistSettings() {
+        guard let app else { return }
+
+        var settings = whispy_settings_s()
+        settings.tone = tone.cValue
+        settings.remove_filler_words = removeFillerWords
+        settings.auto_punctuate = autoPunctuate
+        settings.use_llm_formatting = false
+        settings.custom_prompt = nil
+        settings.whisper_mode = whisperMode
+
+        _ = whispy_settings_write(app, &settings)
+    }
+
+    // MARK: - Models (English-First & Low-RAM Mobile Defaults)
 
     private func refreshAvailableModels() {
         availableModels = Self.loadAvailableModels(app)
-        if let selectedModel = resolveModel(id: selectedModelID) {
-            selectedModelID = selectedModel.id
+        if let selected = resolveModel(id: selectedModelID) {
+            selectedModelID = selected.id
             return
         }
-        if let defaultModel = resolveModel(id: defaultSpeechModelID) {
-            selectedModelID = defaultModel.id
-        } else if let firstModel = availableModels.first {
-            selectedModelID = firstModel.id
+        if let preferred = preferredMobileDefaultModel(from: availableModels) {
+            selectedModelID = preferred.id
+        } else if let first = availableModels.first {
+            selectedModelID = first.id
         }
+    }
+
+    /// Prefers TinyASR (lowest RAM + built-in streaming/EOU) when registered by
+    /// the Zig core, otherwise picks compact English Whisper models suitable for iOS.
+    private func preferredMobileDefaultModel(from models: [SpeechModelDescriptor]) -> SpeechModelDescriptor? {
+        let preferredOrder = [
+            "tinyasr-en",
+            "whisper-base.en",
+            "whisper-tiny.en",
+            "whisper-base",
+            "whisper-tiny",
+            "whisper-small.en",
+            "whisper-small",
+        ]
+        for id in preferredOrder {
+            if let match = models.first(where: { $0.id == id && $0.availableOnThisDevice }) {
+                return match
+            }
+        }
+        return models.first(where: \.availableOnThisDevice) ?? models.first
     }
 
     private static func loadAvailableModels(_ app: whispy_app_t?) -> [SpeechModelDescriptor] {
@@ -92,288 +716,131 @@ class AppState: ObservableObject {
             guard let model = SpeechModelDescriptor(rawDescriptor: descriptor) else { continue }
             models.append(model)
         }
-
         return models
     }
 
     func resolveModel(id: String) -> SpeechModelDescriptor? {
         availableModels.first { $0.id == id }
     }
-    
-    private func setupAudioSession() {
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
-            try session.setActive(true)
-        } catch {
-            print("Failed to set up audio session: \(error)")
-        }
-    }
-    
-    var modelsDirectory: URL {
-        KeyboardSharedState.modelsDirectory()
-    }
-    
-    func createApp() {
-        let modelsDir = modelsDirectory.path
-        try? FileManager.default.createDirectory(atPath: modelsDir, withIntermediateDirectories: true)
-        KeyboardSharedState.writeIsRecording(false)
-        KeyboardSharedState.writeIsModelLoaded(false)
-        KeyboardSharedState.writeSelectedModelID(nil)
-        KeyboardSharedState.writeTranscript("")
-        KeyboardSharedState.writeStatusRaw(Int(Status.idle.rawValue))
-
-        #if targetEnvironment(simulator)
-        setenv("GGML_METAL_DISABLE", "1", 1)
-        #endif
-        
-        var config = whispy_runtime_config_s()
-        config.userdata = Unmanaged.passUnretained(self).toOpaque()
-        config.on_status_change = { userdata, newStatus in
-            guard let userdata = userdata else { return }
-            let appState = Unmanaged<AppState>.fromOpaque(userdata).takeUnretainedValue()
-            DispatchQueue.main.async {
-                appState.status = Status(cValue: newStatus)
-                KeyboardSharedState.writeStatusRaw(Int(newStatus.rawValue))
-            }
-        }
-        config.on_transcript = { userdata, text, isFinal in
-            guard let userdata = userdata else { return }
-            // Copy string synchronously before Zig frees it
-            // Use the length from the struct, not strlen (Zig strings aren't null-terminated)
-            let transcript: String
-            if let ptr = text.ptr, text.len > 0 {
-                let data = Data(bytes: ptr, count: text.len)
-                transcript = String(data: data, encoding: .utf8) ?? ""
-            } else {
-                transcript = ""
-            }
-            let appState = Unmanaged<AppState>.fromOpaque(userdata).takeUnretainedValue()
-            DispatchQueue.main.async {
-                appState.lastTranscript = transcript
-                KeyboardSharedState.writeTranscript(transcript)
-                if isFinal {
-                    // The Zig core persists raw and final text exactly once.
-                    appState.appendTranscriptLogEntry(transcript, persistToStore: false)
-                }
-            }
-        }
-        config.on_error = { userdata, error in
-            guard let userdata = userdata else { return }
-            // Copy string synchronously before Zig frees it
-            // Use the length from the struct, not strlen (Zig strings aren't null-terminated)
-            let errorMsg: String?
-            if let ptr = error.ptr, error.len > 0 {
-                let data = Data(bytes: ptr, count: error.len)
-                errorMsg = String(data: data, encoding: .utf8)
-            } else {
-                errorMsg = nil
-            }
-            let appState = Unmanaged<AppState>.fromOpaque(userdata).takeUnretainedValue()
-            DispatchQueue.main.async {
-                appState.errorMessage = errorMsg
-                appState.status = .error
-                KeyboardSharedState.writeStatusRaw(Int(Status.error.rawValue))
-            }
-        }
-        
-        let vadModelPath = Bundle.main.path(forResource: "silero-v6.2.0", ofType: "bin")
-        
-        modelsDirCString = strdup(modelsDir)
-        vadModelPathCString = vadModelPath.flatMap { strdup($0) }
-        
-        config.models_dir = UnsafePointer(modelsDirCString)
-        config.vad_model_path = UnsafePointer(vadModelPathCString)
-        
-        app = whispy_app_new(&config)
-        
-        if app == nil {
-            errorMessage = "Failed to create Whispy app"
-            status = .error
-            KeyboardSharedState.writeStatusRaw(Int(Status.error.rawValue))
-            return
-        }
-
-        refreshAvailableModels()
-        loadTranscriptLogFromStore()
-        loadDefaultModel()
-    }
 
     private func loadDefaultModel() {
-        guard let key = UserDefaults.standard.string(forKey: "defaultModel") else { return }
-
-        let resolvedModelID = resolveLegacyStoredModelID(key)
-        guard let model = resolveModel(id: resolvedModelID), modelExists(model) else { return }
-
-        selectedModelID = model.id
-        loadModel()
-    }
-    
-    func destroyApp() {
-        if let app = app {
-            whispy_app_free(app)
-            self.app = nil
-        }
-        if let ptr = modelsDirCString { free(ptr); modelsDirCString = nil }
-        if let ptr = vadModelPathCString { free(ptr); vadModelPathCString = nil }
-        KeyboardSharedState.writeIsRecording(false)
-        KeyboardSharedState.writeIsModelLoaded(false)
-        KeyboardSharedState.writeSelectedModelID(nil)
-    }
-    
-    func startRecording() {
-        guard let app = app else { return }
-        
-        // Use live transcription for streaming results
-        "en".withCString { langPtr in
-            if whispy_start_recording_live(app, langPtr) {
-                isRecording = true
-                lastTranscript = "" // Clear previous transcript
-                KeyboardSharedState.writeIsRecording(true)
-                KeyboardSharedState.writeTranscript("")
+        if let key = UserDefaults.standard.string(forKey: "defaultModel") {
+            let resolvedID = resolveLegacyStoredModelID(key)
+            if let model = resolveModel(id: resolvedID), modelExists(model) {
+                selectedModelID = model.id
+                loadModel()
+                return
             }
         }
-    }
-    
-    func stopRecording() {
-        guard let app = app else { return }
-        
-        // Stop with final transcription
-        "en".withCString { langPtr in
-            var options = whispy_transcribe_options_s()
-            options.language = langPtr
-            options.tone = tone.cValue
-            options.remove_filler_words = removeFillerWords
-            options.auto_punctuate = autoPunctuate
-            options.use_llm_formatting = false
-            
-            _ = whispy_stop_recording_live(app, &options)
-        }
-        isRecording = false
-        KeyboardSharedState.writeIsRecording(false)
-    }
-    
-    func transcribe() {
-        guard let app = app else { return }
-        
-        "en".withCString { langPtr in
-            var options = whispy_transcribe_options_s()
-            options.language = langPtr
-            options.tone = tone.cValue
-            options.remove_filler_words = removeFillerWords
-            options.auto_punctuate = autoPunctuate
-            options.use_llm_formatting = false
-            
-            _ = whispy_transcribe(app, &options)
+        // Auto-load any already-downloaded low-RAM English model on first launch.
+        if let installed = availableModels.first(where: { modelExists($0) }) {
+            selectedModelID = installed.id
+            loadModel()
         }
     }
-    
+
     func modelExists(_ model: SpeechModelDescriptor) -> Bool {
-        guard let app = app else {
-            let modelPath = modelsDirectory.appendingPathComponent(model.localFilename)
-            return FileManager.default.fileExists(atPath: modelPath.path)
+        guard let app else {
+            let path = modelsDirectory.appendingPathComponent(model.localFilename)
+            return FileManager.default.fileExists(atPath: path.path)
         }
-        return model.id.withCString { modelIDPtr in
-            whispy_model_exists_id(app, modelIDPtr)
-        }
+        return model.id.withCString { whispy_model_exists_id(app, $0) }
     }
-    
-    func getModelPath(_ model: SpeechModelDescriptor) -> String? {
-        guard let app = app else { return nil }
-        let pathStr = model.id.withCString { modelIDPtr in
-            whispy_model_path_id(app, modelIDPtr)
-        }
-        guard let ptr = pathStr.ptr else { return nil }
-        let path = String(cString: ptr)
-        whispy_string_free(pathStr)
-        return path
-    }
-    
+
     func loadModel() {
-        guard let app = app else { return }
+        guard let app else { return }
         guard let model = resolveModel(id: selectedModelID) else { return }
-        status = .transcribing  // Show loading state
-        
+        isLoadingModel = true
+        status = .transcribing
+        publishSharedState(notifyTranscript: false)
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let success = model.id.withCString { modelIDPtr in
-                whispy_model_load_id(app, modelIDPtr)
-            }
-            
+            let success = model.id.withCString { whispy_model_load_id(app, $0) }
             DispatchQueue.main.async {
-                guard let self = self else { return }
+                guard let self else { return }
+                self.isLoadingModel = false
                 if success {
                     self.isModelLoaded = true
-                    KeyboardSharedState.writeIsModelLoaded(true)
-                    KeyboardSharedState.writeSelectedModelID(model.id)
+                    self.status = .idle
+                    self.errorMessage = nil
                     UserDefaults.standard.set(model.id, forKey: "defaultModel")
                 } else {
-                    self.errorMessage = "Failed to load model"
+                    self.errorMessage = "Failed to load \(model.displayName)"
                     self.isModelLoaded = false
                     self.status = .error
-                    KeyboardSharedState.writeIsModelLoaded(false)
-                    KeyboardSharedState.writeSelectedModelID(nil)
-                    return
                 }
-                self.status = .idle
+                let shouldStartRecording = self.pendingModelLoadGate.completeModelLoad(succeeded: success)
+                self.publishSharedState(notifyTranscript: false)
+                if shouldStartRecording {
+                    self.startRecording(triggeredByKeyboard: true)
+                }
             }
         }
     }
-    
+
     func unloadModel() {
-        guard let app = app else { return }
+        guard let app else { return }
+        pendingModelLoadGate.clear()
         whispy_model_unload(app)
         isModelLoaded = false
-        KeyboardSharedState.writeIsModelLoaded(false)
-        KeyboardSharedState.writeSelectedModelID(nil)
+        publishSharedState(notifyTranscript: false)
     }
-    
+
+    func deleteModel(_ model: SpeechModelDescriptor) {
+        if selectedModelID == model.id && isModelLoaded {
+            unloadModel()
+        }
+        let path = modelsDirectory.appendingPathComponent(model.localFilename)
+        try? FileManager.default.removeItem(at: path)
+        objectWillChange.send()
+        publishSharedState(notifyTranscript: false)
+    }
+
     func downloadModel(_ model: SpeechModelDescriptor) {
         guard !isDownloading else { return }
         guard let url = model.downloadURL else { return }
-        
+
         isDownloading = true
         downloadProgress = 0
-        
         let destinationURL = modelsDirectory.appendingPathComponent(model.localFilename)
-        
         try? FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
-        
-        // Store session to prevent deallocation
-        downloadSession = URLSession(configuration: .default, delegate: DownloadDelegate(appState: self), delegateQueue: nil)
+
+        downloadSession = URLSession(
+            configuration: .default,
+            delegate: DownloadDelegate(appState: self),
+            delegateQueue: nil
+        )
         downloadTask = downloadSession?.downloadTask(with: url) { [weak self] tempURL, response, error in
+            guard let self else { return }
+            let result = self.saveDownloadedModel(
+                temporaryURL: tempURL,
+                response: response,
+                error: error,
+                destinationURL: destinationURL
+            )
             DispatchQueue.main.async {
-                self?.isDownloading = false
-                
-                if let error = error {
-                    self?.errorMessage = "Download failed: \(error.localizedDescription)"
-                    self?.status = .error
-                    return
-                }
-                
-                guard let tempURL = tempURL else {
-                    self?.errorMessage = "Download failed: No file received"
-                    self?.status = .error
-                    return
-                }
-                
-                do {
-                    if FileManager.default.fileExists(atPath: destinationURL.path) {
-                        try FileManager.default.removeItem(at: destinationURL)
-                    }
-                    try FileManager.default.moveItem(at: tempURL, to: destinationURL)
-                    self?.downloadProgress = 1.0
-                    self?.selectedModelID = model.id
-                    self?.loadModel()
-                } catch {
-                    self?.errorMessage = "Failed to save model: \(error.localizedDescription)"
-                    self?.status = .error
-                    KeyboardSharedState.writeStatusRaw(Int(Status.error.rawValue))
+                self.downloadTask = nil
+                self.downloadSession?.finishTasksAndInvalidate()
+                self.downloadSession = nil
+                self.isDownloading = false
+
+                switch result {
+                case .success:
+                    self.downloadProgress = 1.0
+                    self.selectedModelID = model.id
+                    self.loadModel()
+                case .failure(let err as URLError) where err.code == .cancelled:
+                    self.downloadProgress = 0
+                case .failure(let err):
+                    self.errorMessage = "Download failed: \(err.localizedDescription)"
+                    self.status = .error
+                    self.publishSharedState(notifyTranscript: false)
                 }
             }
         }
         downloadTask?.resume()
     }
-    
+
     func cancelDownload() {
         downloadTask?.cancel()
         downloadTask = nil
@@ -382,41 +849,68 @@ class AppState: ObservableObject {
         isDownloading = false
         downloadProgress = 0
     }
-    
-    func copyToClipboard() {
-        UIPasteboard.general.string = latestTranscriptText
+
+    private func saveDownloadedModel(
+        temporaryURL: URL?,
+        response: URLResponse?,
+        error: Error?,
+        destinationURL: URL
+    ) -> Result<Void, Error> {
+        if let error { return .failure(error) }
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            return .failure(ModelDownloadError.httpStatus(http.statusCode))
+        }
+        guard let temporaryURL else { return .failure(ModelDownloadError.emptyResponse) }
+
+        do {
+            if FileManager.default.fileExists(atPath: destinationURL.path) {
+                _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: temporaryURL)
+            } else {
+                try FileManager.default.moveItem(at: temporaryURL, to: destinationURL)
+            }
+            return .success(())
+        } catch {
+            return .failure(error)
+        }
     }
-    
+
+    // MARK: - Transcript Log & Clipboard
+
+    func copyToClipboard(_ text: String? = nil) {
+        UIPasteboard.general.string = text ?? latestTranscriptText
+    }
+
     func clearTranscript() {
-        if let app = app {
+        if let app {
             _ = whispy_log_clear(app)
         }
+        stableTranscript = ""
+        unstableTranscript = ""
         lastTranscript = ""
         transcriptLog.removeAll()
         status = .idle
+        publishSharedState(notifyTranscript: false)
     }
 
     private func appendTranscriptLogEntry(_ transcript: String, persistToStore: Bool) {
-        let normalizedTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalizedTranscript.isEmpty else {
-            return
-        }
+        let normalized = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return }
 
-        if persistToStore, let app = app {
-            normalizedTranscript.withCString { textPtr in
-                let text = whispy_string_s(ptr: textPtr, len: normalizedTranscript.utf8.count)
-                _ = whispy_log_transcript(app, text)
+        if persistToStore, let app {
+            normalized.withCString { ptr in
+                let value = whispy_string_s(ptr: ptr, len: normalized.utf8.count)
+                _ = whispy_log_transcript(app, value)
             }
         }
 
-        transcriptLog.insert(TranscriptLogEntry(text: normalizedTranscript, createdAt: Date()), at: 0)
+        transcriptLog.insert(TranscriptLogEntry(text: normalized, createdAt: Date()), at: 0)
         if transcriptLog.count > transcriptLogLimit {
             transcriptLog.removeLast(transcriptLog.count - transcriptLogLimit)
         }
     }
 
     private func loadTranscriptLogFromStore() {
-        guard let app = app else { return }
+        guard let app else { return }
 
         let jsonString = whispy_log_recent_json(app, transcriptLogLimit)
         defer { whispy_string_free(jsonString) }
@@ -427,18 +921,59 @@ class AppState: ObservableObject {
         }
 
         let data = Data(bytes: ptr, count: jsonString.len)
-        let decoder = JSONDecoder()
-        guard let entries = try? decoder.decode([TranscriptLogStoreEntry].self, from: data) else {
+        guard let entries = try? JSONDecoder().decode([TranscriptLogStoreEntry].self, from: data) else {
             transcriptLog = []
             return
         }
 
         transcriptLog = entries.map { entry in
             TranscriptLogEntry(
-                text: entry.text,
+                text: entry.formattedText ?? entry.text,
                 createdAt: Date(timeIntervalSince1970: Double(entry.createdAtUnixMs) / 1000.0)
             )
         }
+    }
+
+    // MARK: - C String Helpers
+
+    private static func copyWhispyString(_ value: whispy_string_s) -> String {
+        guard let ptr = value.ptr, value.len > 0 else { return "" }
+        return String(decoding: UnsafeRawBufferPointer(start: ptr, count: value.len), as: UTF8.self)
+    }
+
+    private static func copyOptionalWhispyString(_ value: whispy_string_s) -> String? {
+        guard let ptr = value.ptr, value.len > 0 else { return nil }
+        return String(decoding: UnsafeRawBufferPointer(start: ptr, count: value.len), as: UTF8.self)
+    }
+
+    private static func mapTranscriptPhase(_ phase: whispy_transcript_phase_e) -> TranscriptPhase {
+        switch phase {
+        case WHISPY_TRANSCRIPT_CLEANING: return .cleaning
+        case WHISPY_TRANSCRIPT_FINAL: return .final
+        default: return .recognizing
+        }
+    }
+}
+
+// MARK: - Models & Supporting Types
+
+/// Tracks whether a keyboard-triggered recording arrived while the default
+/// speech model was still loading asynchronously on cold start.
+struct PendingModelLoadRecordingGate: Equatable {
+    private(set) var hasPendingKeyboardStart: Bool = false
+
+    mutating func enqueueKeyboardStart() {
+        hasPendingKeyboardStart = true
+    }
+
+    mutating func clear() {
+        hasPendingKeyboardStart = false
+    }
+
+    mutating func completeModelLoad(succeeded: Bool) -> Bool {
+        let shouldStart = succeeded && hasPendingKeyboardStart
+        hasPendingKeyboardStart = false
+        return shouldStart
     }
 }
 
@@ -451,14 +986,16 @@ struct TranscriptLogEntry: Identifiable {
 private struct TranscriptLogStoreEntry: Decodable {
     let createdAtUnixMs: Int64
     let text: String
+    let formattedText: String?
 
     enum CodingKeys: String, CodingKey {
         case createdAtUnixMs = "created_at_unix_ms"
         case text
+        case formattedText = "formatted_text"
     }
 }
 
-private let defaultSpeechModelID = "whisper-small"
+private let defaultMobileSpeechModelID = "whisper-base.en"
 
 func resolveLegacyStoredModelID(_ storedValue: String) -> String {
     switch storedValue {
@@ -494,7 +1031,7 @@ struct SpeechModelDescriptor: Identifiable, Equatable {
         id = String(cString: idPtr)
         displayName = String(cString: displayNamePtr)
         family = String(cString: familyPtr)
-        runtime = ModelRuntime(cValue: rawDescriptor.runtime)
+        runtime = ModelRuntime(cValue: rawDescriptor.runtime, family: family, id: id)
         localFilename = String(cString: localFilenamePtr)
         if let downloadURLPtr = rawDescriptor.download_url {
             downloadURL = URL(string: String(cString: downloadURLPtr))
@@ -506,8 +1043,25 @@ struct SpeechModelDescriptor: Identifiable, Equatable {
         availableOnThisDevice = rawDescriptor.available_on_this_device
     }
 
+    var isEnglishOnly: Bool {
+        id.hasSuffix(".en") || id.hasSuffix("-en")
+    }
+
+    var isMobileRecommended: Bool {
+        runtime == .tinyasr || id == "whisper-tiny.en" || id == "whisper-base.en"
+    }
+
+    var shortLabel: String {
+        if runtime == .tinyasr { return "TinyASR" }
+        return displayName
+            .replacingOccurrences(of: "Whisper ", with: "")
+            .components(separatedBy: " (")
+            .first ?? displayName
+    }
+
     var detailsText: String {
-        "\(family.capitalized) • \(formattedSize)"
+        let runtimeLabel = runtime == .tinyasr ? "TinyASR • Low RAM" : family.capitalized
+        return "\(runtimeLabel) • \(formattedSize)"
     }
 
     private var formattedSize: String {
@@ -526,17 +1080,30 @@ enum ModelRuntime: String {
     case coreml = "Core ML"
     case onnx = "ONNX"
     case server = "Server"
+    case tinyasr = "TinyASR"
 
-    init(cValue: whispy_model_runtime_e) {
+    init(cValue: whispy_model_runtime_e, family: String = "", id: String = "") {
+        if family.lowercased().contains("tinyasr") || id.lowercased().hasPrefix("tinyasr") || cValue.rawValue == 4 {
+            self = .tinyasr
+            return
+        }
         switch cValue {
-        case WHISPY_MODEL_RUNTIME_COREML:
-            self = .coreml
-        case WHISPY_MODEL_RUNTIME_ONNX:
-            self = .onnx
-        case WHISPY_MODEL_RUNTIME_SERVER:
-            self = .server
-        default:
-            self = .whisperCpp
+        case WHISPY_MODEL_RUNTIME_COREML: self = .coreml
+        case WHISPY_MODEL_RUNTIME_ONNX: self = .onnx
+        case WHISPY_MODEL_RUNTIME_SERVER: self = .server
+        default: self = .whisperCpp
+        }
+    }
+}
+
+private enum ModelDownloadError: LocalizedError {
+    case emptyResponse
+    case httpStatus(Int)
+
+    var errorDescription: String? {
+        switch self {
+        case .emptyResponse: return "No file was received."
+        case .httpStatus(let code): return "The server returned HTTP \(code)."
         }
     }
 }
@@ -544,32 +1111,45 @@ enum ModelRuntime: String {
 private class DownloadDelegate: NSObject, URLSessionDownloadDelegate, URLSessionDataDelegate {
     weak var appState: AppState?
     private var expectedBytes: Int64 = 0
-    
+
     init(appState: AppState) {
         self.appState = appState
     }
-    
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        // Handle case where server doesn't send Content-Length
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
         let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : expectedBytes
         let progress: Double
         if expected > 0 {
             progress = Double(totalBytesWritten) / Double(expected)
         } else {
-            // Indeterminate - use bytes written as rough indicator (capped)
             progress = min(0.99, Double(totalBytesWritten) / Double(100_000_000))
         }
         DispatchQueue.main.async {
             self.appState?.downloadProgress = progress
         }
     }
-    
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
         expectedBytes = response.expectedContentLength
         completionHandler(.allow)
     }
-    
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {}
 }
 
 enum Status: Int {
@@ -579,7 +1159,7 @@ enum Status: Int {
     case formatting = 3
     case ready = 4
     case error = 5
-    
+
     init(cValue: whispy_status_e) {
         self = Status(rawValue: Int(cValue.rawValue)) ?? .idle
     }
@@ -590,9 +1170,9 @@ enum Tone: String, CaseIterable, Identifiable {
     case formal = "Formal"
     case casual = "Casual"
     case code = "Code"
-    
+
     var id: String { rawValue }
-    
+
     var cValue: whispy_tone_e {
         switch self {
         case .neutral: return WHISPY_TONE_NEUTRAL
@@ -601,7 +1181,7 @@ enum Tone: String, CaseIterable, Identifiable {
         case .code: return WHISPY_TONE_CODE
         }
     }
-    
+
     var icon: String {
         switch self {
         case .neutral: return "text.alignleft"
@@ -610,7 +1190,7 @@ enum Tone: String, CaseIterable, Identifiable {
         case .code: return "chevron.left.forwardslash.chevron.right"
         }
     }
-    
+
     var description: String {
         switch self {
         case .neutral: return "Standard transcription"

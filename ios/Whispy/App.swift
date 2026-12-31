@@ -4,34 +4,35 @@ import WhispyKit
 @main
 struct WhispyApp: App {
     @StateObject private var appState = AppState()
-    
+    @Environment(\.scenePhase) private var scenePhase
+
     init() {
-#if targetEnvironment(simulator)
+        #if targetEnvironment(simulator)
         setenv("GGML_METAL_DISABLE", "1", 1)
-#endif
+        #endif
         let result = whispy_init()
         guard result == 0 else {
             fatalError("Failed to initialize Whispy core")
         }
     }
-    
+
     var body: some Scene {
         WindowGroup {
             ContentView()
                 .environmentObject(appState)
                 .onOpenURL { url in
-                    handleOpenURL(url)
+                    appState.handleIncomingURL(url)
                 }
-        }
-    }
-
-    private func handleOpenURL(_ url: URL) {
-        guard url.scheme == "whispy" else { return }
-        guard url.host == "record" else { return }
-        if appState.isRecording {
-            appState.stopRecording()
-        } else {
-            appState.startRecording()
+                .onChange(of: scenePhase) { _, phase in
+                    switch phase {
+                    case .background:
+                        appState.handleSceneBackgrounded()
+                    case .active:
+                        appState.handleSceneActive()
+                    default:
+                        break
+                    }
+                }
         }
     }
 }
