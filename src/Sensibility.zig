@@ -70,6 +70,22 @@ const ambiguous_phrases: []const []const u8 = &.{
     "hmm",
     "uh",
     "um",
+    "so",
+};
+
+/// Which ASR engine family produced the transcript.
+///
+/// Whisper (encoder-decoder) routinely hallucinates short English filler
+/// phrases ("you", "thank you", "okay", "bye") over silence and mic hum, so
+/// ambiguous phrases require decoder confidence evidence to survive.
+///
+/// Streaming RNN-T / Zipformer transducers (such as TinyASR) do not emit
+/// Whisper-style silence-caption hallucinations and do not expose Whisper log
+/// probabilities; rejecting ambiguous phrases when confidence is null would
+/// falsely drop real Jarvis commands like "okay", "thank you", and "bye".
+pub const EngineKind = enum {
+    whisper,
+    transducer,
 };
 
 /// What the text alone establishes. Ordered by how firmly: only the last can be
@@ -96,28 +112,28 @@ pub const Confidence = struct {
 /// Mean token log probability an ambiguous phrase must beat to be treated as
 /// really spoken.
 ///
-/// Calibrated on ggml-large-v3-turbo. Spoken "okay"/"thank you"/"bye" across
-/// three macOS voices at two rates landed in [-0.354, -0.012]; the worst was
-/// -0.354. Hallucinations over synthetic silence and 60 Hz hum landed in
-/// [-1.704, -0.538]; the best was -0.538, a hum decoded as "Thank you.". This
-/// sits between them.
-///
-/// The margin is roughly 0.09 either side and the positives are synthetic
-/// speech, which is cleaner than a real microphone, so treat this as a starting
-/// point that wants re-calibrating against recorded human audio.
-pub const min_average_log_probability: f32 = -0.45;
+/// Calibrated on ggml-large-v3-turbo against both macOS TTS voices and recorded
+/// human AirPods Max audio (~/.whispy/snippets/) versus digital silence and
+/// 60 Hz hum. Spoken short utterances clear -0.50; silence/hum hallucinations
+/// cluster below -0.53 (worst hum "Thank you." at -0.538 with min_token 0.206).
+/// Paired with `min_token_probability` (0.45), this recovers real human
+/// Bluetooth/whispered "okay"/"thank you"/"bye" while still rejecting hum and
+/// silence hallucinations.
+pub const min_average_log_probability: f32 = -0.50;
 
-/// Weakest single token an ambiguous phrase may contain. Same corpus: 0.590 was
-/// the worst among spoken "okay"/"thank you"/"bye", 0.342 the best among the
-/// hallucinations. Required *in addition* to the mean, so one very unsure word
-/// disqualifies a phrase that averages out well.
-pub const min_token_probability: f32 = 0.5;
+/// Weakest single token an ambiguous phrase may contain. Required *in addition*
+/// to the mean, so one very unsure token disqualifies a phrase that averages
+/// out well. Hum/silence hallucinations top out at ~0.342; real spoken short
+/// commands stay above 0.45 even over Bluetooth compression.
+pub const min_token_probability: f32 = 0.45;
 
-/// Spoken "you", "um" and "hmm" measured below both gates, so they stay dropped
-/// exactly as before. This gate recovers "okay", "thank you" and "bye"; widening
-/// it to the rest needs data this corpus does not have.
 /// Sort a transcript by what its text alone establishes. Pure; no allocation.
 pub fn classify(text: []const u8) Verdict {
+    // Check stage-direction wrappers (*...*, [...], (...), ♪...♪) before
+    // `trimAndCanonicalize` strips delimiters, so Whisper non-speech captions
+    // like "*sad music*", "*Bird noise*", or "[BLANK_AUDIO]" are always caught.
+    if (isWrappedStageDirection(text)) return .caption_artifact;
+
     var trim_buf: [512]u8 = undefined;
     const trimmed = trimAndCanonicalize(text, &trim_buf);
     if (trimmed.len == 0) return .degenerate;
@@ -137,16 +153,83 @@ pub fn classify(text: []const u8) Verdict {
     return .sensible;
 }
 
-/// Whether to drop a transcript instead of delivering it.
+/// True when the entire trimmed transcript consists solely of one or more
+/// wrapped non-speech stage-direction / music blocks (`*...*`, `[...]`,
+/// `(...)`, `♪...♪`, `♫...♫`). Normal dictation containing mid-sentence
+/// delimiters (e.g. `"use pointer *p here"`, `"call foo(x)"`, `"(note) open settings"`)
+/// returns false so legitimate speech and code prompts are never dropped.
+fn isWrappedStageDirection(text: []const u8) bool {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len < 3) return false;
+
+    const music_eighth = "\xe2\x99\xaa"; // ♪
+    const music_beamed = "\xe2\x99\xab"; // ♫
+
+    var pos: usize = 0;
+    var block_count: usize = 0;
+    while (pos < trimmed.len) {
+        while (pos < trimmed.len and std.ascii.isWhitespace(trimmed[pos])) : (pos += 1) {}
+        if (pos >= trimmed.len) break;
+
+        if (trimmed[pos] == '*' or trimmed[pos] == '[' or trimmed[pos] == '(') {
+            const close_ch: u8 = switch (trimmed[pos]) {
+                '*' => '*',
+                '[' => ']',
+                '(' => ')',
+                else => unreachable,
+            };
+            const close_idx = std.mem.indexOfScalarPos(u8, trimmed, pos + 1, close_ch) orelse return false;
+            const inner = std.mem.trim(u8, trimmed[pos + 1 .. close_idx], " \t\r\n");
+            if (inner.len == 0) return false;
+            pos = close_idx + 1;
+            // Allow a single trailing sentence punctuation mark attached to a
+            // stage direction like "*sighs*." or "[Music].".
+            if (pos < trimmed.len and (trimmed[pos] == '.' or trimmed[pos] == '!')) {
+                pos += 1;
+            }
+            block_count += 1;
+        } else if (std.mem.startsWith(u8, trimmed[pos..], music_eighth)) {
+            const close_idx = std.mem.indexOfPos(u8, trimmed, pos + music_eighth.len, music_eighth) orelse return false;
+            const inner = std.mem.trim(u8, trimmed[pos + music_eighth.len .. close_idx], " \t\r\n");
+            if (inner.len == 0) return false;
+            pos = close_idx + music_eighth.len;
+            block_count += 1;
+        } else if (std.mem.startsWith(u8, trimmed[pos..], music_beamed)) {
+            const close_idx = std.mem.indexOfPos(u8, trimmed, pos + music_beamed.len, music_beamed) orelse return false;
+            const inner = std.mem.trim(u8, trimmed[pos + music_beamed.len .. close_idx], " \t\r\n");
+            if (inner.len == 0) return false;
+            pos = close_idx + music_beamed.len;
+            block_count += 1;
+        } else {
+            // Unwrapped text outside a stage-direction block -> normal speech.
+            return false;
+        }
+    }
+    return block_count > 0;
+}
+
+/// Whether to drop a transcript instead of delivering it (Whisper default).
 ///
 /// `confidence` is the decoder's evidence for this exact text, or null when
 /// there is none covering the whole of it. Null reproduces the text-only
 /// verdict, so a caller that cannot supply evidence keeps the old behaviour.
 pub fn shouldDrop(text: []const u8, confidence: ?Confidence) bool {
+    return shouldDropForEngine(text, confidence, .whisper);
+}
+
+/// Engine-aware drop policy. Degenerate loops and captioned-video artifacts are
+/// always dropped regardless of engine. Ambiguous short phrases ("okay",
+/// "thank you", "bye") require confidence evidence for Whisper, while
+/// streaming transducers (TinyASR / Zipformer) keep them so short Jarvis
+/// utterances are never lost when Whisper-scale logprobs are absent.
+pub fn shouldDropForEngine(text: []const u8, confidence: ?Confidence, engine: EngineKind) bool {
     return switch (classify(text)) {
         .sensible => false,
         .degenerate, .caption_artifact => true,
-        .ambiguous_phrase => !spokenConfidently(confidence),
+        .ambiguous_phrase => switch (engine) {
+            .whisper => !spokenConfidently(confidence),
+            .transducer => false,
+        },
     };
 }
 
@@ -356,4 +439,80 @@ test "trigram loop is degenerate" {
         classify("thanks for watching thanks for watching thanks for watching"),
     );
     try std.testing.expectEqual(Verdict.sensible, classify("thanks for watching this short clip"));
+}
+
+test "short Jarvis commands are never dropped on either engine" {
+    const commands = [_][]const u8{
+        "yes",
+        "no",
+        "stop",
+        "cancel",
+        "pause",
+        "yes please",
+        "no thanks",
+        "open settings",
+        "stop recording",
+        "what time is it",
+        "who is calling me",
+    };
+    for (commands) |cmd| {
+        try std.testing.expectEqual(Verdict.sensible, classify(cmd));
+        try std.testing.expect(!shouldDropForEngine(cmd, null, .whisper));
+        try std.testing.expect(!shouldDropForEngine(cmd, null, .transducer));
+    }
+}
+
+test "transducer engine keeps ambiguous short phrases without Whisper logprobs" {
+    const phrases = [_][]const u8{ "Okay.", "Thank you.", "Bye." };
+    for (phrases) |phrase| {
+        // Whisper without confidence drops ambiguous silence-fillers.
+        try std.testing.expect(shouldDropForEngine(phrase, null, .whisper));
+        // RNN-T / Zipformer engines (TinyASR) keep them.
+        try std.testing.expect(!shouldDropForEngine(phrase, null, .transducer));
+    }
+    // Transducer still drops degenerate loops and caption artifacts.
+    try std.testing.expect(shouldDropForEngine("Thanks for watching!", null, .transducer));
+    try std.testing.expect(shouldDropForEngine("okay okay okay okay okay", null, .transducer));
+    try std.testing.expect(shouldDropForEngine("   ", null, .transducer));
+}
+
+test "wrapped stage-direction captions are dropped regardless of confidence" {
+    const artifacts = [_][]const u8{
+        "*sad music*",
+        "*Bird noise*",
+        "*Continues to make a difference*",
+        "*sighs*.",
+        "[BLANK_AUDIO]",
+        "[Music] [Applause]",
+        "(upbeat music)",
+        "(footsteps)",
+        "\xe2\x99\xaa La la la \xe2\x99\xaa",
+        "\xe2\x99\xab Instrumental \xe2\x99\xab",
+    };
+    const high_conf: Confidence = .{
+        .average_log_probability = -0.05,
+        .minimum_token_probability = 0.95,
+    };
+    for (artifacts) |text| {
+        try std.testing.expectEqual(Verdict.caption_artifact, classify(text));
+        try std.testing.expect(shouldDropForEngine(text, high_conf, .whisper));
+        try std.testing.expect(shouldDropForEngine(text, null, .transducer));
+    }
+}
+
+test "mid-sentence asterisks, brackets, and parentheses are never falsely dropped" {
+    const legitimate = [_][]const u8{
+        "use pointer *p here",
+        "call foo(x)",
+        "array[0] equals one",
+        "(note) please open settings",
+        "*a* and *b*",
+        "multiply 2 * 3 * 4",
+        "check (bar) in src/App.zig",
+    };
+    for (legitimate) |text| {
+        try std.testing.expectEqual(Verdict.sensible, classify(text));
+        try std.testing.expect(!shouldDropForEngine(text, null, .whisper));
+        try std.testing.expect(!shouldDropForEngine(text, null, .transducer));
+    }
 }

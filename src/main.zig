@@ -7,13 +7,38 @@ const asr = @import("asr");
 const c = @import("c_api.zig");
 const App = @import("App.zig");
 
+pub const Sensibility = @import("Sensibility.zig");
+pub const Postprocess = @import("Postprocess.zig");
+pub const LlamaClient = if (builtin.os.tag == .macos) @import("llm/LlamaClient.zig") else void;
+pub const audio = @import("audio");
+
 pub const version = "0.1.0";
 
 const GPA = std.heap.DebugAllocator(.{});
+const InitMutex = struct {
+    inner: std.atomic.Mutex = .unlocked,
+
+    fn lock(self: *InitMutex) void {
+        while (!self.inner.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    fn unlock(self: *InitMutex) void {
+        self.inner.unlock();
+    }
+};
+
+var init_mutex: InitMutex = .{};
+var init_refcount: usize = 0;
 var gpa: ?GPA = null;
 var global_allocator: ?std.mem.Allocator = null;
 
-fn getAllocator() std.mem.Allocator {
+fn getGlobalAllocator() ?std.mem.Allocator {
+    init_mutex.lock();
+    defer init_mutex.unlock();
+    return global_allocator;
+}
+
+fn getAllocatorLocked() std.mem.Allocator {
     // Release mode: use libc allocator (faster, thread-safe)
     if (comptime builtin.mode != .Debug) {
         if (comptime builtin.link_libc) {
@@ -28,21 +53,34 @@ fn getAllocator() std.mem.Allocator {
 }
 
 pub export fn whispy_init() c_int {
-    if (comptime builtin.mode == .Debug) {
-        gpa = GPA{};
-        std.log.info("whispy: using GPA allocator (debug mode)", .{});
-    } else {
-        std.log.info("whispy: using c_allocator (release mode)", .{});
+    init_mutex.lock();
+    defer init_mutex.unlock();
+
+    if (init_refcount == 0) {
+        if (comptime builtin.mode == .Debug) {
+            gpa = GPA{};
+            std.log.info("whispy: using GPA allocator (debug mode)", .{});
+        } else {
+            std.log.info("whispy: using c_allocator (release mode)", .{});
+        }
+        global_allocator = getAllocatorLocked();
     }
-    global_allocator = getAllocator();
+    init_refcount += 1;
     return 0;
 }
 
 pub export fn whispy_deinit() void {
-    global_allocator = null;
-    if (gpa) |*g| {
-        _ = g.deinit();
-        gpa = null;
+    init_mutex.lock();
+    defer init_mutex.unlock();
+
+    if (init_refcount == 0) return;
+    init_refcount -= 1;
+    if (init_refcount == 0) {
+        global_allocator = null;
+        if (gpa) |*g| {
+            _ = g.deinit();
+            gpa = null;
+        }
     }
 }
 
@@ -51,7 +89,7 @@ pub export fn whispy_version() c.String {
 }
 
 pub export fn whispy_app_new(config: ?*const c.RuntimeConfig) ?*App {
-    const alloc = global_allocator orelse return null;
+    const alloc = getGlobalAllocator() orelse return null;
     const cfg = config orelse return null;
 
     const app = App.init(alloc, cfg.*) catch |err| {
@@ -66,7 +104,7 @@ pub export fn whispy_app_new(config: ?*const c.RuntimeConfig) ?*App {
 
 pub export fn whispy_app_free(app: ?*App) void {
     const a = app orelse return;
-    const alloc = global_allocator orelse return;
+    const alloc = getGlobalAllocator() orelse return;
     a.deinit();
     alloc.destroy(a);
 }
@@ -169,7 +207,7 @@ pub export fn whispy_audio_device_at(
 
 pub export fn whispy_audio_device_descriptor_free(device: ?*c.AudioDeviceDescriptor) void {
     const d = device orelse return;
-    const alloc = global_allocator orelse return;
+    const alloc = getGlobalAllocator() orelse return;
     d.id.deinit(alloc);
     d.name.deinit(alloc);
     d.kind.deinit(alloc);
@@ -294,7 +332,7 @@ pub export fn whispy_log_clear(app: ?*App) bool {
 }
 
 pub export fn whispy_string_free(str: c.String) void {
-    str.deinit(global_allocator orelse return);
+    str.deinit(getGlobalAllocator() orelse return);
 }
 
 test "init and deinit" {
