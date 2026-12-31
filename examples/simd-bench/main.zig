@@ -89,7 +89,7 @@ fn vectorStats(samples: []const f32) struct { f32, f64 } {
     return .{ simd.maxAbs(samples), simd.sumOfSquaresWide(samples) };
 }
 
-/// The shape `trimSilenceBounds` actually runs: a 160-sample window advancing
+/// The shape `trimSilenceBounds` originally ran: a 160-sample window advancing
 /// by 80, so every sample is squared twice.
 fn windowScan(samples: []const f32, comptime vectorized: bool) usize {
     const window: usize = 160;
@@ -103,6 +103,82 @@ fn windowScan(samples: []const f32, comptime vectorized: bool) usize {
         if (e / @as(f32, window) > 1e9) hits += 1;
     }
     return hits;
+}
+
+/// Original scalar `f64` linear resampler from `src/audio/resample.zig`.
+fn scalarResample(src: []const f32, dst: []f32, ratio: f64) void {
+    for (0..dst.len) |i| {
+        const src_idx = @as(f64, @floatFromInt(i)) * ratio;
+        const idx: usize = @intFromFloat(src_idx);
+        const frac = src_idx - @as(f64, @floatFromInt(idx));
+        if (idx + 1 < src.len) {
+            dst[i] = src[idx] * @as(f32, @floatCast(1.0 - frac)) +
+                src[idx + 1] * @as(f32, @floatCast(frac));
+        } else {
+            dst[i] = src[idx];
+        }
+    }
+}
+
+/// Original runtime-cos/sin scalar radix-2 FFT from `src/audio/spectrum.zig`.
+fn scalarAnalyzeSpectrum1024(samples: *const [1024]f32) [512]u8 {
+    const Complex = struct { re: f32, im: f32 };
+    const fft_size: usize = 1024;
+    const bin_count: usize = 512;
+    const floor_db: f32 = -100.0;
+    const ceiling_db: f32 = -20.0;
+
+    var values: [fft_size]Complex = undefined;
+    for (samples, 0..) |sample, index| {
+        const phase = 2.0 * std.math.pi * @as(f32, @floatFromInt(index)) /
+            @as(f32, @floatFromInt(fft_size - 1));
+        const window = 0.5 - 0.5 * @cos(phase);
+        values[index] = .{ .re = sample * window, .im = 0 };
+    }
+
+    var swapped: usize = 0;
+    for (1..fft_size) |index| {
+        var bit: usize = fft_size >> 1;
+        while (swapped & bit != 0) : (bit >>= 1) swapped ^= bit;
+        swapped ^= bit;
+        if (index < swapped) std.mem.swap(Complex, &values[index], &values[swapped]);
+    }
+
+    var span: usize = 2;
+    while (span <= fft_size) : (span <<= 1) {
+        const angle = -2.0 * std.math.pi / @as(f32, @floatFromInt(span));
+        const step = Complex{ .re = @cos(angle), .im = @sin(angle) };
+        const half = span / 2;
+        var start: usize = 0;
+        while (start < fft_size) : (start += span) {
+            var twiddle = Complex{ .re = 1, .im = 0 };
+            for (0..half) |offset| {
+                const even = values[start + offset];
+                const os = values[start + offset + half];
+                const odd = Complex{
+                    .re = os.re * twiddle.re - os.im * twiddle.im,
+                    .im = os.re * twiddle.im + os.im * twiddle.re,
+                };
+                values[start + offset] = .{ .re = even.re + odd.re, .im = even.im + odd.im };
+                values[start + offset + half] = .{ .re = even.re - odd.re, .im = even.im - odd.im };
+                twiddle = .{
+                    .re = twiddle.re * step.re - twiddle.im * step.im,
+                    .im = twiddle.re * step.im + twiddle.im * step.re,
+                };
+            }
+        }
+    }
+
+    var result: [bin_count]u8 = undefined;
+    const amplitude_scale = 4.0 / @as(f32, @floatFromInt(fft_size));
+    for (&result, 0..) |*intensity, bin| {
+        const v = values[bin];
+        const mag = @sqrt(v.re * v.re + v.im * v.im) * amplitude_scale;
+        const db = 20.0 * std.math.log10(@max(mag, 1.0e-10));
+        const norm = std.math.clamp((db - floor_db) / (ceiling_db - floor_db), 0.0, 1.0);
+        intensity.* = @intFromFloat(@round(norm * 255.0));
+    }
+    return result;
 }
 
 fn report(name: []const u8, scalar_ns: u64, vector_ns: u64) void {
@@ -246,5 +322,63 @@ pub fn main() !void {
         start = nanos();
         for (0..reps) |_| std.mem.doNotOptimizeAway(vectorStats(samples));
         report("audioStats 1 vs 2 pass", scalar_ns, nanos() - start);
+    }
+
+    {
+        // Overlapping 160-sample SIMD scan (old) vs non-overlapping 80-sample half-window scan (new).
+        var start = nanos();
+        for (0..reps) |_| std.mem.doNotOptimizeAway(windowScan(samples, true));
+        const old_ns = nanos() - start;
+        start = nanos();
+        for (0..reps) |_| std.mem.doNotOptimizeAway(simd.findSpeechStart(samples, 160, 1e9 * 160.0));
+        report("trimSilence half-win", old_ns, nanos() - start);
+    }
+
+    {
+        // 48 kHz -> 16 kHz (3:1): 480k input -> 160k output.
+        const out3 = scratch[0 .. sample_count / 3];
+        var start = nanos();
+        for (0..reps) |_| {
+            scalarResample(samples, out3, 3.0);
+            std.mem.doNotOptimizeAway(out3.ptr);
+        }
+        const scalar_ns = nanos() - start;
+        start = nanos();
+        for (0..reps) |_| {
+            simd.decimate3x(samples, out3);
+            std.mem.doNotOptimizeAway(out3.ptr);
+        }
+        report("resample 48k->16k", scalar_ns, nanos() - start);
+    }
+
+    {
+        // 44.1 kHz -> 16 kHz: 480k input -> ~174k output.
+        const ratio: f64 = 44100.0 / 16000.0;
+        const out_len: usize = @intFromFloat(@as(f64, @floatFromInt(sample_count)) / ratio);
+        const out_lin = scratch[0..out_len];
+        var start = nanos();
+        for (0..reps) |_| {
+            scalarResample(samples, out_lin, ratio);
+            std.mem.doNotOptimizeAway(out_lin.ptr);
+        }
+        const scalar_ns = nanos() - start;
+        start = nanos();
+        for (0..reps) |_| {
+            simd.resampleLinear(samples, out_lin, ratio);
+            std.mem.doNotOptimizeAway(out_lin.ptr);
+        }
+        report("resample 44.1k->16k", scalar_ns, nanos() - start);
+    }
+
+    {
+        // 1024-pt Hann + FFT + dB scaling across 5000 frames (~160 s of spectrogram).
+        const fft_reps: usize = 5000;
+        const frame: *const [1024]f32 = samples[0..1024];
+        var start = nanos();
+        for (0..fft_reps) |_| std.mem.doNotOptimizeAway(scalarAnalyzeSpectrum1024(frame));
+        const scalar_ns = nanos() - start;
+        start = nanos();
+        for (0..fft_reps) |_| std.mem.doNotOptimizeAway(simd.analyzeSpectrum1024(frame, -100.0, -20.0));
+        report("spectrum analyze 1024", scalar_ns, nanos() - start);
     }
 }

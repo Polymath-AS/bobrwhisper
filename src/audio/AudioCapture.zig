@@ -400,6 +400,15 @@ pub const TrimBounds = vad.TrimBounds;
 pub const trimSilenceBounds = vad.trimSilenceBounds;
 pub const computeNoiseFloor = vad.computeNoiseFloor;
 pub const peakNormalize = level.peakNormalize;
+pub const peakNormalizeWithMaxGain = level.peakNormalizeWithMaxGain;
+pub const normalizeAdaptive = level.normalizeAdaptive;
+pub const normalizeAdaptiveWithMaxGain = level.normalizeAdaptiveWithMaxGain;
+pub const default_max_gain = level.default_max_gain;
+pub const highPass80Hz = audio.highPass80Hz;
+pub const removeDcAndRumble = audio.removeDcAndRumble;
+pub const denoiseInPlace = audio.denoiseInPlace;
+pub const prepareForAsr = audio.prepareForAsr;
+pub const PrepareOptions = audio.PrepareOptions;
 pub const resample = audio.resample;
 
 const FakeBackend = struct {

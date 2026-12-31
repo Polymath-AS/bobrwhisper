@@ -10,9 +10,9 @@ const simd = @import("simd.zig");
 /// The rate every ASR path in this project expects.
 pub const asr_sample_rate: u32 = 16000;
 
-/// Linear interpolation between neighbouring input samples. Good enough for
-/// speech headed into an ASR model, which downmixes to a mel spectrogram
-/// anyway; a polyphase filter would cost more than it buys here.
+/// Resample mono f32 audio from `from_rate` to `to_rate`.
+/// Uses a SIMD 3:1 anti-aliased decimator fast path for 48 kHz -> 16 kHz (or
+/// any exact 3× downsampling) and a branch-free SIMD linear resampler otherwise.
 pub fn resample(
     allocator: std.mem.Allocator,
     samples: []const f32,
@@ -28,18 +28,12 @@ pub fn resample(
     const ratio = from_rate / to_rate;
     const new_len: usize = @intFromFloat(@as(f64, @floatFromInt(samples.len)) / ratio);
     const output = try allocator.alloc(f32, new_len);
+    if (new_len == 0) return output;
 
-    for (0..new_len) |i| {
-        const src_idx = @as(f64, @floatFromInt(i)) * ratio;
-        const idx: usize = @intFromFloat(src_idx);
-        const frac = src_idx - @as(f64, @floatFromInt(idx));
-
-        if (idx + 1 < samples.len) {
-            output[i] = samples[idx] * @as(f32, @floatCast(1.0 - frac)) +
-                samples[idx + 1] * @as(f32, @floatCast(frac));
-        } else {
-            output[i] = samples[idx];
-        }
+    if (from_rate == to_rate * 3.0 and samples.len >= new_len * 3) {
+        simd.decimate3x(samples, output);
+    } else {
+        simd.resampleLinear(samples, output, ratio);
     }
 
     return output;
@@ -150,4 +144,107 @@ test "toAsrFormat at 16 kHz mono still returns an owned buffer" {
     const out = try toAsrFormat(std.testing.allocator, &input, 1, 16000);
     defer std.testing.allocator.free(out);
     try std.testing.expectEqualSlices(f32, &input, out);
+}
+
+test "SIMD 3:1 decimator matches scalar box average across tail lengths and rejects 16 kHz aliasing" {
+    // 1. Exact match against scalar 3-tap average across all tail lengths 0..31.
+    for (0..32) |out_len| {
+        const in_len = out_len * 3;
+        const input = try std.testing.allocator.alloc(f32, in_len);
+        defer std.testing.allocator.free(input);
+        for (input, 0..) |*s, idx| {
+            s.* = @sin(@as(f32, @floatFromInt(idx)) * 0.17) * 0.7;
+        }
+        const got = try resample(std.testing.allocator, input, 48000, 16000);
+        defer std.testing.allocator.free(got);
+        try std.testing.expectEqual(out_len, got.len);
+        for (got, 0..) |sample, i| {
+            const want = (input[i * 3] + input[i * 3 + 1] + input[i * 3 + 2]) / 3.0;
+            try std.testing.expectApproxEqAbs(want, sample, 1e-6);
+        }
+    }
+
+    // 2. Anti-aliasing: a 16 kHz sine at 48 kHz (period 3 samples) sums to 0 per triple.
+    var alias_tone: [480]f32 = undefined;
+    for (&alias_tone, 0..) |*s, i| {
+        const phase = 2.0 * std.math.pi * 16000.0 * @as(f64, @floatFromInt(i)) / 48000.0;
+        s.* = @floatCast(@sin(phase));
+    }
+    const decimated = try resample(std.testing.allocator, &alias_tone, 48000, 16000);
+    defer std.testing.allocator.free(decimated);
+    for (decimated) |sample| {
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), sample, 1e-5);
+    }
+}
+
+test "SIMD linear resampler matches f64 reference across non-integer ratios" {
+    const cases = [_]struct { from: f64, to: f64 }{
+        .{ .from = 44100.0, .to = 16000.0 },
+        .{ .from = 22050.0, .to = 16000.0 },
+        .{ .from = 16000.0, .to = 44100.0 },
+        .{ .from = 32000.0, .to = 16000.0 },
+    };
+
+    var src: [4410]f32 = undefined;
+    for (&src, 0..) |*s, i| {
+        const t = @as(f32, @floatFromInt(i)) / 44100.0;
+        s.* = 0.6 * @sin(2.0 * std.math.pi * 650.0 * t) + 0.25 * @cos(2.0 * std.math.pi * 1850.0 * t);
+    }
+
+    for (cases) |tc| {
+        const got = try resample(std.testing.allocator, &src, tc.from, tc.to);
+        defer std.testing.allocator.free(got);
+
+        const ratio = tc.from / tc.to;
+        const expected_len: usize = @intFromFloat(@as(f64, @floatFromInt(src.len)) / ratio);
+        try std.testing.expectEqual(expected_len, got.len);
+
+        for (got, 0..) |sample, i| {
+            const src_idx = @as(f64, @floatFromInt(i)) * ratio;
+            const idx: usize = @intFromFloat(src_idx);
+            const frac = src_idx - @as(f64, @floatFromInt(idx));
+            const expected: f32 = if (idx + 1 < src.len)
+                src[idx] * @as(f32, @floatCast(1.0 - frac)) + src[idx + 1] * @as(f32, @floatCast(frac))
+            else
+                src[idx];
+            try std.testing.expectApproxEqAbs(expected, sample, 1e-5);
+        }
+    }
+}
+
+test "SIMD linear resampler handles near-integer clock-drift ratios without OOB" {
+    // Regression: fixed-point step rounding up by <= 0.5 ULP/step must never
+    // advance `idx + 1` past `src.len` on either the 4-wide SIMD or scalar tail
+    // paths, including across 4096-sample chunk boundaries.
+    const lengths = [_]usize{ 1, 2, 4, 8, 9, 10, 12, 13, 16, 4096, 4097, 8192 };
+    const rate_pairs = [_]struct { from: f64, to: f64 }{
+        .{ .from = 48000.0, .to = 48000.000005 },
+        .{ .from = 48000.000005, .to = 48000.0 },
+        .{ .from = 16000.0, .to = 16000.000001 },
+        .{ .from = 48000.0, .to = 16000.00001 },
+        .{ .from = 16000.0, .to = 48000.00001 },
+    };
+
+    for (lengths) |len| {
+        const src = try std.testing.allocator.alloc(f32, len);
+        defer std.testing.allocator.free(src);
+        for (src, 0..) |*s, i| {
+            s.* = @sin(@as(f32, @floatFromInt(i)) * 0.13) * 0.5;
+        }
+        for (rate_pairs) |rp| {
+            const got = try resample(std.testing.allocator, src, rp.from, rp.to);
+            defer std.testing.allocator.free(got);
+
+            const ratio = rp.from / rp.to;
+            for (got, 0..) |sample, i| {
+                const src_idx = @as(f64, @floatFromInt(i)) * ratio;
+                const idx: usize = @min(@as(usize, @intFromFloat(src_idx)), src.len - 1);
+                const expected: f32 = if (idx + 1 < src.len) blk: {
+                    const frac = src_idx - @as(f64, @floatFromInt(idx));
+                    break :blk src[idx] * @as(f32, @floatCast(1.0 - frac)) + src[idx + 1] * @as(f32, @floatCast(frac));
+                } else src[idx];
+                try std.testing.expectApproxEqAbs(expected, sample, 1e-4);
+            }
+        }
+    }
 }
