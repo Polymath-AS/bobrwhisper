@@ -362,19 +362,9 @@ test "lint: no legacy bobrwhisper names outside the GitHub repo URL" {
 test "lint: three-library dependency DAG stays shallow and isolated" {
     const allocator = std.testing.allocator;
 
-    // 1) Pure audio library files (reachable from src/audio/main.zig + src/lib_audio.zig):
-    //    must have zero dependency on capture, ASR, whisper, llama, platform audio, or App.
-    const audio_library_files = [_][]const u8{
-        "src/lib_audio.zig",
-        "src/audio/main.zig",
-        "src/audio/simd.zig",
-        "src/audio/wav.zig",
-        "src/audio/vad.zig",
-        "src/audio/level.zig",
-        "src/audio/spectrum.zig",
-        "src/audio/Chunker.zig",
-        "src/audio/resample.zig",
-    };
+    // 1) Pure audio library files (every .zig under src/audio/ except the two
+    //    app-level CoreAudio wrappers, plus src/lib_audio.zig): zero dependency
+    //    on capture, ASR, whisper, llama, platform audio, or App.
     const audio_forbidden = [_][]const u8{
         "capture",
         "asr",
@@ -386,8 +376,44 @@ test "lint: three-library dependency DAG stays shallow and isolated" {
         "App.zig",
         "c_api.zig",
     };
-    for (audio_library_files) |file| {
-        try checkForbiddenImportsInFile(allocator, file, &audio_forbidden);
+    try checkForbiddenImportsInFile(allocator, "src/lib_audio.zig", &audio_forbidden);
+
+    const audio_main = try readFile(allocator, "src/audio/main.zig");
+    defer allocator.free(audio_main);
+
+    {
+        var audio_dir = try std.Io.Dir.cwd().openDir(io(), "src/audio", .{ .iterate = true });
+        defer audio_dir.close(io());
+        var walker = try audio_dir.walk(allocator);
+        defer walker.deinit();
+
+        while (try walker.next(io())) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
+            // App-level macOS CoreAudio wrappers live alongside pure audio helpers.
+            if (std.mem.eql(u8, entry.path, "AudioCapture.zig") or
+                std.mem.eql(u8, entry.path, "AudioDevice.zig"))
+            {
+                continue;
+            }
+            const full_path = try std.fmt.allocPrint(allocator, "src/audio/{s}", .{entry.path});
+            defer allocator.free(full_path);
+            try checkForbiddenImportsInFile(allocator, full_path, &audio_forbidden);
+
+            // Every pure audio submodule must be imported from src/audio/main.zig
+            // so `zig build test-audio` cannot silently skip its tests.
+            if (!std.mem.eql(u8, entry.path, "main.zig")) {
+                const import_needle = try std.fmt.allocPrint(allocator, "\"{s}\"", .{entry.path});
+                defer allocator.free(import_needle);
+                if (std.mem.indexOf(u8, audio_main, import_needle) == null) {
+                    std.debug.print(
+                        "Unwired audio module: {s} is not imported by src/audio/main.zig\n",
+                        .{full_path},
+                    );
+                    return error.UnwiredAudioModule;
+                }
+            }
+        }
     }
 
     // 2) Capture library: may depend on audio, never on ASR/whisper/llama/App.
@@ -535,9 +561,31 @@ test "lint: C ABI error enums are non-exhaustive and struct_size fields are chec
         const enum_body = src[enum_start..enum_end];
         try std.testing.expect(std.mem.indexOf(u8, enum_body, "_,") != null);
 
-        // Any extern struct declaring `struct_size: usize` must be validated with `struct_size != @sizeOf(`.
-        if (std.mem.indexOf(u8, src, "struct_size: usize") != null) {
-            try std.testing.expect(std.mem.indexOf(u8, src, "struct_size != @sizeOf(") != null);
+        // Every extern struct declaring `struct_size: usize` must have its own
+        // `struct_size != @sizeOf(<StructName>)` validation check.
+        const struct_marker = " = extern struct {";
+        var pos: usize = 0;
+        while (std.mem.indexOfPos(u8, src, pos, struct_marker)) |idx| {
+            const body_end = std.mem.indexOfPos(u8, src, idx, "\n};") orelse break;
+            const body = src[idx..body_end];
+            pos = body_end + 3;
+            if (std.mem.indexOf(u8, body, "struct_size: usize") == null) continue;
+
+            // Find the struct identifier right before ` = extern struct {`.
+            const line_start = if (std.mem.lastIndexOfScalar(u8, src[0..idx], '\n')) |nl| nl + 1 else 0;
+            const decl_prefix = std.mem.trim(u8, src[line_start..idx], " \t\r");
+            const name_start = if (std.mem.lastIndexOfScalar(u8, decl_prefix, ' ')) |sp| sp + 1 else 0;
+            const struct_name = decl_prefix[name_start..];
+
+            const check_needle = try std.fmt.allocPrint(allocator, "struct_size != @sizeOf({s})", .{struct_name});
+            defer allocator.free(check_needle);
+            if (std.mem.indexOf(u8, src, check_needle) == null) {
+                std.debug.print(
+                    "Unchecked struct_size in {s}: extern struct `{s}` has no `{s}` validation\n",
+                    .{ path, struct_name, check_needle },
+                );
+                return error.UncheckedStructSize;
+            }
         }
     }
 
