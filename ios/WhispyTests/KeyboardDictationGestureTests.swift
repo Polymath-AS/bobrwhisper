@@ -194,4 +194,159 @@ final class KeyboardDictationGestureTests: XCTestCase {
         XCTAssertTrue(idleOptions.contains(.defaultToSpeaker))
         XCTAssertTrue(idleOptions.contains(.allowBluetoothHFP))
     }
+
+    // MARK: - Main Recorder Hold + Slide Left to Lock Gesture
+
+    func testRecorderThumbHoldAndReleaseStopsRecording() {
+        var gesture = RecorderThumbGesture()
+        XCTAssertEqual(gesture.phase, .idle)
+
+        XCTAssertEqual(gesture.touchDown(at: 10.0, isCurrentlyRecording: false), .startRecording)
+        XCTAssertEqual(gesture.phase, .holding)
+        XCTAssertTrue(gesture.isHolding)
+        XCTAssertFalse(gesture.isLocked)
+
+        // Small leftward movement below 48 pt does not lock.
+        XCTAssertEqual(gesture.dragChanged(translationX: -24.0, at: 10.15), .none)
+        XCTAssertEqual(gesture.phase, .holding)
+        XCTAssertEqual(gesture.lockProgress, 0.5, accuracy: 0.001)
+
+        // Releasing after >= 0.25s while unlocked stops and finalizes recording.
+        XCTAssertEqual(gesture.touchUp(at: 10.45, isCurrentlyRecording: true), .stopRecording)
+        XCTAssertEqual(gesture.phase, .idle)
+        XCTAssertEqual(gesture.lockProgress, 0.0, accuracy: 0.001)
+    }
+
+    func testRecorderThumbSlideLeftLocksHandsFreeAndSecondTapStops() {
+        var gesture = RecorderThumbGesture()
+
+        XCTAssertEqual(gesture.touchDown(at: 1.0, isCurrentlyRecording: false), .startRecording)
+        XCTAssertEqual(gesture.phase, .holding)
+
+        // Sliding right does not progress lock.
+        XCTAssertEqual(gesture.dragChanged(translationX: 40.0, at: 1.1), .none)
+        XCTAssertEqual(gesture.lockProgress, 0.0, accuracy: 0.001)
+
+        // Sliding left >= 48 pt snaps into locked hands-free recording.
+        XCTAssertEqual(gesture.dragChanged(translationX: -48.0, at: 1.2), .lockRecording)
+        XCTAssertEqual(gesture.phase, .locked)
+        XCTAssertTrue(gesture.isLocked)
+
+        // Releasing finger after locking keeps recording active.
+        XCTAssertEqual(gesture.touchUp(at: 1.5, isCurrentlyRecording: true), .none)
+        XCTAssertEqual(gesture.phase, .locked)
+
+        // Subsequent tap stops locked recording immediately.
+        XCTAssertEqual(gesture.touchDown(at: 4.0, isCurrentlyRecording: true), .none)
+        XCTAssertEqual(gesture.touchUp(at: 4.1, isCurrentlyRecording: true), .stopRecording)
+        XCTAssertEqual(gesture.phase, .idle)
+    }
+
+    func testRecorderThumbQuickTapLocksHandsFreeAndSecondTapStops() {
+        var gesture = RecorderThumbGesture()
+
+        XCTAssertEqual(gesture.touchDown(at: 5.0, isCurrentlyRecording: false), .startRecording)
+        XCTAssertEqual(gesture.phase, .holding)
+
+        // Releasing in < 0.25s locks hands-free so a quick tap never drops words.
+        XCTAssertEqual(gesture.touchUp(at: 5.12, isCurrentlyRecording: true), .lockRecording)
+        XCTAssertEqual(gesture.phase, .locked)
+
+        // Second tap stops cleanly.
+        XCTAssertEqual(gesture.touchDown(at: 7.0, isCurrentlyRecording: true), .none)
+        XCTAssertEqual(gesture.touchUp(at: 7.10, isCurrentlyRecording: true), .stopRecording)
+        XCTAssertEqual(gesture.phase, .idle)
+    }
+
+    func testRecorderThumbCancelAndExternalRecordingSync() {
+        var gesture = RecorderThumbGesture()
+        XCTAssertEqual(gesture.cancel(), .none)
+
+        // External start (e.g. Action Button) moves gesture state into locked.
+        gesture.syncRecordingState(isRecording: true)
+        XCTAssertEqual(gesture.phase, .locked)
+
+        // Explicit cancel resets to idle and emits cancelRecording.
+        XCTAssertEqual(gesture.cancel(), .cancelRecording)
+        XCTAssertEqual(gesture.phase, .idle)
+
+        // External stop while holding resets cleanly to idle.
+        XCTAssertEqual(gesture.touchDown(at: 2.0, isCurrentlyRecording: false), .startRecording)
+        gesture.syncRecordingState(isRecording: false)
+        XCTAssertEqual(gesture.phase, .idle)
+        XCTAssertFalse(gesture.isPressActive)
+    }
+
+    // MARK: - Locale-Aware Date & Time Formatting
+
+    func testLocaleAwareMetadataDateFormattingAdaptsToRegionAndClock() {
+        // Fixed UTC date: Thursday, 31 December 2026 at 21:26:00 UTC
+        var components = DateComponents()
+        components.calendar = Calendar(identifier: .gregorian)
+        components.timeZone = TimeZone(secondsFromGMT: 0)
+        components.year = 2026
+        components.month = 12
+        components.day = 31
+        components.hour = 21
+        components.minute = 26
+        let fixedDate = components.date!
+        let utc = TimeZone(secondsFromGMT: 0)!
+
+        let usFormatted = WhispyDateFormatter.metadataTimestamp(
+            for: fixedDate,
+            locale: Locale(identifier: "en_US"),
+            timeZone: utc
+        )
+        let noFormatted = WhispyDateFormatter.metadataTimestamp(
+            for: fixedDate,
+            locale: Locale(identifier: "nb_NO"),
+            timeZone: utc
+        )
+        let deFormatted = WhispyDateFormatter.metadataTimestamp(
+            for: fixedDate,
+            locale: Locale(identifier: "de_DE"),
+            timeZone: utc
+        )
+
+        XCTAssertTrue(usFormatted.contains("Dec"), "Expected en_US month abbreviation in: \(usFormatted)")
+        XCTAssertTrue(usFormatted.contains("9:26"), "Expected en_US 12-hour clock in: \(usFormatted)")
+
+        XCTAssertTrue(noFormatted.lowercased().contains("des"), "Expected nb_NO month abbreviation in: \(noFormatted)")
+        XCTAssertTrue(noFormatted.contains("21:26"), "Expected nb_NO 24-hour clock in: \(noFormatted)")
+
+        XCTAssertTrue(deFormatted.lowercased().contains("dez"), "Expected de_DE month abbreviation in: \(deFormatted)")
+        XCTAssertTrue(deFormatted.contains("21:26"), "Expected de_DE 24-hour clock in: \(deFormatted)")
+
+        XCTAssertNotEqual(usFormatted, noFormatted)
+        XCTAssertNotEqual(noFormatted, deFormatted)
+        XCTAssertNotEqual(usFormatted, deFormatted)
+    }
+
+    func testLocaleAwareHistoryTimeAdaptsToClockPreference() {
+        var components = DateComponents()
+        components.calendar = Calendar(identifier: .gregorian)
+        components.timeZone = TimeZone(secondsFromGMT: 0)
+        components.year = 2026
+        components.month = 12
+        components.day = 31
+        components.hour = 21
+        components.minute = 26
+        let fixedDate = components.date!
+        let utc = TimeZone(secondsFromGMT: 0)!
+
+        let usTime = WhispyDateFormatter.historyTime(
+            for: fixedDate,
+            locale: Locale(identifier: "en_US"),
+            timeZone: utc
+        )
+        let noTime = WhispyDateFormatter.historyTime(
+            for: fixedDate,
+            locale: Locale(identifier: "nb_NO"),
+            timeZone: utc
+        )
+
+        XCTAssertTrue(usTime.contains("9:26"), "Expected 12-hour clock for en_US, got: \(usTime)")
+        XCTAssertTrue(noTime.contains("21:26"), "Expected 24-hour clock for nb_NO, got: \(noTime)")
+        XCTAssertNotEqual(usTime, noTime)
+    }
 }

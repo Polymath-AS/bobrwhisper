@@ -8,25 +8,13 @@ struct ContentView: View {
     @State private var copiedLatest: Bool = false
     @State private var showingHistory: Bool = false
     @State private var hasAppliedLaunchArguments: Bool = false
-    @State private var pressStartedAt: Date?
-    @State private var startedRecordingOnThisPress: Bool = false
+    @State private var thumbGesture = RecorderThumbGesture()
+    @GestureState private var isThumbDragActive: Bool = false
     #if DEBUG
     @State private var debugShowcaseSurface: DebugShowcaseSurface?
     @State private var debugOnboardingPreview: OnboardingPreviewOverride?
+    @State private var debugLockHoldingPreview: Bool = false
     #endif
-
-    private static let metadataFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "EEE d MMM · HH:mm"
-        return formatter
-    }()
-
-    private static let logTimestampFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .none
-        formatter.timeStyle = .short
-        return formatter
-    }()
 
     private var showOnboardingState: Bool {
         !hasCompletedOnboarding
@@ -84,7 +72,20 @@ struct ContentView: View {
                     }
                 }
                 #if DEBUG
-                if args.contains("-preview-recorder-live") {
+                if args.contains("-preview-main-ready") {
+                    hasCompletedOnboarding = true
+                    DispatchQueue.main.async {
+                        appState.applyMainIdlePreviewState()
+                    }
+                } else if args.contains("-preview-holding-lock") {
+                    hasCompletedOnboarding = true
+                    debugLockHoldingPreview = true
+                    DispatchQueue.main.async {
+                        appState.applyLiveRecorderPreviewState(startSystemLiveActivity: false)
+                        _ = thumbGesture.touchDown(at: 0, isCurrentlyRecording: false)
+                        _ = thumbGesture.dragChanged(translationX: -28, at: 0.4)
+                    }
+                } else if args.contains("-preview-recorder-live") {
                     hasCompletedOnboarding = true
                     DispatchQueue.main.async {
                         appState.applyLiveRecorderPreviewState(startSystemLiveActivity: true)
@@ -419,12 +420,14 @@ struct ContentView: View {
                 // Live serif transcript viewport
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 16) {
-                        HStack {
+                        HStack(alignment: .center) {
                             Text(metadataHeaderText)
                                 .monoSilkscreen(size: 10, weight: .medium, color: WhispyTheme.inkMuted)
-                            Spacer()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            Spacer(minLength: 8)
                             if !appState.isRecording && !displayedTranscriptText.isEmpty {
-                                HStack(spacing: 14) {
+                                HStack(spacing: 8) {
                                     Button {
                                         copyWithFeedback(displayedTranscriptText, entryID: nil)
                                     } label: {
@@ -432,15 +435,23 @@ struct ContentView: View {
                                             .monoSilkscreen(
                                                 size: 10,
                                                 weight: .semibold,
-                                                color: copiedLatest ? WhispyTheme.accent : WhispyTheme.ink
+                                                color: copiedLatest ? WhispyTheme.ready : WhispyTheme.ink
                                             )
+                                            .frame(minHeight: 32)
+                                            .padding(.horizontal, 4)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
 
                                     ShareLink(item: displayedTranscriptText) {
-                                        Text("SHARE")
-                                            .monoSilkscreen(size: 10, weight: .semibold, color: WhispyTheme.inkMuted)
+                                        Image(systemName: "square.and.arrow.up")
+                                            .font(.system(size: 14, weight: .medium))
+                                            .foregroundStyle(WhispyTheme.inkMuted)
+                                            .frame(width: 32, height: 32)
+                                            .contentShape(Rectangle())
                                     }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Share")
                                 }
                             }
                         }
@@ -456,10 +467,30 @@ struct ContentView: View {
                 recorderThumbZone
             }
         }
+        .onChange(of: appState.isRecording) { _, isRecording in
+            #if DEBUG
+            if debugLockHoldingPreview && isRecording {
+                return
+            }
+            #endif
+            thumbGesture.syncRecordingState(isRecording: isRecording)
+        }
+        .onChange(of: isThumbDragActive) { _, isActive in
+            #if DEBUG
+            if debugLockHoldingPreview {
+                return
+            }
+            #endif
+            if !isActive && thumbGesture.isHolding {
+                handleThumbTouchUp()
+            }
+        }
     }
 
     private var metadataHeaderText: String {
-        let stamp = Self.metadataFormatter.string(from: appState.recordingStartedAt ?? Date()).uppercased()
+        let stamp = WhispyDateFormatter.metadataTimestamp(
+            for: appState.recordingStartedAt ?? Date()
+        )
         if appState.launchedFromKeyboard && appState.isRecording {
             return "\(stamp) · KEYBOARD"
         }
@@ -507,7 +538,7 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
         } else {
-            Text("Tap below to speak.\nYour words appear here.")
+            Text("Hold below to speak.\nYour words appear here.")
                 .font(WhispyFont.transcript(28))
                 .lineSpacing(6)
                 .foregroundStyle(WhispyTheme.inkMuted.opacity(0.75))
@@ -532,8 +563,12 @@ struct ContentView: View {
             // Centered 96 pt Ember record/stop button with balanced side controls
             HStack(alignment: .center) {
                 Group {
-                    if appState.isRecording {
+                    if appState.isRecording && thumbGesture.isHolding {
+                        slideToLockTarget
+                    } else if appState.isRecording {
                         Button {
+                            _ = thumbGesture.cancel()
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             appState.cancelRecording()
                         } label: {
                             Image(systemName: "xmark")
@@ -561,20 +596,11 @@ struct ContentView: View {
 
                 Spacer(minLength: 8)
 
-                Group {
-                    if appState.isWarmForKeyboard && !appState.isRecording {
-                        HStack(spacing: 5) {
-                            SignalLED(color: WhispyTheme.ready, size: 6)
-                            Text("KB")
-                                .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
-                        }
-                    } else {
-                        Color.clear.frame(height: 1)
-                    }
-                }
-                .frame(width: 92, alignment: .trailing)
+                Color.clear
+                    .frame(width: 92, height: 1)
             }
             .padding(.horizontal, 24)
+            .animation(.easeOut(duration: 0.14), value: thumbGesture.phase)
 
             // Mono instrument readout
             VStack(spacing: 4) {
@@ -591,9 +617,41 @@ struct ContentView: View {
         .background(WhispyTheme.surface)
     }
 
+    private var slideToLockTarget: some View {
+        let progress = thumbGesture.lockProgress
+        let isEngaged = progress >= 0.45
+
+        return HStack(spacing: 6) {
+            Image(systemName: progress >= 0.7 ? "lock.fill" : "lock")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(isEngaged ? WhispyTheme.accent : WhispyTheme.ink)
+
+            Image(systemName: "arrow.left")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(isEngaged ? WhispyTheme.accent : WhispyTheme.inkMuted)
+                .offset(x: -CGFloat(progress) * 3)
+        }
+        .frame(height: 44)
+        .padding(.horizontal, 12)
+        .background(WhispyTheme.surfaceMuted)
+        .overlay(
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .strokeBorder(
+                    isEngaged ? WhispyTheme.accent : WhispyTheme.lineStrong,
+                    lineWidth: isEngaged ? 1.5 : 1
+                )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+        .scaleEffect(1.0 + CGFloat(progress) * 0.06)
+        .accessibilityLabel("Slide left to lock hands-free recording")
+    }
+
     private var recordThumbButton: some View {
         let isBusy = appState.status == .transcribing || appState.status == .formatting
         let isRec = appState.isRecording
+        let isHolding = isRec && thumbGesture.isHolding
+        let isLocked = isRec && !isHolding
+        let thumbDragOffset = isHolding ? CGFloat(max(-26, thumbGesture.dragOffsetX * 0.45)) : 0
 
         return ZStack {
             Circle()
@@ -603,7 +661,7 @@ struct ContentView: View {
             if isBusy {
                 ProgressView()
                     .tint(WhispyTheme.onAccent)
-            } else if isRec {
+            } else if isLocked {
                 RoundedRectangle(cornerRadius: 5, style: .continuous)
                     .fill(WhispyTheme.onAccent)
                     .frame(width: 24, height: 24)
@@ -613,42 +671,77 @@ struct ContentView: View {
                     .foregroundStyle(WhispyTheme.onAccent)
             }
         }
+        .scaleEffect(isHolding ? 0.95 : 1.0)
+        .offset(x: thumbDragOffset)
         .contentShape(Circle())
         .opacity(isBusy ? 0.65 : 1.0)
+        .animation(.interactiveSpring(response: 0.22, dampingFraction: 0.8), value: isHolding)
         .gesture(
             DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    guard !isBusy, pressStartedAt == nil else { return }
-                    pressStartedAt = Date()
-                    if !appState.isRecording {
-                        startedRecordingOnThisPress = true
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                        appState.startRecording()
+                .updating($isThumbDragActive) { _, state, _ in
+                    state = true
+                }
+                .onChanged { value in
+                    guard !isBusy else { return }
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if !thumbGesture.isPressActive {
+                        let action = thumbGesture.touchDown(
+                            at: now,
+                            isCurrentlyRecording: appState.isRecording
+                        )
+                        applyThumbGestureAction(action)
                     } else {
-                        startedRecordingOnThisPress = false
+                        let action = thumbGesture.dragChanged(
+                            translationX: Double(value.translation.width),
+                            at: now
+                        )
+                        applyThumbGestureAction(action)
                     }
                 }
-                .onEnded { _ in
-                    defer {
-                        pressStartedAt = nil
-                        startedRecordingOnThisPress = false
+                .onEnded { value in
+                    guard !isBusy else { return }
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if thumbGesture.isHolding {
+                        let dragAction = thumbGesture.dragChanged(
+                            translationX: Double(value.translation.width),
+                            at: now
+                        )
+                        applyThumbGestureAction(dragAction)
                     }
-                    guard !isBusy, let started = pressStartedAt else { return }
-                    let heldDuration = Date().timeIntervalSince(started)
-                    if !startedRecordingOnThisPress && appState.isRecording {
-                        // Tap while already recording stops immediately
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        appState.stopRecording()
-                    } else if startedRecordingOnThisPress && heldDuration >= 0.40 && appState.isRecording {
-                        // Hold-to-talk release stops immediately
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        appState.stopRecording()
-                    }
+                    handleThumbTouchUp(at: now)
                 }
         )
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(isRec ? "Stop dictation" : "Start dictation")
+        .accessibilityLabel(isRec ? "Stop dictation" : "Hold to speak or slide left to lock")
         .accessibilityAddTraits(.isButton)
+    }
+
+    private func handleThumbTouchUp(at timestamp: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        let action = thumbGesture.touchUp(
+            at: timestamp,
+            isCurrentlyRecording: appState.isRecording
+        )
+        applyThumbGestureAction(action)
+    }
+
+    private func applyThumbGestureAction(_ action: RecorderThumbGesture.Action) {
+        switch action {
+        case .none:
+            break
+        case .startRecording:
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            if !appState.startRecording() {
+                thumbGesture.syncRecordingState(isRecording: appState.isRecording)
+            }
+        case .lockRecording:
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        case .stopRecording:
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            appState.stopRecording()
+        case .cancelRecording:
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            appState.cancelRecording()
+        }
     }
 
     private var toneSelectorMenu: some View {
@@ -701,9 +794,11 @@ struct ContentView: View {
 
     private var secondaryReadoutLine: String {
         if appState.isRecording {
-            return "TAP TO STOP · HOLD TO TALK"
+            return thumbGesture.isHolding
+                ? "RELEASE TO STOP · SLIDE LEFT TO LOCK"
+                : "LOCKED · TAP TO STOP"
         }
-        return "TAP TO SPEAK · HOLD TO TALK"
+        return "HOLD TO TALK · SLIDE LEFT TO LOCK"
     }
 
     // MARK: - Strips
@@ -866,6 +961,182 @@ struct ContentView: View {
     }
 }
 
+// MARK: - Locale-Aware Date & Time Formatting
+
+enum WhispyDateFormatter {
+    /// Formats the main metadata header timestamp using the user's region, language,
+    /// and 12h/24h preference (e.g. `THU, DEC 31 · 9:26 PM` in `en_US`,
+    /// `TOR. 31. DES. · 21:26` in `nb_NO`, `DO., 31. DEZ. · 21:26` in `de_DE`).
+    static func metadataTimestamp(
+        for date: Date,
+        locale: Locale = .autoupdatingCurrent,
+        timeZone: TimeZone = .autoupdatingCurrent
+    ) -> String {
+        let dateFormatter = DateFormatter()
+        dateFormatter.locale = locale
+        dateFormatter.timeZone = timeZone
+        dateFormatter.setLocalizedDateFormatFromTemplate("EEEdMMM")
+
+        let timeFormatter = DateFormatter()
+        timeFormatter.locale = locale
+        timeFormatter.timeZone = timeZone
+        timeFormatter.dateStyle = .none
+        timeFormatter.timeStyle = .short
+
+        return "\(dateFormatter.string(from: date)) · \(timeFormatter.string(from: date))"
+    }
+
+    /// Formats a logbook row time using the user's locale and 12h/24h setting.
+    static func historyTime(
+        for date: Date,
+        locale: Locale = .autoupdatingCurrent,
+        timeZone: TimeZone = .autoupdatingCurrent
+    ) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.timeZone = timeZone
+        formatter.dateStyle = .none
+        formatter.timeStyle = .short
+        return formatter.string(from: date)
+    }
+}
+
+// MARK: - Press-and-Hold + Slide Left to Lock Gesture State Machine
+
+struct RecorderThumbGesture: Equatable {
+    enum Phase: Equatable {
+        case idle
+        case holding
+        case locked
+    }
+
+    enum Action: Equatable {
+        case none
+        case startRecording
+        case lockRecording
+        case stopRecording
+        case cancelRecording
+    }
+
+    static let defaultLockSlideDistance: Double = 48.0
+    static let defaultQuickTapMaxDuration: TimeInterval = 0.25
+
+    let lockSlideDistance: Double
+    let quickTapMaxDuration: TimeInterval
+
+    private(set) var phase: Phase = .idle
+    private(set) var dragOffsetX: Double = 0
+    private var pressStartedAt: TimeInterval?
+    private var startedOnCurrentPress: Bool = false
+
+    init(
+        lockSlideDistance: Double = Self.defaultLockSlideDistance,
+        quickTapMaxDuration: TimeInterval = Self.defaultQuickTapMaxDuration
+    ) {
+        self.lockSlideDistance = lockSlideDistance
+        self.quickTapMaxDuration = quickTapMaxDuration
+    }
+
+    var isPressActive: Bool {
+        pressStartedAt != nil
+    }
+
+    var isHolding: Bool {
+        phase == .holding
+    }
+
+    var isLocked: Bool {
+        phase == .locked
+    }
+
+    /// 0.0 ... 1.0 progress toward locking while sliding left in `.holding`.
+    var lockProgress: Double {
+        guard phase == .holding, lockSlideDistance > 0 else { return 0 }
+        return min(max(-dragOffsetX / lockSlideDistance, 0), 1)
+    }
+
+    mutating func touchDown(at timestamp: TimeInterval, isCurrentlyRecording: Bool) -> Action {
+        guard pressStartedAt == nil else { return .none }
+        pressStartedAt = timestamp
+        dragOffsetX = 0
+
+        if !isCurrentlyRecording {
+            phase = .holding
+            startedOnCurrentPress = true
+            return .startRecording
+        } else {
+            phase = .locked
+            startedOnCurrentPress = false
+            return .none
+        }
+    }
+
+    mutating func dragChanged(translationX: Double, at timestamp: TimeInterval) -> Action {
+        guard pressStartedAt != nil, phase == .holding else { return .none }
+        dragOffsetX = min(0, translationX)
+        if translationX <= -lockSlideDistance {
+            phase = .locked
+            dragOffsetX = 0
+            return .lockRecording
+        }
+        return .none
+    }
+
+    mutating func touchUp(at timestamp: TimeInterval, isCurrentlyRecording: Bool) -> Action {
+        guard let started = pressStartedAt else { return .none }
+        let wasStartedOnThisPress = startedOnCurrentPress
+        pressStartedAt = nil
+        startedOnCurrentPress = false
+        dragOffsetX = 0
+
+        guard isCurrentlyRecording else {
+            phase = .idle
+            return .none
+        }
+
+        if !wasStartedOnThisPress {
+            phase = .idle
+            return .stopRecording
+        }
+
+        switch phase {
+        case .locked:
+            return .none
+        case .holding:
+            let heldDuration = max(0, timestamp - started)
+            if heldDuration < quickTapMaxDuration {
+                phase = .locked
+                return .lockRecording
+            } else {
+                phase = .idle
+                return .stopRecording
+            }
+        case .idle:
+            return .none
+        }
+    }
+
+    mutating func cancel() -> Action {
+        pressStartedAt = nil
+        startedOnCurrentPress = false
+        dragOffsetX = 0
+        let wasActive = phase != .idle
+        phase = .idle
+        return wasActive ? .cancelRecording : .none
+    }
+
+    mutating func syncRecordingState(isRecording: Bool) {
+        if !isRecording {
+            phase = .idle
+            pressStartedAt = nil
+            startedOnCurrentPress = false
+            dragOffsetX = 0
+        } else if phase == .idle {
+            phase = .locked
+        }
+    }
+}
+
 // MARK: - Recent Transcripts Sheet
 
 private struct TranscriptHistorySheet: View {
@@ -873,12 +1144,6 @@ private struct TranscriptHistorySheet: View {
     @Environment(\.dismiss) private var dismiss
     @Binding var copiedEntryID: UUID?
     let onCopy: (String, UUID) -> Void
-
-    private static let timeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
-        return formatter
-    }()
 
     var body: some View {
         ZStack {
@@ -925,8 +1190,8 @@ private struct TranscriptHistorySheet: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .textSelection(.enabled)
 
-                                HStack(spacing: 14) {
-                                    Text(Self.timeFormatter.string(from: entry.createdAt))
+                                HStack(spacing: 10) {
+                                    Text(WhispyDateFormatter.historyTime(for: entry.createdAt))
                                         .font(WhispyFont.mono(11, weight: .regular))
                                         .foregroundStyle(WhispyTheme.inkMuted)
 
@@ -942,15 +1207,23 @@ private struct TranscriptHistorySheet: View {
                                             .monoSilkscreen(
                                                 size: 10,
                                                 weight: .semibold,
-                                                color: isCopied ? WhispyTheme.accent : WhispyTheme.ink
+                                                color: isCopied ? WhispyTheme.ready : WhispyTheme.ink
                                             )
+                                            .frame(minHeight: 32)
+                                            .padding(.horizontal, 4)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
 
                                     ShareLink(item: entry.text) {
-                                        Text("SHARE")
-                                            .monoSilkscreen(size: 10, weight: .semibold, color: WhispyTheme.inkMuted)
+                                        Image(systemName: "square.and.arrow.up")
+                                            .font(.system(size: 14, weight: .medium))
+                                            .foregroundStyle(WhispyTheme.inkMuted)
+                                            .frame(width: 32, height: 32)
+                                            .contentShape(Rectangle())
                                     }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Share")
                                 }
                             }
                             .padding(.horizontal, 20)
