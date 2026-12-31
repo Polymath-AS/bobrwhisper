@@ -4,6 +4,8 @@ import UIKit
 struct SettingsView: View {
     @EnvironmentObject var appState: AppState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("hasCompletedOnboarding") private var hasCompletedOnboarding: Bool = false
     @State private var showingAllModels: Bool = false
 
     private static let featuredModelOrder: [String] = [
@@ -43,7 +45,11 @@ struct SettingsView: View {
     }
 
     private var keyboardStepsCompleted: Int {
-        appState.isWhispyKeyboardEnabled ? 2 : 0
+        var count = 0
+        if appState.isKeyboardEnabled { count += 1 }
+        if appState.isKeyboardFullAccessGranted { count += 1 }
+        if appState.keyboardLastSeenUnixMs > 0 { count += 1 }
+        return count
     }
 
     var body: some View {
@@ -90,6 +96,14 @@ struct SettingsView: View {
             .navigationDestination(isPresented: $showingAllModels) {
                 AllModelsView()
                     .environmentObject(appState)
+            }
+            .onAppear {
+                appState.refreshKeyboardInstallationStatus()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    appState.refreshKeyboardInstallationStatus()
+                }
             }
         }
     }
@@ -217,7 +231,9 @@ struct SettingsView: View {
     // MARK: - KEYBOARD SETUP
 
     private var keyboardSetupSection: some View {
-        let keyboardInstalled = appState.isWhispyKeyboardEnabled
+        let keyboardInstalled = appState.isKeyboardEnabled
+        let fullAccessGranted = appState.isKeyboardFullAccessGranted
+        let keyboardSeen = appState.keyboardLastSeenUnixMs > 0
         let settingsURL = URL(string: UIApplication.openSettingsURLString)
 
         return VStack(alignment: .leading, spacing: 8) {
@@ -244,9 +260,9 @@ struct SettingsView: View {
                 keyboardStepRow(
                     number: "02",
                     title: "Allow Full Access",
-                    statusLabel: keyboardInstalled ? "DONE" : "PENDING",
-                    ledColor: keyboardInstalled ? WhispyTheme.ready : WhispyTheme.lineStrong.opacity(0.55),
-                    statusTextColor: WhispyTheme.inkMuted,
+                    statusLabel: fullAccessGranted ? "DONE" : (keyboardInstalled ? "OPEN ↗" : "PENDING"),
+                    ledColor: fullAccessGranted ? WhispyTheme.ready : (keyboardInstalled ? WhispyTheme.caution : WhispyTheme.lineStrong.opacity(0.55)),
+                    statusTextColor: fullAccessGranted ? WhispyTheme.inkMuted : (keyboardInstalled ? WhispyTheme.ink : WhispyTheme.inkMuted),
                     destination: settingsURL
                 )
 
@@ -260,29 +276,49 @@ struct SettingsView: View {
                     HStack(spacing: 5) {
                         Text("Switch with")
                             .font(.system(size: 14.5, weight: .regular))
-                            .foregroundStyle(keyboardInstalled ? WhispyTheme.ink : WhispyTheme.inkMuted)
+                            .foregroundStyle((keyboardInstalled || keyboardSeen) ? WhispyTheme.ink : WhispyTheme.inkMuted)
                         Image(systemName: "globe")
                             .font(.system(size: 13, weight: .regular))
-                            .foregroundStyle(keyboardInstalled ? WhispyTheme.ink : WhispyTheme.inkMuted)
+                            .foregroundStyle((keyboardInstalled || keyboardSeen) ? WhispyTheme.ink : WhispyTheme.inkMuted)
                     }
 
                     Spacer()
 
                     HStack(spacing: 5) {
                         SignalLED(
-                            color: keyboardInstalled ? WhispyTheme.caution : WhispyTheme.lineStrong.opacity(0.55),
+                            color: keyboardSeen ? WhispyTheme.ready : (keyboardInstalled ? WhispyTheme.caution : WhispyTheme.lineStrong.opacity(0.55)),
                             size: 6
                         )
-                        Text(keyboardInstalled ? "TRY IT" : "PENDING")
+                        Text(keyboardSeen ? "DONE" : (keyboardInstalled ? "TRY IT" : "PENDING"))
                             .monoSilkscreen(
                                 size: 9.5,
                                 weight: .semibold,
-                                color: keyboardInstalled ? WhispyTheme.ink : WhispyTheme.inkMuted
+                                color: keyboardSeen ? WhispyTheme.inkMuted : (keyboardInstalled ? WhispyTheme.ink : WhispyTheme.inkMuted)
                             )
                     }
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 13)
+
+                rowDivider
+
+                Button {
+                    hasCompletedOnboarding = false
+                    dismiss()
+                } label: {
+                    HStack {
+                        Text("Replay onboarding")
+                            .font(.system(size: 14.5, weight: .regular))
+                            .foregroundStyle(WhispyTheme.ink)
+                        Spacer()
+                        Text("GUIDE ↗")
+                            .monoSilkscreen(size: 9.5, weight: .semibold, color: WhispyTheme.inkMuted)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 13)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
             .background(groupSurface)
         }

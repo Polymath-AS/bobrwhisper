@@ -27,6 +27,9 @@ final class AppState: ObservableObject {
     @Published private(set) var launchedFromKeyboard: Bool = false
     @Published private(set) var isWarmForKeyboard: Bool = false
     @Published private(set) var triggeredByActionIntent: Bool = false
+    @Published private(set) var isKeyboardEnabled: Bool = false
+    @Published private(set) var isKeyboardFullAccessGranted: Bool = false
+    @Published private(set) var keyboardLastSeenUnixMs: Int64 = 0
     @Published var shouldPresentSettings: Bool = false
 
     @Published private(set) var availableModels: [SpeechModelDescriptor] = []
@@ -77,6 +80,7 @@ final class AppState: ObservableObject {
     private var warningClearWorkItem: DispatchWorkItem?
     private var heartbeatTimer: Timer?
     private var idleAudioSessionWorkItem: DispatchWorkItem?
+    private var isDuckingOthers: Bool = false
     private var darwinTokens: [DarwinNotificationToken] = []
     private var audioSessionObservers: [NSObjectProtocol] = []
 
@@ -142,11 +146,45 @@ final class AppState: ObservableObject {
         LiveTickerFormatter.countWords(in: stableTranscript + unstableTranscript)
     }
 
-    var isWhispyKeyboardEnabled: Bool {
-        guard let keyboards = UserDefaults.standard.object(forKey: "AppleKeyboards") as? [String] else {
-            return false
+    static let keyboardBundleIdentifier = "com.whispy.ios.keyboard"
+
+    static func detectWhispyKeyboardEnabled(
+        activeInputModeDescriptions: [String],
+        appleKeyboards: [String]
+    ) -> Bool {
+        if activeInputModeDescriptions.contains(where: { $0.contains(keyboardBundleIdentifier) }) {
+            return true
         }
-        return keyboards.contains { $0.contains("com.whispy.ios.keyboard") }
+        return appleKeyboards.contains(where: { $0.contains(keyboardBundleIdentifier) })
+    }
+
+    static func resolveKeyboardFullAccess(
+        hostReportedFullAccess: Bool,
+        snapshotFullAccessGranted: Bool
+    ) -> Bool {
+        hostReportedFullAccess || snapshotFullAccessGranted
+    }
+
+    var isWhispyKeyboardEnabled: Bool {
+        isKeyboardEnabled
+    }
+
+    func refreshKeyboardInstallationStatus() {
+        let snapshot = KeyboardSharedState.readSnapshot()
+        if snapshot.keyboardLastSeenUnixMs > keyboardLastSeenUnixMs {
+            keyboardLastSeenUnixMs = snapshot.keyboardLastSeenUnixMs
+        }
+        let activeDescriptions = UITextInputMode.activeInputModes.map { String(describing: $0) }
+        let appleKeyboards = UserDefaults.standard.stringArray(forKey: "AppleKeyboards") ?? []
+        isKeyboardEnabled = Self.detectWhispyKeyboardEnabled(
+            activeInputModeDescriptions: activeDescriptions,
+            appleKeyboards: appleKeyboards
+        )
+        let hostFullAccess = UIInputViewController().hasFullAccess
+        isKeyboardFullAccessGranted = Self.resolveKeyboardFullAccess(
+            hostReportedFullAccess: hostFullAccess,
+            snapshotFullAccessGranted: snapshot.keyboardFullAccessGranted
+        )
     }
 
     var modelsDirectory: URL {
@@ -158,6 +196,7 @@ final class AppState: ObservableObject {
         registerAudioSessionObservers()
         registerDarwinObservers()
         registerIntentHandler()
+        refreshKeyboardInstallationStatus()
     }
 
     deinit {
@@ -244,6 +283,7 @@ final class AppState: ObservableObject {
                     appState.triggeredByActionIntent = false
                     appState.keyboardConsumedActiveSession = false
                     appState.activeSessionID = 0
+                    appState.restoreWarmIdleAudioSession()
                     appState.scheduleIdleAudioSessionDeactivation()
                 } else {
                     appState.updateLiveActivityIfNeeded(force: false)
@@ -360,6 +400,7 @@ final class AppState: ObservableObject {
     }
 
     func handleSceneActive() {
+        refreshKeyboardInstallationStatus()
         publishSharedState(notifyTranscript: false)
     }
 
@@ -398,7 +439,7 @@ final class AppState: ObservableObject {
         idleAudioSessionWorkItem?.cancel()
         idleAudioSessionWorkItem = nil
 
-        guard configureAndActivateAudioSession() else {
+        guard configureAndActivateAudioSession(duckOthers: true) else {
             return
         }
 
@@ -436,6 +477,7 @@ final class AppState: ObservableObject {
                 notifyTranscript: true
             )
         } else {
+            restoreWarmIdleAudioSession()
             presentWarning("Could not start microphone capture on this device.")
             publishSharedState(notifyTranscript: false)
         }
@@ -454,10 +496,12 @@ final class AppState: ObservableObject {
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let success = whispy_recording_stop(app, sessionID)
-            guard !success else { return }
-
             DispatchQueue.main.async {
                 guard let self else { return }
+                if !self.isRecording && self.isWarmForKeyboard {
+                    self.restoreWarmIdleAudioSession()
+                }
+                guard !success else { return }
                 self.activeSessionID = 0
                 self.triggeredByActionIntent = false
                 self.errorMessage = "Failed to transcribe recording"
@@ -486,6 +530,7 @@ final class AppState: ObservableObject {
         lastTranscript = ""
         status = .idle
         whispy_recording_cancel(app, sessionID)
+        restoreWarmIdleAudioSession()
         endLiveActivity(stable: "", unstable: "", immediately: true)
         publishSharedState(
             sessionIDOverride: 0,
@@ -498,22 +543,47 @@ final class AppState: ObservableObject {
 
     // MARK: - Audio Session (100% Public AVAudioSession API)
 
+    static func audioSessionOptions(forActiveRecording: Bool) -> AVAudioSession.CategoryOptions {
+        var options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]
+        if forActiveRecording {
+            options.insert(.duckOthers)
+        }
+        return options
+    }
+
     @discardableResult
-    private func configureAndActivateAudioSession() -> Bool {
+    private func configureAndActivateAudioSession(duckOthers: Bool) -> Bool {
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(
                 .playAndRecord,
                 mode: .measurement,
-                options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers]
+                options: Self.audioSessionOptions(forActiveRecording: duckOthers)
             )
             try session.setActive(true, options: [])
+            isDuckingOthers = duckOthers
             isWarmForKeyboard = true
             return true
         } catch {
             presentWarning("Audio session error: \(error.localizedDescription)")
             return false
         }
+    }
+
+    private func restoreWarmIdleAudioSession() {
+        guard isDuckingOthers else { return }
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(
+                .playAndRecord,
+                mode: .measurement,
+                options: Self.audioSessionOptions(forActiveRecording: false)
+            )
+            try session.setActive(true, options: [])
+        } catch {
+            // Keep warm-idle state consistent; idle deactivation will still clean up.
+        }
+        isDuckingOthers = false
     }
 
     private func scheduleIdleAudioSessionDeactivation() {
@@ -533,7 +603,14 @@ final class AppState: ObservableObject {
         idleAudioSessionWorkItem?.cancel()
         idleAudioSessionWorkItem = nil
         isWarmForKeyboard = false
-        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        isDuckingOthers = false
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(
+            .playAndRecord,
+            mode: .measurement,
+            options: Self.audioSessionOptions(forActiveRecording: false)
+        )
+        try? session.setActive(false, options: [.notifyOthersOnDeactivation])
         publishSharedState(notifyTranscript: false)
     }
 
@@ -571,7 +648,7 @@ final class AppState: ObservableObject {
             if let rawOptions = info[AVAudioSessionInterruptionOptionKey] as? UInt,
                AVAudioSession.InterruptionOptions(rawValue: rawOptions).contains(.shouldResume),
                isWarmForKeyboard {
-                _ = configureAndActivateAudioSession()
+                _ = configureAndActivateAudioSession(duckOthers: isRecording)
                 publishSharedState(notifyTranscript: false)
             }
         @unknown default:
@@ -595,6 +672,14 @@ final class AppState: ObservableObject {
         darwinTokens = [
             DarwinNotifier.observe(.cmdPing) { [weak self] in
                 guard let self else { return }
+                self.refreshKeyboardInstallationStatus()
+                if UIApplication.shared.applicationState == .active,
+                   self.isModelLoaded,
+                   !self.isRecording,
+                   !self.isWarmForKeyboard {
+                    _ = self.configureAndActivateAudioSession(duckOthers: false)
+                    self.scheduleIdleAudioSessionDeactivation()
+                }
                 self.publishSharedState(notifyTranscript: false)
                 DarwinNotifier.post(.hostPong)
             },
@@ -635,6 +720,17 @@ final class AppState: ObservableObject {
         phaseOverride: TranscriptPhase? = nil,
         notifyTranscript: Bool
     ) {
+        let existing = KeyboardSharedState.readSnapshot()
+        let mergedLastSeen = max(keyboardLastSeenUnixMs, existing.keyboardLastSeenUnixMs)
+        let mergedFullAccess: Bool = if existing.keyboardLastSeenUnixMs >= keyboardLastSeenUnixMs && existing.keyboardLastSeenUnixMs > 0 {
+            existing.keyboardFullAccessGranted
+        } else {
+            isKeyboardFullAccessGranted || existing.keyboardFullAccessGranted
+        }
+        if mergedLastSeen != keyboardLastSeenUnixMs {
+            keyboardLastSeenUnixMs = mergedLastSeen
+        }
+
         let now = SharedLiveSnapshot.nowUnixMs()
         let heartbeat: Int64 = (isRecording || isWarmForKeyboard || UIApplication.shared.applicationState == .active)
             ? now
@@ -652,6 +748,8 @@ final class AppState: ObservableObject {
             hostHeartbeatUnixMs: heartbeat,
             selectedModelID: isModelLoaded ? selectedModelID : nil,
             isModelLoaded: isModelLoaded,
+            keyboardFullAccessGranted: mergedFullAccess,
+            keyboardLastSeenUnixMs: mergedLastSeen,
             updatedAtUnixMs: now
         )
         KeyboardSharedState.writeSnapshot(snapshot)

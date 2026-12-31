@@ -9,7 +9,9 @@ final class KeyboardViewController: UIInputViewController {
     private var hostingController: UIHostingController<KeyboardView>?
     private var insertionTracker = LiveInsertionTracker()
     private var darwinTokens: [DarwinNotificationToken] = []
-    private let impactFeedback = UIImpactFeedbackGenerator(style: .light)
+    private let startImpactFeedback = UIImpactFeedbackGenerator(style: .medium)
+    private let lightImpactFeedback = UIImpactFeedbackGenerator(style: .light)
+    private let warningFeedback = UINotificationFeedbackGenerator()
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -22,8 +24,22 @@ final class KeyboardViewController: UIInputViewController {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         viewModel.needsInputModeSwitchKey = needsInputModeSwitchKey
-        viewModel.hasFullAccess = hasFullAccess
+        let fullAccess = hasFullAccess
+        viewModel.hasFullAccess = fullAccess
+        startImpactFeedback.prepare()
+        lightImpactFeedback.prepare()
+        warningFeedback.prepare()
+
+        // Publish real keyboard presence + Full Access status so onboarding and
+        // Settings detect Whispy Keyboard immediately and proactively warm host.
+        let nowMs = SharedLiveSnapshot.nowUnixMs()
+        KeyboardSharedState.updateSnapshot { snapshot in
+            snapshot.keyboardFullAccessGranted = fullAccess
+            snapshot.keyboardLastSeenUnixMs = nowMs
+        }
+
         refreshFromSharedStore(applyTranscript: false)
+        updateUndoAvailability()
         // Probe whether the host app already has an active background audio session.
         DarwinNotifier.post(.cmdPing)
     }
@@ -44,7 +60,13 @@ final class KeyboardViewController: UIInputViewController {
         // delete text from a newly focused field.
         insertionTracker.reset()
         viewModel.detachedInsertText = nil
+        viewModel.canUndoLastDictation = false
         viewModel.needsInputModeSwitchKey = needsInputModeSwitchKey
+    }
+
+    override func textDidChange(_ textInput: UITextInput?) {
+        super.textDidChange(textInput)
+        updateUndoAvailability()
     }
 
     // MARK: - Setup
@@ -71,28 +93,59 @@ final class KeyboardViewController: UIInputViewController {
 
     private func configureCallbacks() {
         viewModel.onStartWarm = { [weak self] in
-            self?.impactFeedback.impactOccurred()
-            self?.viewModel.detachedInsertText = nil
+            guard let self else { return }
+            self.startImpactFeedback.impactOccurred()
+            self.startImpactFeedback.prepare()
+            self.viewModel.detachedInsertText = nil
+            self.viewModel.canUndoLastDictation = false
             DarwinNotifier.post(.cmdStart)
         }
 
         viewModel.onStop = { [weak self] in
-            self?.impactFeedback.impactOccurred()
+            guard let self else { return }
+            self.lightImpactFeedback.impactOccurred()
+            self.lightImpactFeedback.prepare()
             DarwinNotifier.post(.cmdStop)
         }
 
         viewModel.onCancel = { [weak self] in
-            self?.impactFeedback.impactOccurred()
-            self?.insertionTracker.reset()
-            self?.viewModel.detachedInsertText = nil
+            guard let self else { return }
+            self.lightImpactFeedback.impactOccurred()
+            self.lightImpactFeedback.prepare()
+            self.insertionTracker.reset()
+            self.viewModel.detachedInsertText = nil
+            self.viewModel.canUndoLastDictation = false
             DarwinNotifier.post(.cmdCancel)
+        }
+
+        viewModel.onEnterCancelZone = { [weak self] in
+            guard let self else { return }
+            self.warningFeedback.notificationOccurred(.warning)
+            self.warningFeedback.prepare()
+        }
+
+        viewModel.onUndoLastDictation = { [weak self] in
+            guard let self else { return }
+            guard let deleteCount = self.insertionTracker.consumeUndoLastCommit(
+                documentContextBeforeInput: self.textDocumentProxy.documentContextBeforeInput
+            ) else {
+                self.updateUndoAvailability()
+                return
+            }
+            self.lightImpactFeedback.impactOccurred()
+            self.lightImpactFeedback.prepare()
+            for _ in 0..<deleteCount {
+                self.textDocumentProxy.deleteBackward()
+            }
+            self.updateUndoAvailability()
         }
 
         viewModel.onInsertDetached = { [weak self] text in
             guard let self else { return }
             self.textDocumentProxy.insertText(text)
-            self.insertionTracker.markManualInsertCompleted()
+            self.insertionTracker.markManualInsertCompleted(insertedText: text)
             self.viewModel.detachedInsertText = nil
+            self.updateUndoAvailability()
         }
 
         viewModel.onDismissDetached = { [weak self] in
@@ -100,15 +153,21 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         viewModel.onInsertSpace = { [weak self] in
-            self?.textDocumentProxy.insertText(" ")
+            guard let self else { return }
+            self.textDocumentProxy.insertText(" ")
+            self.updateUndoAvailability()
         }
 
         viewModel.onInsertReturn = { [weak self] in
-            self?.textDocumentProxy.insertText("\n")
+            guard let self else { return }
+            self.textDocumentProxy.insertText("\n")
+            self.updateUndoAvailability()
         }
 
         viewModel.onDeleteBackward = { [weak self] in
-            self?.textDocumentProxy.deleteBackward()
+            guard let self else { return }
+            self.textDocumentProxy.deleteBackward()
+            self.updateUndoAvailability()
         }
 
         viewModel.onNextKeyboard = { [weak self] in
@@ -138,7 +197,10 @@ final class KeyboardViewController: UIInputViewController {
         let snapshot = KeyboardSharedState.readSnapshot()
         viewModel.applySnapshot(snapshot)
 
-        guard applyTranscript else { return }
+        guard applyTranscript else {
+            updateUndoAvailability()
+            return
+        }
 
         let action = insertionTracker.apply(
             snapshot: snapshot,
@@ -160,5 +222,18 @@ final class KeyboardViewController: UIInputViewController {
         case let .detached(availableText):
             viewModel.detachedInsertText = availableText
         }
+
+        updateUndoAvailability()
+        if snapshot.phase == .final && insertionTracker.lastCommittedText != nil {
+            DispatchQueue.main.async { [weak self] in
+                self?.updateUndoAvailability()
+            }
+        }
+    }
+
+    private func updateUndoAvailability() {
+        viewModel.canUndoLastDictation = insertionTracker.canUndoLastCommit(
+            documentContextBeforeInput: textDocumentProxy.documentContextBeforeInput
+        )
     }
 }

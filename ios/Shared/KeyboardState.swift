@@ -30,7 +30,27 @@ public struct SharedLiveSnapshot: Codable, Equatable, Sendable {
     public var hostHeartbeatUnixMs: Int64
     public var selectedModelID: String?
     public var isModelLoaded: Bool
+    public var keyboardFullAccessGranted: Bool
+    public var keyboardLastSeenUnixMs: Int64
     public var updatedAtUnixMs: Int64
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionID
+        case revision
+        case stableText
+        case unstableText
+        case phase
+        case isRecording
+        case statusRaw
+        case audioLevel
+        case warning
+        case hostHeartbeatUnixMs
+        case selectedModelID
+        case isModelLoaded
+        case keyboardFullAccessGranted
+        case keyboardLastSeenUnixMs
+        case updatedAtUnixMs
+    }
 
     public init(
         sessionID: UInt64 = 0,
@@ -45,6 +65,8 @@ public struct SharedLiveSnapshot: Codable, Equatable, Sendable {
         hostHeartbeatUnixMs: Int64 = 0,
         selectedModelID: String? = nil,
         isModelLoaded: Bool = false,
+        keyboardFullAccessGranted: Bool = false,
+        keyboardLastSeenUnixMs: Int64 = 0,
         updatedAtUnixMs: Int64 = SharedLiveSnapshot.nowUnixMs()
     ) {
         self.sessionID = sessionID
@@ -59,7 +81,28 @@ public struct SharedLiveSnapshot: Codable, Equatable, Sendable {
         self.hostHeartbeatUnixMs = hostHeartbeatUnixMs
         self.selectedModelID = selectedModelID
         self.isModelLoaded = isModelLoaded
+        self.keyboardFullAccessGranted = keyboardFullAccessGranted
+        self.keyboardLastSeenUnixMs = keyboardLastSeenUnixMs
         self.updatedAtUnixMs = updatedAtUnixMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sessionID = try container.decodeIfPresent(UInt64.self, forKey: .sessionID) ?? 0
+        revision = try container.decodeIfPresent(UInt64.self, forKey: .revision) ?? 0
+        stableText = try container.decodeIfPresent(String.self, forKey: .stableText) ?? ""
+        unstableText = try container.decodeIfPresent(String.self, forKey: .unstableText) ?? ""
+        phase = try container.decodeIfPresent(TranscriptPhase.self, forKey: .phase) ?? .recognizing
+        isRecording = try container.decodeIfPresent(Bool.self, forKey: .isRecording) ?? false
+        statusRaw = try container.decodeIfPresent(Int.self, forKey: .statusRaw) ?? KeyboardStatus.idle.rawValue
+        audioLevel = try container.decodeIfPresent(Float.self, forKey: .audioLevel) ?? 0
+        warning = try container.decodeIfPresent(String.self, forKey: .warning)
+        hostHeartbeatUnixMs = try container.decodeIfPresent(Int64.self, forKey: .hostHeartbeatUnixMs) ?? 0
+        selectedModelID = try container.decodeIfPresent(String.self, forKey: .selectedModelID)
+        isModelLoaded = try container.decodeIfPresent(Bool.self, forKey: .isModelLoaded) ?? false
+        keyboardFullAccessGranted = try container.decodeIfPresent(Bool.self, forKey: .keyboardFullAccessGranted) ?? false
+        keyboardLastSeenUnixMs = try container.decodeIfPresent(Int64.self, forKey: .keyboardLastSeenUnixMs) ?? 0
+        updatedAtUnixMs = try container.decodeIfPresent(Int64.self, forKey: .updatedAtUnixMs) ?? SharedLiveSnapshot.nowUnixMs()
     }
 
     public var fullText: String {
@@ -91,6 +134,160 @@ public struct SharedLiveSnapshot: Codable, Equatable, Sendable {
     }
 }
 
+/// Pure, testable state machine for the keyboard's hybrid dictation keycap:
+/// - Touch down starts recording immediately.
+/// - Hold >= `holdThresholdSeconds` (0.35 s) and release stops & finalizes.
+/// - Quick tap < `holdThresholdSeconds` and release locks into hands-free mode
+///   until tapped once more.
+/// - Drag left or up >= `cancelDragDistance` (45 pt) while holding enters
+///   `cancelling` and cancels cleanly on release.
+public struct KeyboardDictationGesture: Equatable, Sendable {
+    public enum State: Equatable, Sendable {
+        case idle
+        case pressing
+        case holding
+        case locked
+        case cancelling
+    }
+
+    public enum Effect: Equatable, Sendable {
+        case none
+        case startRecording
+        case stopRecording
+        case cancelRecording
+        case enterCancelZone
+        case exitCancelZone
+    }
+
+    public static let defaultHoldThresholdSeconds: TimeInterval = 0.35
+    public static let defaultCancelDragDistance: Double = 45.0
+
+    public let holdThresholdSeconds: TimeInterval
+    public let cancelDragDistance: Double
+
+    public private(set) var state: State = .idle
+    private var touchDownTimestamp: TimeInterval?
+
+    public init(
+        holdThresholdSeconds: TimeInterval = defaultHoldThresholdSeconds,
+        cancelDragDistance: Double = defaultCancelDragDistance
+    ) {
+        self.holdThresholdSeconds = holdThresholdSeconds
+        self.cancelDragDistance = cancelDragDistance
+    }
+
+    public mutating func touchDown(at timestamp: TimeInterval) -> Effect {
+        switch state {
+        case .idle:
+            touchDownTimestamp = timestamp
+            state = .pressing
+            return .startRecording
+        case .locked:
+            touchDownTimestamp = timestamp
+            return .none
+        case .pressing, .holding, .cancelling:
+            return .none
+        }
+    }
+
+    @discardableResult
+    public mutating func holdTimerFired(at timestamp: TimeInterval) -> Effect {
+        guard state == .pressing else {
+            return .none
+        }
+        if hasReachedHoldThreshold(at: timestamp) {
+            state = .holding
+        }
+        return .none
+    }
+
+    public mutating func dragChanged(
+        translationX: Double,
+        translationY: Double,
+        at timestamp: TimeInterval
+    ) -> Effect {
+        guard state == .pressing || state == .holding || state == .cancelling else {
+            return .none
+        }
+
+        let left = max(0.0, -translationX)
+        let up = max(0.0, -translationY)
+        let inCancelZone = hypot(left, up) >= cancelDragDistance
+
+        if inCancelZone {
+            if state != .cancelling {
+                state = .cancelling
+                return .enterCancelZone
+            }
+            return .none
+        }
+
+        let activeHoldState: State = (touchDownTimestamp == nil || hasReachedHoldThreshold(at: timestamp))
+            ? .holding
+            : .pressing
+
+        if state == .cancelling {
+            state = activeHoldState
+            return .exitCancelZone
+        }
+
+        if state == .pressing && activeHoldState == .holding {
+            state = .holding
+        }
+
+        return .none
+    }
+
+    public mutating func touchUp(at timestamp: TimeInterval) -> Effect {
+        let reachedHold = hasReachedHoldThreshold(at: timestamp)
+        touchDownTimestamp = nil
+
+        switch state {
+        case .idle:
+            return .none
+        case .pressing:
+            if reachedHold {
+                state = .idle
+                return .stopRecording
+            }
+            state = .locked
+            return .none
+        case .holding:
+            state = .idle
+            return .stopRecording
+        case .cancelling:
+            state = .idle
+            return .cancelRecording
+        case .locked:
+            state = .idle
+            return .stopRecording
+        }
+    }
+
+    private func hasReachedHoldThreshold(at timestamp: TimeInterval) -> Bool {
+        guard let down = touchDownTimestamp else { return false }
+        return (timestamp - down) + 1e-6 >= holdThresholdSeconds
+    }
+
+    public mutating func reset() {
+        state = .idle
+        touchDownTimestamp = nil
+    }
+
+    public mutating func syncHostRecording(isRecording: Bool, wasRecording: Bool) {
+        if isRecording {
+            if state == .idle {
+                state = .locked
+            }
+        } else {
+            if state == .locked || wasRecording {
+                state = .idle
+                touchDownTimestamp = nil
+            }
+        }
+    }
+}
+
 /// Pure, testable prefix-diff live insertion engine for `UITextDocumentProxy`.
 ///
 /// Tracks only the text inserted during the active dictation session. Before
@@ -110,6 +307,7 @@ public struct LiveInsertionTracker: Equatable, Sendable {
     public private(set) var appliedText: String = ""
     public private(set) var isDetached: Bool = false
     public private(set) var pendingInsertText: String?
+    public private(set) var lastCommittedText: String?
 
     public init() {}
 
@@ -119,14 +317,41 @@ public struct LiveInsertionTracker: Equatable, Sendable {
         appliedText = ""
         isDetached = false
         pendingInsertText = nil
+        lastCommittedText = nil
     }
 
-    public mutating func markManualInsertCompleted() {
+    public mutating func markManualInsertCompleted(insertedText: String? = nil) {
+        let committed = insertedText ?? pendingInsertText
         pendingInsertText = nil
         appliedText = ""
         isDetached = false
         activeSessionID = 0
         lastRevision = 0
+        if let committed, !committed.isEmpty {
+            lastCommittedText = committed
+        } else {
+            lastCommittedText = nil
+        }
+    }
+
+    public func canUndoLastCommit(documentContextBeforeInput: String?) -> Bool {
+        guard let committed = lastCommittedText, !committed.isEmpty,
+              let before = documentContextBeforeInput else {
+            return false
+        }
+        return before.hasSuffix(committed)
+    }
+
+    /// Returns the number of `deleteBackward()` operations needed to remove
+    /// `lastCommittedText` if it still sits immediately before the cursor,
+    /// clearing `lastCommittedText` so each commit can only be undone once.
+    public mutating func consumeUndoLastCommit(documentContextBeforeInput: String?) -> Int? {
+        guard canUndoLastCommit(documentContextBeforeInput: documentContextBeforeInput),
+              let committed = lastCommittedText else {
+            return nil
+        }
+        lastCommittedText = nil
+        return committed.count
     }
 
     public mutating func apply(
@@ -145,6 +370,7 @@ public struct LiveInsertionTracker: Equatable, Sendable {
             appliedText = ""
             isDetached = false
             pendingInsertText = nil
+            lastCommittedText = nil
         }
 
         // Ignore duplicate or out-of-order revisions.
@@ -155,7 +381,7 @@ public struct LiveInsertionTracker: Equatable, Sendable {
         if targetText.isEmpty && appliedText.isEmpty {
             lastRevision = snapshot.revision
             if snapshot.phase == .final {
-                finishSession()
+                finishSession(committedText: nil)
             }
             return .none
         }
@@ -207,7 +433,7 @@ public struct LiveInsertionTracker: Equatable, Sendable {
         appliedText = targetText
 
         if snapshot.phase == .final {
-            finishSession()
+            finishSession(committedText: targetText.isEmpty ? nil : targetText)
         }
 
         if deleteCount == 0 && insertSuffix.isEmpty {
@@ -216,12 +442,13 @@ public struct LiveInsertionTracker: Equatable, Sendable {
         return .edit(deleteBackwardCount: deleteCount, insertText: insertSuffix)
     }
 
-    private mutating func finishSession() {
+    private mutating func finishSession(committedText: String?) {
         activeSessionID = 0
         lastRevision = 0
         appliedText = ""
         isDetached = false
         pendingInsertText = nil
+        lastCommittedText = committedText
     }
 
     private static func contextMatchesAppliedTail(

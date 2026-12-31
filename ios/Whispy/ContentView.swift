@@ -3,6 +3,7 @@ import UIKit
 
 struct ContentView: View {
     @EnvironmentObject var appState: AppState
+    @AppStorage("hasCompletedOnboarding") private var hasCompletedOnboarding: Bool = false
     @State private var copiedEntryID: UUID?
     @State private var copiedLatest: Bool = false
     @State private var showingHistory: Bool = false
@@ -11,6 +12,7 @@ struct ContentView: View {
     @State private var startedRecordingOnThisPress: Bool = false
     #if DEBUG
     @State private var debugShowcaseSurface: DebugShowcaseSurface?
+    @State private var debugOnboardingPreview: OnboardingPreviewOverride?
     #endif
 
     private static let metadataFormatter: DateFormatter = {
@@ -27,7 +29,7 @@ struct ContentView: View {
     }()
 
     private var showOnboardingState: Bool {
-        !appState.isModelLoaded && !appState.isLoadingModel && appState.transcriptLog.isEmpty
+        !hasCompletedOnboarding
     }
 
     var body: some View {
@@ -38,14 +40,23 @@ struct ContentView: View {
             #if DEBUG
             if let surface = debugShowcaseSurface {
                 DebugShowcaseHostView(surface: surface)
+            } else if let onboardingPreview = debugOnboardingPreview {
+                OnboardingFlowView(previewOverride: onboardingPreview) {
+                    debugOnboardingPreview = nil
+                    hasCompletedOnboarding = true
+                }
             } else if showOnboardingState {
-                setupScreen
+                OnboardingFlowView {
+                    hasCompletedOnboarding = true
+                }
             } else {
                 recorderScreen
             }
             #else
             if showOnboardingState {
-                setupScreen
+                OnboardingFlowView {
+                    hasCompletedOnboarding = true
+                }
             } else {
                 recorderScreen
             }
@@ -74,6 +85,7 @@ struct ContentView: View {
                 }
                 #if DEBUG
                 if args.contains("-preview-recorder-live") {
+                    hasCompletedOnboarding = true
                     DispatchQueue.main.async {
                         appState.applyLiveRecorderPreviewState(startSystemLiveActivity: true)
                     }
@@ -85,6 +97,27 @@ struct ContentView: View {
                     debugShowcaseSurface = .dynamicIslandExpanded
                 } else if args.contains("-preview-dynamic-island-compact") {
                     debugShowcaseSurface = .dynamicIslandCompact
+                } else if args.contains("-preview-onboarding-1") {
+                    debugOnboardingPreview = OnboardingPreviewOverride(step: .voiceAndMic)
+                } else if args.contains("-preview-onboarding-2") {
+                    debugOnboardingPreview = OnboardingPreviewOverride(
+                        step: .keyboardSetup,
+                        downloadProgress: 0.72,
+                        downloadModelBadge: "TINYASR",
+                        isKeyboardEnabled: true,
+                        isKeyboardFullAccessGranted: false
+                    )
+                } else if args.contains("-preview-onboarding-3") {
+                    debugOnboardingPreview = OnboardingPreviewOverride(
+                        step: .testKeyboard,
+                        downloadProgress: nil,
+                        keyboardSwitchedInSandbox: true,
+                        sandboxText: "Meeting moved to Thursday at ten — send the slides before lunch.",
+                        isRecordingSandbox: false,
+                        sandboxAudioLevel: 0.0
+                    )
+                } else if args.contains("-preview-onboarding-4") {
+                    debugOnboardingPreview = OnboardingPreviewOverride(step: .instantTrigger)
                 }
                 #endif
             }

@@ -113,4 +113,68 @@ final class KeyboardSharedTests: XCTestCase {
         gate.clear()
         XCTAssertFalse(gate.completeModelLoad(succeeded: true))
     }
+
+    func testSnapshotKeyboardDetectionFieldsRoundTripAndLegacyDecode() throws {
+        let store = SharedStateStore(directoryURL: tempDirectory, userDefaults: defaults)
+        let snapshot = SharedLiveSnapshot(
+            sessionID: 3,
+            revision: 1,
+            selectedModelID: "tinyasr-en",
+            isModelLoaded: true,
+            keyboardFullAccessGranted: true,
+            keyboardLastSeenUnixMs: 1_735_660_000_000,
+            updatedAtUnixMs: 1_735_660_000_100
+        )
+
+        store.write(snapshot)
+        let restored = store.read()
+        XCTAssertTrue(restored.keyboardFullAccessGranted)
+        XCTAssertEqual(restored.keyboardLastSeenUnixMs, 1_735_660_000_000)
+
+        // Legacy JSON missing the new fields must decode cleanly with safe defaults.
+        let legacyJSON = """
+        {
+          "sessionID": 1,
+          "revision": 2,
+          "stableText": "hi",
+          "unstableText": "",
+          "phase": 2,
+          "isRecording": false,
+          "statusRaw": 0,
+          "audioLevel": 0,
+          "hostHeartbeatUnixMs": 0,
+          "isModelLoaded": true,
+          "updatedAtUnixMs": 100
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(SharedLiveSnapshot.self, from: Data(legacyJSON.utf8))
+        XCTAssertFalse(decodedLegacy.keyboardFullAccessGranted)
+        XCTAssertEqual(decodedLegacy.keyboardLastSeenUnixMs, 0)
+        XCTAssertEqual(decodedLegacy.stableText, "hi")
+    }
+
+    func testRealKeyboardDetectionHelpers() {
+        XCTAssertFalse(
+            AppState.detectWhispyKeyboardEnabled(
+                activeInputModeDescriptions: ["<UIKeyboardInputMode: en_US>"],
+                appleKeyboards: ["en_US@sw=QWERTY"]
+            )
+        )
+        XCTAssertTrue(
+            AppState.detectWhispyKeyboardEnabled(
+                activeInputModeDescriptions: ["<UIKeyboardExtensionInputMode: com.whispy.ios.keyboard>"],
+                appleKeyboards: []
+            )
+        )
+        XCTAssertTrue(
+            AppState.detectWhispyKeyboardEnabled(
+                activeInputModeDescriptions: [],
+                appleKeyboards: ["en_US@sw=QWERTY", "com.whispy.ios.keyboard"]
+            )
+        )
+
+        XCTAssertFalse(AppState.resolveKeyboardFullAccess(hostReportedFullAccess: false, snapshotFullAccessGranted: false))
+        XCTAssertTrue(AppState.resolveKeyboardFullAccess(hostReportedFullAccess: true, snapshotFullAccessGranted: false))
+        XCTAssertTrue(AppState.resolveKeyboardFullAccess(hostReportedFullAccess: false, snapshotFullAccessGranted: true))
+    }
 }

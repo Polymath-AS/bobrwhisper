@@ -48,6 +48,9 @@
 		B100000000000061 /* WhispyLiveActivityViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000050 /* WhispyLiveActivityViews.swift */; };
 		B100000000000062 /* WhispyLiveActivityViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000050 /* WhispyLiveActivityViews.swift */; };
 		B100000000000063 /* KeyboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000029 /* KeyboardView.swift */; };
+		B100000000000064 /* KeyboardDictationGestureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000051 /* KeyboardDictationGestureTests.swift */; };
+		B100000000000065 /* OnboardingFlowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000052 /* OnboardingFlowView.swift */; };
+		B100000000000066 /* OnboardingProgressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000053 /* OnboardingProgressionTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -122,6 +125,9 @@
 		B200000000000048 /* WhispyLiveActivity.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = WhispyLiveActivity.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		B200000000000049 /* LiveActivityAndIntentsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityAndIntentsTests.swift; sourceTree = "<group>"; };
 		B200000000000050 /* WhispyLiveActivityViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhispyLiveActivityViews.swift; sourceTree = "<group>"; };
+		B200000000000051 /* KeyboardDictationGestureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardDictationGestureTests.swift; sourceTree = "<group>"; };
+		B200000000000052 /* OnboardingFlowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingFlowView.swift; sourceTree = "<group>"; };
+		B200000000000053 /* OnboardingProgressionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingProgressionTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -176,6 +182,7 @@
 				B200000000000001 /* App.swift */,
 				B200000000000002 /* AppState.swift */,
 				B200000000000003 /* ContentView.swift */,
+				B200000000000052 /* OnboardingFlowView.swift */,
 				B200000000000004 /* SettingsView.swift */,
 				B200000000000035 /* ZigRuntimeCompat.c */,
 				B200000000000030 /* Info.plist */,
@@ -249,6 +256,8 @@
 				B200000000000032 /* KeyboardSharedTests.swift */,
 				B200000000000033 /* LiveInsertionTrackerTests.swift */,
 				B200000000000049 /* LiveActivityAndIntentsTests.swift */,
+				B200000000000051 /* KeyboardDictationGestureTests.swift */,
+				B200000000000053 /* OnboardingProgressionTests.swift */,
 			);
 			path = WhispyTests;
 			sourceTree = "<group>";
@@ -391,6 +400,7 @@
 				B100000000000001 /* App.swift in Sources */,
 				B100000000000002 /* AppState.swift in Sources */,
 				B100000000000003 /* ContentView.swift in Sources */,
+				B100000000000065 /* OnboardingFlowView.swift in Sources */,
 				B100000000000004 /* SettingsView.swift in Sources */,
 				B100000000000033 /* ZigRuntimeCompat.c in Sources */,
 				B100000000000027 /* DarwinNotifier.swift in Sources */,
@@ -428,6 +438,8 @@
 				B100000000000031 /* KeyboardSharedTests.swift in Sources */,
 				B100000000000032 /* LiveInsertionTrackerTests.swift in Sources */,
 				B100000000000060 /* LiveActivityAndIntentsTests.swift in Sources */,
+				B100000000000064 /* KeyboardDictationGestureTests.swift in Sources */,
+				B100000000000066 /* OnboardingProgressionTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

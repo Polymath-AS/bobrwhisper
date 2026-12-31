@@ -115,6 +115,94 @@ final class LiveInsertionTrackerTests: XCTestCase {
         )
     }
 
+    func testOneTapUndoDeletesLastCommittedDictation() {
+        var tracker = LiveInsertionTracker()
+        var field = "Hi "
+
+        let s1 = SharedLiveSnapshot(sessionID: 20, revision: 1, stableText: "there ", unstableText: "friend")
+        if case let .edit(del, ins) = tracker.apply(snapshot: s1, documentContextBeforeInput: field) {
+            field = applyEdit(field, delete: del, insert: ins)
+        }
+        XCTAssertNil(tracker.lastCommittedText)
+        XCTAssertFalse(tracker.canUndoLastCommit(documentContextBeforeInput: field))
+
+        let s2 = SharedLiveSnapshot(sessionID: 20, revision: 2, stableText: "there folks!", unstableText: "", phase: .final)
+        if case let .edit(del, ins) = tracker.apply(snapshot: s2, documentContextBeforeInput: field) {
+            field = applyEdit(field, delete: del, insert: ins)
+        }
+        XCTAssertEqual(field, "Hi there folks!")
+        XCTAssertEqual(tracker.lastCommittedText, "there folks!")
+        XCTAssertTrue(tracker.canUndoLastCommit(documentContextBeforeInput: field))
+
+        let undoCount = tracker.consumeUndoLastCommit(documentContextBeforeInput: field)
+        XCTAssertEqual(undoCount, "there folks!".count)
+        field = applyEdit(field, delete: undoCount ?? 0, insert: "")
+        XCTAssertEqual(field, "Hi ")
+        XCTAssertNil(tracker.lastCommittedText)
+        XCTAssertFalse(tracker.canUndoLastCommit(documentContextBeforeInput: field))
+        XCTAssertNil(tracker.consumeUndoLastCommit(documentContextBeforeInput: field))
+    }
+
+    func testUndoUnavailableWhenCursorMovedOrFieldEdited() {
+        var tracker = LiveInsertionTracker()
+        let final = SharedLiveSnapshot(sessionID: 21, revision: 1, stableText: "hello world", phase: .final)
+        _ = tracker.apply(snapshot: final, documentContextBeforeInput: "")
+
+        XCTAssertTrue(tracker.canUndoLastCommit(documentContextBeforeInput: "hello world"))
+        XCTAssertFalse(tracker.canUndoLastCommit(documentContextBeforeInput: "hello world "))
+        XCTAssertFalse(tracker.canUndoLastCommit(documentContextBeforeInput: "hello"))
+        XCTAssertFalse(tracker.canUndoLastCommit(documentContextBeforeInput: nil))
+        XCTAssertNil(tracker.consumeUndoLastCommit(documentContextBeforeInput: "hello world "))
+        // Still intact if user deletes the trailing space back to cursor after commit
+        XCTAssertEqual(tracker.lastCommittedText, "hello world")
+        XCTAssertTrue(tracker.canUndoLastCommit(documentContextBeforeInput: "hello world"))
+    }
+
+    func testUndoClearedOnNewSessionAndReset() {
+        var tracker = LiveInsertionTracker()
+        let s1 = SharedLiveSnapshot(sessionID: 30, revision: 1, stableText: "first", phase: .final)
+        _ = tracker.apply(snapshot: s1, documentContextBeforeInput: "")
+        XCTAssertEqual(tracker.lastCommittedText, "first")
+
+        let s2 = SharedLiveSnapshot(sessionID: 31, revision: 1, stableText: "sec", phase: .recognizing)
+        _ = tracker.apply(snapshot: s2, documentContextBeforeInput: "first ")
+        XCTAssertNil(tracker.lastCommittedText)
+        XCTAssertFalse(tracker.canUndoLastCommit(documentContextBeforeInput: "first sec"))
+
+        let s2Final = SharedLiveSnapshot(sessionID: 31, revision: 2, stableText: "second", phase: .final)
+        _ = tracker.apply(snapshot: s2Final, documentContextBeforeInput: "first sec")
+        XCTAssertEqual(tracker.lastCommittedText, "second")
+
+        tracker.reset()
+        XCTAssertNil(tracker.lastCommittedText)
+        XCTAssertFalse(tracker.canUndoLastCommit(documentContextBeforeInput: "first second"))
+    }
+
+    func testUndoSupportsUnicodeEmojiAndManualDetachedInsert() {
+        var tracker = LiveInsertionTracker()
+        let s1 = SharedLiveSnapshot(sessionID: 40, revision: 1, stableText: "ship 🚀 today", phase: .final)
+        _ = tracker.apply(snapshot: s1, documentContextBeforeInput: "Note: ")
+        XCTAssertEqual(
+            tracker.consumeUndoLastCommit(documentContextBeforeInput: "Note: ship 🚀 today"),
+            "ship 🚀 today".count
+        )
+
+        // Detached fallback manual insert should also be undoable in one tap
+        let s2 = SharedLiveSnapshot(sessionID: 41, revision: 1, stableText: "draft")
+        _ = tracker.apply(snapshot: s2, documentContextBeforeInput: "")
+        let s2Detached = SharedLiveSnapshot(sessionID: 41, revision: 2, stableText: "fallback text", phase: .final)
+        XCTAssertEqual(
+            tracker.apply(snapshot: s2Detached, documentContextBeforeInput: "other"),
+            .detached(availableText: "fallback text")
+        )
+        tracker.markManualInsertCompleted(insertedText: "fallback text")
+        XCTAssertTrue(tracker.canUndoLastCommit(documentContextBeforeInput: "other fallback text"))
+        XCTAssertEqual(
+            tracker.consumeUndoLastCommit(documentContextBeforeInput: "other fallback text"),
+            "fallback text".count
+        )
+    }
+
     private func applyEdit(_ text: String, delete: Int, insert: String) -> String {
         String(text.dropLast(delete)) + insert
     }
