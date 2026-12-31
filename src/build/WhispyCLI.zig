@@ -41,7 +41,7 @@ pub fn init(b: *std.Build, deps: *const SharedDeps) !WhispyCLI {
         .name = "whispy-cli",
         .root_module = root_module,
     });
-    AsrBuild.addWhisperBridge(b, exe, &cli_deps, cli_optimize);
+    AsrBuild.addAllBridges(b, exe, &cli_deps, cli_optimize);
 
     try cli_deps.link(b, exe);
 

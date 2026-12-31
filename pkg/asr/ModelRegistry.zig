@@ -1,4 +1,5 @@
 const std = @import("std");
+const asr_options = @import("asr_options");
 const types = @import("types.zig");
 
 pub const ModelDescriptor = types.ModelDescriptor;
@@ -6,6 +7,7 @@ pub const ModelRuntime = types.ModelRuntime;
 pub const ModelCapability = types.ModelCapability;
 pub const capabilityBit = types.capabilityBit;
 
+pub const tinyasr_en_id: [:0]const u8 = "tinyasr-en";
 pub const whisper_tiny_id: [:0]const u8 = "whisper-tiny";
 pub const whisper_tiny_en_id: [:0]const u8 = "whisper-tiny.en";
 pub const whisper_base_id: [:0]const u8 = "whisper-base";
@@ -21,6 +23,13 @@ const whisper_capabilities =
     capabilityBit(.transcribe) |
     capabilityBit(.stream_partial);
 
+const tinyasr_capabilities =
+    capabilityBit(.transcribe) |
+    capabilityBit(.stream_partial) |
+    capabilityBit(.segment_timestamps) |
+    capabilityBit(.word_timestamps) |
+    capabilityBit(.end_of_turn);
+
 // English-only models cannot do language detection or translation. Only the
 // `transcribe` + `stream_partial` bits apply, same as multilingual — but the
 // .en variant must be paired with `language=en`. Tiny→medium are the only
@@ -28,6 +37,22 @@ const whisper_capabilities =
 const whisper_capabilities_en = whisper_capabilities;
 
 const descriptors = [_]ModelDescriptor{
+    .{
+        .id = tinyasr_en_id,
+        .display_name = "TinyASR English (INT4 Zipformer, ~38 MB)",
+        .family = "tinyasr",
+        .runtime = .tinyasr,
+        .local_filename = "en-ru-uk.tzf",
+        .download_url = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-ru-uk.tzf.gz",
+        .size_bytes = 38_257_705,
+        .estimated_ram_bytes = 110 * 1024 * 1024,
+        .capabilities = tinyasr_capabilities,
+        .available_on_this_device = asr_options.enable_tinyasr,
+        .vad_filename = "silero_vad.onnx",
+        .vad_download_url = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz",
+        .para_filename = "tinypar.tpar",
+        .para_download_url = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/tinypar.tpar.gz",
+    },
     .{
         .id = whisper_tiny_id,
         .display_name = "Whisper Tiny (~75 MB)",
@@ -206,4 +231,18 @@ pub fn defaultModelID() [:0]const u8 {
 pub fn preferredLiveModel(descriptor: ModelDescriptor) ?ModelDescriptor {
     const live_model_id = descriptor.preferred_live_model_id orelse return null;
     return findByID(live_model_id);
+}
+
+test "tinyasr-en descriptor is registered with streaming, timestamps, and EOU metadata" {
+    const desc = findByID(tinyasr_en_id) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(ModelRuntime.tinyasr, desc.runtime);
+    try std.testing.expectEqualStrings("en-ru-uk.tzf", desc.local_filename);
+    try std.testing.expectEqualStrings("silero_vad.onnx", desc.vad_filename.?);
+    try std.testing.expectEqualStrings("tinypar.tpar", desc.para_filename.?);
+    try std.testing.expect(desc.size_bytes > 30 * 1024 * 1024);
+    try std.testing.expect(desc.estimated_ram_bytes >= 100 * 1024 * 1024);
+    try std.testing.expect(desc.supports(.transcribe));
+    try std.testing.expect(desc.supports(.stream_partial));
+    try std.testing.expect(desc.supports(.word_timestamps));
+    try std.testing.expect(desc.supports(.end_of_turn));
 }

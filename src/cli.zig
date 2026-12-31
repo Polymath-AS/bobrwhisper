@@ -912,34 +912,31 @@ fn testWhisperCommand(allocator: std.mem.Allocator, args: []const []const u8) !v
 fn modelsCommand(allocator: std.mem.Allocator) !void {
     _ = allocator;
 
-    const models =
-        \\Whisper Models (download to ~/.whispy/models/):
-        \\
-        \\  tiny    (75 MB)   - Fastest, lower accuracy
-        \\  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin
-        \\
-        \\  base    (142 MB)  - Fast, decent accuracy
-        \\  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin
-        \\
-        \\  small   (466 MB)  - Good balance (recommended)
-        \\  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin
-        \\
-        \\  medium  (1.5 GB)  - High accuracy
-        \\  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin
-        \\
-        \\  large       (3.1 GB)  - Best accuracy
-        \\  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin
-        \\
-        \\  large_turbo (809 MB)  - Near-large accuracy, ~4x faster
-        \\  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin
-        \\
-        \\Download example:
-        \\  mkdir -p ~/.whispy/models
-        \\  curl -L -o ~/.whispy/models/ggml-small.bin \
-        \\    https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin
-        \\
-    ;
-    std.debug.print("{s}", .{models});
+    std.debug.print("ASR Models (stored in ~/.whispy/models/):\n\n", .{});
+    for (asr.ModelRegistry.list()) |desc| {
+        const size_mb = desc.size_bytes / (1024 * 1024);
+        const status = if (desc.available_on_this_device) "available" else "unavailable";
+        std.debug.print(
+            "  {s}  ({d} MB, {s}, {s}) - {s}\n    file: {s}\n    url:  {s}\n",
+            .{
+                desc.id,
+                size_mb,
+                @tagName(desc.runtime),
+                status,
+                desc.display_name,
+                desc.local_filename,
+                desc.download_url orelse "(local)",
+            },
+        );
+        if (desc.vad_filename) |vad| {
+            std.debug.print("    vad:  {s}", .{vad});
+            if (desc.vad_download_url) |vad_url| {
+                std.debug.print(" ({s})", .{vad_url});
+            }
+            std.debug.print("\n", .{});
+        }
+        std.debug.print("\n", .{});
+    }
 }
 
 fn languagesCommand() void {

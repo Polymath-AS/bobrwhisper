@@ -30,6 +30,8 @@ pub fn build(b: *std.Build) !void {
     const test_step = b.step("test", "Run unit tests");
     const lint_step = b.step("lint", "Run architectural, naming, ABI, and dependency-pin lints");
     const test_libwhisper_step = b.step("test-libwhisper", "Run standalone libwhisper tests");
+    const test_asr_step = b.step("test-asr", "Run ASR package unit & adapter tests (Whisper + TinyASR)");
+    const bench_asr_step = b.step("bench-asr", "Benchmark TinyASR vs Whisper on real snippets and multi-thread RSS scaling");
     const test_audio_step = b.step("test-audio", "Run audio processing library tests (no model or device needed)");
     const test_capture_step = b.step("test-capture", "Run capture library tests (no device needed)");
     const test_recording_ui_step = b.step("test-recording-ui", "Run live and offline spectrogram UI tests (no device needed)");
@@ -41,18 +43,23 @@ pub fn build(b: *std.Build) !void {
     const libaudio_step = b.step("libaudio", "Build and install the standalone audio processing C library");
     const libcapture_step = b.step("libcapture", "Build and install the standalone capture C library");
 
-    // Public Zig module for dependency consumers. It carries the whisper bridge
-    // and its link dependencies, so importing it is sufficient — a bare module
-    // would leave every consumer with undefined `whispy_whisper_*` symbols.
+    // Public Zig module for dependency consumers. It carries the ASR bridges
+    // and their link dependencies, so importing it is sufficient — a bare
+    // module would leave consumers with undefined `whispy_whisper_*` /
+    // `whispy_tinyasr_*` symbols.
     const public_module = b.addModule("whispy", .{
         .root_source_file = b.path("pkg/asr/main.zig"),
         .target = config.target,
         .optimize = config.optimize,
         .link_libc = true,
     });
+    const public_opts = b.addOptions();
+    public_opts.addOption(bool, "enable_tinyasr", deps.tinyasr != null);
+    public_module.addOptions("asr_options", public_opts);
     public_module.addIncludePath(b.path("pkg/asr"));
     buildpkg.AsrBuild.addWhisperBridgeToModule(b, public_module, &deps, config.optimize);
-    deps.linkWhisperModule(public_module);
+    buildpkg.AsrBuild.addTinyAsrBridgeToModule(b, public_module, &deps, config.optimize);
+    deps.linkAsrModule(public_module);
 
     // Standalone transcription library. Its install step is intentionally
     // separate from the app/XCFramework path and has no Swift requirements.
@@ -131,9 +138,47 @@ pub fn build(b: *std.Build) !void {
     const lib_tests = b.addTest(.{
         .root_module = test_root_module,
     });
-    buildpkg.AsrBuild.addWhisperBridge(b, lib_tests, &deps, config.optimize);
+    buildpkg.AsrBuild.addAllBridges(b, lib_tests, &deps, config.optimize);
     try deps.link(b, lib_tests);
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
+
+    // Direct `pkg/asr` tests (ModelRegistry, Recognition, WhisperCppAdapter,
+    // TinyAsrAdapter JSON/streaming/EOU parsing, and shared-weight session tests).
+    const asr_test_module = buildpkg.AsrBuild.createModule(b, &deps, config.target, config.optimize);
+    const asr_tests = b.addTest(.{
+        .root_module = asr_test_module,
+    });
+    buildpkg.AsrBuild.addAllBridges(b, asr_tests, &deps, config.optimize);
+    try deps.linkAsr(b, asr_tests);
+    const run_asr_tests = b.addRunArtifact(asr_tests);
+    test_asr_step.dependOn(&run_asr_tests.step);
+    test_step.dependOn(&run_asr_tests.step);
+
+    // Real-audio + multi-thread shared-weight concurrency & RSS benchmark for
+    // TinyASR and Whisper (compiled under `test` so it cannot rot).
+    const bench_asr_opt: std.builtin.OptimizeMode = if (config.optimize == .Debug) .ReleaseFast else config.optimize;
+    const bench_asr_deps = try deps.retargetWithOptimize(b, config.target, bench_asr_opt) orelse return;
+    const bench_asr_asr_module = buildpkg.AsrBuild.createModule(b, &bench_asr_deps, config.target, bench_asr_opt);
+    const bench_asr_exe = b.addExecutable(.{
+        .name = "asr-concurrency-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/asr-concurrency-bench/main.zig"),
+            .target = config.target,
+            .optimize = bench_asr_opt,
+            .link_libc = true,
+            .imports = &.{.{ .name = "asr", .module = bench_asr_asr_module }},
+        }),
+    });
+    bench_asr_exe.root_module.addCSourceFiles(.{
+        .root = b.path("examples/asr-concurrency-bench"),
+        .files = &.{"rss.c"},
+    });
+    buildpkg.AsrBuild.addAllBridges(b, bench_asr_exe, &bench_asr_deps, bench_asr_opt);
+    try bench_asr_deps.linkAsr(b, bench_asr_exe);
+    const run_bench_asr = b.addRunArtifact(bench_asr_exe);
+    if (b.args) |args| run_bench_asr.addArgs(args);
+    bench_asr_step.dependOn(&run_bench_asr.step);
+    test_step.dependOn(&bench_asr_exe.step);
 
     // Sensibility decides whether a transcript ever reaches the user, and it is
     // pure std — no whisper, no ggml, no model. It gets its own fast step for
@@ -163,12 +208,13 @@ pub fn build(b: *std.Build) !void {
     lint_step.dependOn(&run_lint_tests.step);
     test_step.dependOn(&run_lint_tests.step);
 
+    const libwhisper_asr_module = buildpkg.AsrBuild.createWhisperOnlyModule(b, &deps, config.target, config.optimize);
     const libwhisper_test_module = b.createModule(.{
         .root_source_file = b.path("src/libwhisper.zig"),
         .target = config.target,
         .optimize = config.optimize,
     });
-    libwhisper_test_module.addImport("asr", asr_module);
+    libwhisper_test_module.addImport("asr", libwhisper_asr_module);
     const libwhisper_tests = b.addTest(.{ .root_module = libwhisper_test_module });
     buildpkg.AsrBuild.addWhisperBridge(b, libwhisper_tests, &deps, config.optimize);
     try deps.linkWhisper(b, libwhisper_tests);

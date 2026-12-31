@@ -19,6 +19,9 @@
 const std = @import("std");
 const asr = @import("asr");
 
+extern fn whispy_whisper_log_lock() void;
+extern fn whispy_whisper_log_unlock() void;
+
 const allocator = std.heap.c_allocator;
 
 /// Route std.log through `libwhisper_set_log_handler` instead of stderr. The
@@ -31,8 +34,34 @@ pub const std_options: std.Options = .{
 
 const version = "0.2.0";
 
-const Handle = struct {
+/// Refcounted immutable Whisper model weights shared across a primary handle
+/// and any handles created with `libwhisper_create_shared`.
+const SharedModel = struct {
+    refs: std.atomic.Value(usize),
     adapter: asr.WhisperCppAdapter,
+
+    fn retain(self: *SharedModel) void {
+        _ = self.refs.fetchAdd(1, .acq_rel);
+    }
+
+    fn release(self: *SharedModel) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            self.adapter.deinit();
+            allocator.destroy(self);
+        }
+    }
+};
+
+const Handle = struct {
+    model: *SharedModel,
+    /// Non-null for shared-weight clones (`libwhisper_create_shared`), which
+    /// hold an independent `whisper_state*` while sharing `model.adapter`'s
+    /// immutable `whisper_context*` weights.
+    session: ?asr.WhisperCppAdapter.SharedSession,
+    /// Per-handle initial prompt (owned by this handle; `model.adapter` stays
+    /// immutable after creation so setting or clearing prompts on one handle
+    /// can never race with another shared handle).
+    initial_prompt: ?[:0]u8,
     /// Polled by whisper.cpp's abort callback from the transcribing thread and
     /// set by `libwhisper_cancel` from any thread.
     cancel: std.atomic.Value(bool),
@@ -124,33 +153,22 @@ const absent_time: i64 = -1;
 
 const LogHandler = *const fn (level: c_int, message: [*:0]const u8, user_data: ?*anyopaque) callconv(.c) void;
 
-/// `std.Io.Mutex` needs an `Io` handle to block on, and a C ABI gives us nowhere
-/// to get one. Both critical sections here are cold — loading a model takes
-/// seconds, installing a log handler happens once — so spinning is cheaper than
-/// inventing an event loop for the library to own.
-const SpinLock = struct {
-    locked: std.atomic.Value(bool) = .init(false),
-
-    fn lock(self: *SpinLock) void {
-        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
-        }
+/// OS-level blocking mutex (backed by `pthread_mutex_t` in `whisper_bridge.c`)
+/// so installing or reading the process-wide log handler never busy-spins and
+/// requires no `std.Io` handle across the C ABI.
+const OsMutex = struct {
+    fn lock(_: *OsMutex) void {
+        whispy_whisper_log_lock();
     }
 
-    fn unlock(self: *SpinLock) void {
-        self.locked.store(false, .release);
+    fn unlock(_: *OsMutex) void {
+        whispy_whisper_log_unlock();
     }
 };
 
-var log_lock: SpinLock = .{};
+var log_lock: OsMutex = .{};
 var log_handler: ?LogHandler = null;
 var log_user_data: ?*anyopaque = null;
-
-/// Model loading reaches the process-wide single-threaded `std.Io` instance via
-/// the adapter's model-file check, so creation is serialized here. Transcribing
-/// on distinct handles touches no shared state and stays lock-free, which is
-/// the contract documented in libwhisper.h.
-var create_lock: SpinLock = .{};
 
 pub export fn libwhisper_config_init(config: ?*Config) void {
     const out = config orelse return;
@@ -186,9 +204,23 @@ pub export fn libwhisper_create(config: ?*const Config, out_transcriber: ?*?*Han
         return .invalid_argument;
     }
 
-    const handle = allocator.create(Handle) catch return .out_of_memory;
+    const shared = allocator.create(SharedModel) catch return .out_of_memory;
+    const handle = allocator.create(Handle) catch {
+        allocator.destroy(shared);
+        return .out_of_memory;
+    };
+    const owned_prompt: ?[:0]u8 = if (span(cfg.initial_prompt)) |p|
+        allocator.dupeZ(u8, p) catch {
+            allocator.destroy(handle);
+            allocator.destroy(shared);
+            return .out_of_memory;
+        }
+    else
+        null;
 
-    create_lock.lock();
+    // `model.adapter` stays strictly immutable after `init` (prompt and cancel
+    // flags are owned per-handle and passed per-call) so concurrent shared
+    // handles never race on shared adapter fields.
     const adapter = asr.WhisperCppAdapter.init(allocator, .{
         .model_path = model_path,
         .language = language,
@@ -200,27 +232,73 @@ pub export fn libwhisper_create(config: ?*const Config, out_transcriber: ?*?*Han
         .vad_min_speech_ms = cfg.vad_min_speech_ms,
         .vad_min_silence_ms = cfg.vad_min_silence_ms,
         .vad_speech_pad_ms = cfg.vad_speech_pad_ms,
-        .initial_prompt = span(cfg.initial_prompt),
-    });
-    create_lock.unlock();
+        .initial_prompt = null,
+    }) catch |err| {
+        if (owned_prompt) |p| allocator.free(p);
+        allocator.destroy(handle);
+        allocator.destroy(shared);
+        return mapError(err);
+    };
 
-    // `errdefer` would be dead code here: this function returns a plain enum,
-    // not an error union, so it never fires. Free explicitly.
+    shared.* = .{
+        .refs = .init(1),
+        .adapter = adapter,
+    };
     handle.* = .{
-        .adapter = adapter catch |err| {
-            allocator.destroy(handle);
-            return mapError(err);
-        },
+        .model = shared,
+        .session = null,
+        .initial_prompt = owned_prompt,
         .cancel = .init(false),
     };
-    handle.adapter.cancel_flag = &handle.cancel.raw;
+    out.* = handle;
+    return .success;
+}
+
+pub export fn libwhisper_create_shared(
+    source: ?*const Handle,
+    out_transcriber: ?*?*Handle,
+) Error {
+    const out = out_transcriber orelse return .invalid_argument;
+    out.* = null;
+    const parent = source orelse return .invalid_argument;
+
+    const handle = allocator.create(Handle) catch return .out_of_memory;
+    const parent_prompt: ?[]const u8 = if (parent.initial_prompt) |p| std.mem.sliceTo(p, 0) else null;
+    const owned_prompt: ?[:0]u8 = if (parent_prompt) |p|
+        allocator.dupeZ(u8, p) catch {
+            allocator.destroy(handle);
+            return .out_of_memory;
+        }
+    else
+        null;
+
+    const session = parent.model.adapter.createSharedSessionWithPrompt(allocator, null, parent_prompt) catch |err| {
+        if (owned_prompt) |p| allocator.free(p);
+        allocator.destroy(handle);
+        return mapError(err);
+    };
+
+    parent.model.retain();
+    handle.* = .{
+        .model = parent.model,
+        .session = session,
+        .initial_prompt = owned_prompt,
+        .cancel = .init(false),
+    };
+    handle.session.?.cancel_flag = &handle.cancel.raw;
     out.* = handle;
     return .success;
 }
 
 pub export fn libwhisper_destroy(transcriber: ?*Handle) void {
     const handle = transcriber orelse return;
-    handle.adapter.deinit();
+    if (handle.session) |*s| {
+        s.deinit();
+    }
+    if (handle.initial_prompt) |p| {
+        allocator.free(p);
+    }
+    handle.model.release();
     allocator.destroy(handle);
 }
 
@@ -250,11 +328,14 @@ pub export fn libwhisper_transcribe(
     if (sample_count == 0) return .no_audio;
     if (sample_count > std.math.maxInt(i32)) return .invalid_argument;
 
-    var decode: asr.WhisperCppAdapter.DecodeOptions = .{ .language = handle.adapter.language };
     if (options) |opts| {
         if (opts.struct_size != @sizeOf(TranscribeOptions)) return .invalid_argument;
+    }
+
+    var decode: asr.WhisperCppAdapter.DecodeOptions = .{ .language = handle.model.adapter.language };
+    if (options) |opts| {
         decode = .{
-            .language = span(opts.language) orelse handle.adapter.language,
+            .language = span(opts.language) orelse handle.model.adapter.language,
             .live = opts.single_segment,
             .timestamps = opts.timestamps,
         };
@@ -262,7 +343,17 @@ pub export fn libwhisper_transcribe(
 
     handle.cancel.store(false, .release);
 
-    var recognition = handle.adapter.transcribeDetailed(sample_ptr[0..sample_count], decode) catch |err| {
+    const rec_result = if (handle.session) |*session|
+        session.transcribeDetailed(sample_ptr[0..sample_count], decode)
+    else
+        handle.model.adapter.transcribeDetailedWithOverrides(
+            sample_ptr[0..sample_count],
+            decode,
+            handle.initial_prompt,
+            &handle.cancel.raw,
+        );
+
+    var recognition = rec_result catch |err| {
         // An aborted whisper_full() surfaces as a generic failure; the flag is
         // the only reliable way to tell cancellation from a real error.
         if (handle.cancel.load(.acquire)) return .cancelled;
@@ -366,7 +457,19 @@ pub export fn libwhisper_cancel(transcriber: ?*Handle) void {
 
 pub export fn libwhisper_set_initial_prompt(transcriber: ?*Handle, prompt: ?[*:0]const u8) Error {
     const handle = transcriber orelse return .invalid_argument;
-    handle.adapter.setInitialPrompt(span(prompt)) catch |err| return mapError(err);
+    const new_slice = span(prompt);
+    const owned: ?[:0]u8 = if (new_slice) |p|
+        allocator.dupeZ(u8, p) catch return .out_of_memory
+    else
+        null;
+    if (handle.session) |*session| {
+        session.setInitialPrompt(new_slice) catch |err| {
+            if (owned) |p| allocator.free(p);
+            return mapError(err);
+        };
+    }
+    if (handle.initial_prompt) |old| allocator.free(old);
+    handle.initial_prompt = owned;
     return .success;
 }
 
@@ -659,6 +762,14 @@ test "version is reported" {
 
 test "cancel tolerates a null handle" {
     libwhisper_cancel(null);
+}
+
+test "create_shared rejects null source and clears out pointer" {
+    const poison: ?*Handle = @ptrFromInt(0xdead_0000);
+    var out: ?*Handle = poison;
+    try std.testing.expectEqual(Error.invalid_argument, libwhisper_create_shared(null, &out));
+    try std.testing.expect(out == null);
+    try std.testing.expectEqual(Error.invalid_argument, libwhisper_create_shared(null, null));
 }
 
 test "log handler install and uninstall is safe" {

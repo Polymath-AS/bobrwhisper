@@ -10,3 +10,4 @@ pub const WhispyCLI = @import("WhispyCLI.zig");
 pub const WhispyXCFramework = @import("WhispyXCFramework.zig");
 pub const WhispyXcodebuild = @import("WhispyXcodebuild.zig");
 pub const CombineArchivesStep = @import("CombineArchivesStep.zig");
+pub const tinyasr = @import("tinyasr.zig");

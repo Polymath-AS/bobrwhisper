@@ -2,6 +2,7 @@ const std = @import("std");
 const AppleSdk = @import("AppleSdk.zig");
 const Config = @import("Config.zig");
 const llama_build = @import("llama.zig");
+const tinyasr_build = @import("tinyasr.zig");
 const whisper_build = @import("whisper.zig");
 
 pub const SharedDeps = @This();
@@ -18,6 +19,7 @@ optimize: std.builtin.OptimizeMode,
 ggml: llama_build.GgmlLib,
 llama: llama_build.LlamaLib,
 whisper: whisper_build.WhisperLib,
+tinyasr: ?tinyasr_build.TinyAsrLib,
 metal_resources: ?MetalResources,
 
 /// Null when whisper.cpp or llama.cpp has not been fetched yet; both are marked
@@ -47,6 +49,7 @@ pub fn initForTarget(
     const ggml = try llama_build.buildGgml(b, target, c_optimize) orelse return null;
     const llama = try llama_build.buildWithGgml(b, target, c_optimize, ggml) orelse return null;
     const whisper = try whisper_build.build(b, target, c_optimize, ggml) orelse return null;
+    const tinyasr = tinyasr_build.build(b, target, config.tinyasr);
 
     const is_darwin = target.result.os.tag == .macos or target.result.os.tag == .ios;
     const metal_resources: ?MetalResources = if (is_darwin) blk: {
@@ -65,6 +68,7 @@ pub fn initForTarget(
         .ggml = ggml,
         .llama = llama,
         .whisper = whisper,
+        .tinyasr = tinyasr,
         .metal_resources = metal_resources,
     };
 }
@@ -85,6 +89,9 @@ pub fn retargetWithOptimize(
 pub fn link(self: *const SharedDeps, b: *std.Build, compile: *std.Build.Step.Compile) !void {
     whisper_build.link(compile, self.whisper);
     llama_build.link(compile, self.llama);
+    if (self.tinyasr) |ta| {
+        tinyasr_build.link(compile, ta);
+    }
     try linkAppleFrameworks(b, compile, self.target);
     compile.root_module.linkSystemLibrary("sqlite3", .{});
     compile.root_module.linkSystemLibrary("c", .{});
@@ -95,6 +102,20 @@ pub fn link(self: *const SharedDeps, b: *std.Build, compile: *std.Build.Step.Com
     }
     if (self.target.result.os.tag == .linux) {
         compile.root_module.linkSystemLibrary("asound", .{});
+    }
+}
+
+pub fn linkAsr(self: *const SharedDeps, b: *std.Build, compile: *std.Build.Step.Compile) !void {
+    try self.linkWhisper(b, compile);
+    if (self.tinyasr) |ta| {
+        tinyasr_build.link(compile, ta);
+    }
+}
+
+pub fn linkAsrModule(self: *const SharedDeps, module: *std.Build.Module) void {
+    self.linkWhisperModule(module);
+    if (self.tinyasr) |ta| {
+        tinyasr_build.linkModule(module, ta);
     }
 }
 

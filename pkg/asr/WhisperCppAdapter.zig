@@ -72,15 +72,10 @@ pub fn init(allocator: std.mem.Allocator, config: Config) !WhisperCppAdapter {
     const model_path_z = try allocator.dupeZ(u8, config.model_path);
     defer allocator.free(model_path_z);
 
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const model_access = if (std.fs.path.isAbsolute(model_path_z))
-        std.Io.Dir.accessAbsolute(io, model_path_z, .{})
-    else
-        std.Io.Dir.cwd().access(io, model_path_z, .{});
-    model_access catch |err| {
-        std.log.err("Model file not found: {s} - {}", .{ model_path_z, err });
+    if (std.c.access(model_path_z.ptr, std.c.F_OK) != 0) {
+        std.log.err("Model file not found: {s}", .{model_path_z});
         return error.ModelNotFound;
-    };
+    }
 
     const ctx = bridge.whispy_whisper_init(model_path_z.ptr, config.use_gpu orelse shouldUseGpu());
     if (ctx == null) {
@@ -194,8 +189,194 @@ pub fn transcribeDetailed(
     samples: []const f32,
     options: DecodeOptions,
 ) !Recognition {
-    const ctx = try self.runWhisper(samples, options);
+    return self.transcribeDetailedWithOverrides(samples, options, self.initial_prompt, self.cancel_flag);
+}
+
+/// Variant allowing callers (such as `libwhisper`) to pass per-handle prompt
+/// and cancellation pointers without mutating shared adapter fields.
+pub fn transcribeDetailedWithOverrides(
+    self: *const WhisperCppAdapter,
+    samples: []const f32,
+    options: DecodeOptions,
+    initial_prompt: ?[:0]const u8,
+    cancel_flag: ?*const bool,
+) !Recognition {
+    const ctx = try self.runWhisperWithOverrides(samples, options, initial_prompt, cancel_flag);
     return collect(self.allocator, ctx, options.timestamps);
+}
+
+/// Independent per-stream decoder state (`whisper_state*`) sharing an immutable
+/// `whisper_context*` (1x model weight RAM across N concurrent streams).
+///
+/// The parent `WhisperCppAdapter` must outlive every `SharedSession` created
+/// from it, and must not have its configuration mutated while sessions run.
+/// Distinct `SharedSession` instances may transcribe concurrently on different
+/// threads; a single `SharedSession` is not re-entrant (except `cancel_flag`).
+/// Each `SharedSession` owns its own independent `initial_prompt` (clearing it
+/// via `setInitialPrompt(null)` disables prompting rather than reading the
+/// parent's prompt, eliminating cross-handle data races).
+pub const SharedSession = struct {
+    allocator: std.mem.Allocator,
+    parent: *const WhisperCppAdapter,
+    state: *bridge.State,
+    n_threads: u32,
+    initial_prompt: ?[:0]u8 = null,
+    cancel_flag: ?*const bool = null,
+
+    pub fn deinit(self: *SharedSession) void {
+        bridge.whispy_whisper_state_free(self.state);
+        if (self.initial_prompt) |p| self.allocator.free(p);
+    }
+
+    pub fn setInitialPrompt(self: *SharedSession, prompt: ?[]const u8) !void {
+        if (self.initial_prompt) |old| {
+            self.allocator.free(old);
+            self.initial_prompt = null;
+        }
+        const new_prompt = prompt orelse return;
+        if (new_prompt.len == 0) return;
+        self.initial_prompt = try self.allocator.dupeZ(u8, new_prompt);
+    }
+
+    pub fn transcribeDetailed(
+        self: *SharedSession,
+        samples: []const f32,
+        options: DecodeOptions,
+    ) !Recognition {
+        const ctx = self.parent.ctx orelse return error.NoContext;
+        if (samples.len == 0) return error.NoAudioData;
+
+        var lang_buf: [8:0]u8 = [_:0]u8{0} ** 8;
+        const lang_len = @min(options.language.len, lang_buf.len - 1);
+        @memcpy(lang_buf[0..lang_len], options.language[0..lang_len]);
+
+        const result = bridge.whispy_whisper_transcribe_with_state(
+            ctx,
+            self.state,
+            samples.ptr,
+            @intCast(samples.len),
+            lang_buf[0..].ptr,
+            @intCast(self.n_threads),
+            options.live,
+            options.timestamps,
+            self.parent.vad_enabled,
+            if (self.parent.vad_model_path) |vad_path| vad_path.ptr else null,
+            self.parent.vad_threshold,
+            self.parent.vad_min_speech_ms,
+            self.parent.vad_min_silence_ms,
+            self.parent.vad_speech_pad_ms,
+            if (self.initial_prompt) |p| p.ptr else null,
+            self.cancel_flag,
+        );
+        if (result != 0) {
+            std.log.err("whisper_full_with_state failed: {}", .{result});
+            return error.TranscriptionFailed;
+        }
+        return collectFromState(self.allocator, ctx, self.state, options.timestamps);
+    }
+
+    pub fn transcribe(self: *SharedSession, samples: []const f32) ![]u8 {
+        var rec = try self.transcribeDetailed(samples, .{ .language = self.parent.language });
+        defer rec.deinit();
+        return try self.allocator.dupe(u8, rec.text);
+    }
+};
+
+/// Allocate an independent `whisper_state*` bound to this adapter's immutable
+/// model weights (`whisper_context*`). Copies `self.initial_prompt` (if set)
+/// into the session's own allocation so subsequent prompt changes are strictly
+/// per-session. Safe to call concurrently from multiple threads once `init()`
+/// has returned and `self` is no longer mutated.
+pub fn createSharedSession(
+    self: *const WhisperCppAdapter,
+    gpa: std.mem.Allocator,
+    n_threads_override: ?u32,
+) !SharedSession {
+    return self.createSharedSessionWithPrompt(
+        gpa,
+        n_threads_override,
+        if (self.initial_prompt) |p| std.mem.sliceTo(p, 0) else null,
+    );
+}
+
+pub fn createSharedSessionWithPrompt(
+    self: *const WhisperCppAdapter,
+    gpa: std.mem.Allocator,
+    n_threads_override: ?u32,
+    initial_prompt: ?[]const u8,
+) !SharedSession {
+    const ctx = self.ctx orelse return error.NoContext;
+    const owned_prompt: ?[:0]u8 = if (initial_prompt) |p|
+        if (p.len > 0) try gpa.dupeZ(u8, p) else null
+    else
+        null;
+    errdefer if (owned_prompt) |p| gpa.free(p);
+
+    const state = bridge.whispy_whisper_state_init(ctx) orelse return error.OutOfMemory;
+    return .{
+        .allocator = gpa,
+        .parent = self,
+        .state = state,
+        .n_threads = n_threads_override orelse self.n_threads,
+        .initial_prompt = owned_prompt,
+    };
+}
+
+fn collectFromState(
+    gpa: std.mem.Allocator,
+    ctx: *bridge.Context,
+    state: *bridge.State,
+    timestamps: bool,
+) !Recognition {
+    const raw_segment_count = bridge.whispy_whisper_state_segment_count(state);
+    const segment_count: usize = if (raw_segment_count > 0) @intCast(raw_segment_count) else 0;
+    const special_floor = bridge.whispy_whisper_special_token_floor(ctx);
+
+    var builder: Recognition.Builder = .init(gpa);
+    defer builder.deinit();
+    try builder.reserveSegments(segment_count);
+
+    for (0..segment_count) |index| {
+        const segment_index: i32 = @intCast(index);
+
+        if (bridge.whispy_whisper_state_segment_text(state, segment_index)) |text_ptr| {
+            try builder.appendText(std.mem.span(text_ptr));
+        }
+
+        const raw_token_count = bridge.whispy_whisper_state_segment_token_count(state, segment_index);
+        const token_count: usize = if (raw_token_count > 0) @intCast(raw_token_count) else 0;
+        for (0..token_count) |token_index| {
+            var token: bridge.TokenData = undefined;
+            bridge.whispy_whisper_state_segment_token(state, segment_index, @intCast(token_index), &token);
+            if (token.identifier >= special_floor) continue;
+            builder.addToken(token.probability, token.log_probability);
+        }
+
+        try builder.finishSegment(.{
+            .start_ms = if (timestamps)
+                Recognition.centisecondsToMilliseconds(
+                    bridge.whispy_whisper_state_segment_start_cs(state, segment_index),
+                )
+            else
+                null,
+            .end_ms = if (timestamps)
+                Recognition.centisecondsToMilliseconds(
+                    bridge.whispy_whisper_state_segment_end_cs(state, segment_index),
+                )
+            else
+                null,
+            .no_speech_probability = Recognition.validProbability(
+                bridge.whispy_whisper_state_segment_no_speech_probability(state, segment_index),
+            ),
+        });
+    }
+
+    const language = if (bridge.whispy_whisper_state_detected_language(state)) |ptr|
+        std.mem.span(ptr)
+    else
+        "";
+
+    return builder.toOwned(language);
 }
 
 /// Walk a finished whisper context into an owned, context-independent result.
@@ -261,9 +442,19 @@ fn collect(gpa: std.mem.Allocator, ctx: *bridge.Context, timestamps: bool) !Reco
 /// Marshal the adapter's configuration and run `whisper_full`. Shared by the
 /// text-only and detailed paths so the parameter translation exists once.
 fn runWhisper(
-    self: *WhisperCppAdapter,
+    self: *const WhisperCppAdapter,
     samples: []const f32,
     options: DecodeOptions,
+) !*bridge.Context {
+    return self.runWhisperWithOverrides(samples, options, self.initial_prompt, self.cancel_flag);
+}
+
+fn runWhisperWithOverrides(
+    self: *const WhisperCppAdapter,
+    samples: []const f32,
+    options: DecodeOptions,
+    initial_prompt: ?[:0]const u8,
+    cancel_flag: ?*const bool,
 ) !*bridge.Context {
     const ctx = self.ctx orelse return error.NoContext;
 
@@ -300,8 +491,8 @@ fn runWhisper(
         self.vad_min_speech_ms,
         self.vad_min_silence_ms,
         self.vad_speech_pad_ms,
-        if (self.initial_prompt) |p| p.ptr else null,
-        self.cancel_flag,
+        if (initial_prompt) |p| p.ptr else null,
+        cancel_flag,
     );
     if (result != 0) {
         std.log.err("whisper_full failed: {}", .{result});

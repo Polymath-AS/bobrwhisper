@@ -1,7 +1,15 @@
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 
+#ifndef _WIN32
+#include <pthread.h>
+#endif
+
 #include "whisper.h"
+
+_Static_assert(sizeof(_Atomic bool) == sizeof(bool),
+               "Zig bool abort flag must match C11 _Atomic bool size");
 
 // Per-token evidence, written through an out-pointer rather than returned by
 // value: a 12-byte POD lands in registers under the C ABI, and getting that
@@ -18,13 +26,48 @@ static void whispy_whisper_null_log_callback(enum ggml_log_level level, const ch
     (void) user_data;
 }
 
-void whispy_whisper_disable_logging(void) {
+static void whispy_whisper_disable_logging_once_impl(void) {
     whisper_log_set(whispy_whisper_null_log_callback, NULL);
+}
+
+#ifndef _WIN32
+static pthread_once_t whispy_whisper_log_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t whispy_whisper_log_mutex = PTHREAD_MUTEX_INITIALIZER;
+#else
+static atomic_flag whispy_whisper_log_once = ATOMIC_FLAG_INIT;
+static atomic_flag whispy_whisper_log_mutex = ATOMIC_FLAG_INIT;
+#endif
+
+void whispy_whisper_log_lock(void) {
+#ifndef _WIN32
+    pthread_mutex_lock(&whispy_whisper_log_mutex);
+#else
+    while (atomic_flag_test_and_set_explicit(&whispy_whisper_log_mutex, memory_order_acquire)) {}
+#endif
+}
+
+void whispy_whisper_log_unlock(void) {
+#ifndef _WIN32
+    pthread_mutex_unlock(&whispy_whisper_log_mutex);
+#else
+    atomic_flag_clear_explicit(&whispy_whisper_log_mutex, memory_order_release);
+#endif
+}
+
+void whispy_whisper_disable_logging(void) {
+#ifndef _WIN32
+    pthread_once(&whispy_whisper_log_once, whispy_whisper_disable_logging_once_impl);
+#else
+    if (!atomic_flag_test_and_set_explicit(&whispy_whisper_log_once, memory_order_acq_rel)) {
+        whispy_whisper_disable_logging_once_impl();
+    }
+#endif
 }
 
 struct whisper_context * whispy_whisper_init(const char * model_path, bool use_gpu) {
     struct whisper_context_params params = whisper_context_default_params();
     params.use_gpu = use_gpu;
+    params.flash_attn = true;
     return whisper_init_from_file_with_params(model_path, params);
 }
 
@@ -32,17 +75,23 @@ void whispy_whisper_free(struct whisper_context * ctx) {
     whisper_free(ctx);
 }
 
-// Polled by ggml between compute steps. The flag is written by another thread,
-// hence volatile: the value must be re-read on every call.
-static bool whispy_whisper_abort_callback(void * user_data) {
-    const volatile bool * abort_flag = (const volatile bool *) user_data;
-    return abort_flag != NULL && *abort_flag;
+struct whisper_state * whispy_whisper_state_init(struct whisper_context * ctx) {
+    return whisper_init_state(ctx);
 }
 
-int whispy_whisper_transcribe(
-    struct whisper_context * ctx,
-    const float * samples,
-    int32_t sample_count,
+void whispy_whisper_state_free(struct whisper_state * state) {
+    whisper_free_state(state);
+}
+
+// Polled by ggml between compute steps. The flag is written by another thread
+// with release semantics (`std.atomic.Value(bool).store(..., .release)`), so
+// acquire-load via C11 _Atomic bool avoids data-race UB.
+static bool whispy_whisper_abort_callback(void * user_data) {
+    const _Atomic bool * abort_flag = (const _Atomic bool *) user_data;
+    return abort_flag != NULL && atomic_load_explicit(abort_flag, memory_order_acquire);
+}
+
+static struct whisper_full_params whispy_whisper_make_params(
     const char * language,
     int32_t n_threads,
     bool live,
@@ -71,6 +120,9 @@ int whispy_whisper_transcribe(
     if (live) {
         params.single_segment = true;
         params.no_context = true;
+        params.greedy.best_of = 1;
+        params.temperature_inc = 0.0f;
+        params.max_tokens = 128;
     }
 
     params.vad = vad_enabled;
@@ -93,13 +145,82 @@ int whispy_whisper_transcribe(
     }
 
     // Optional cooperative cancellation. The pointer must outlive this call,
-    // which it does: callers keep the flag alongside the context.
+    // which it does: callers keep the flag alongside the context or session.
     if (abort_flag != NULL) {
         params.abort_callback = whispy_whisper_abort_callback;
         params.abort_callback_user_data = (void *) (uintptr_t) abort_flag;
     }
 
+    return params;
+}
+
+int whispy_whisper_transcribe(
+    struct whisper_context * ctx,
+    const float * samples,
+    int32_t sample_count,
+    const char * language,
+    int32_t n_threads,
+    bool live,
+    bool timestamps,
+    bool vad_enabled,
+    const char * vad_model_path,
+    float vad_threshold,
+    int32_t vad_min_speech_ms,
+    int32_t vad_min_silence_ms,
+    int32_t vad_speech_pad_ms,
+    const char * initial_prompt,
+    const bool * abort_flag
+) {
+    struct whisper_full_params params = whispy_whisper_make_params(
+        language,
+        n_threads,
+        live,
+        timestamps,
+        vad_enabled,
+        vad_model_path,
+        vad_threshold,
+        vad_min_speech_ms,
+        vad_min_silence_ms,
+        vad_speech_pad_ms,
+        initial_prompt,
+        abort_flag
+    );
     return whisper_full(ctx, params, samples, sample_count);
+}
+
+int whispy_whisper_transcribe_with_state(
+    struct whisper_context * ctx,
+    struct whisper_state * state,
+    const float * samples,
+    int32_t sample_count,
+    const char * language,
+    int32_t n_threads,
+    bool live,
+    bool timestamps,
+    bool vad_enabled,
+    const char * vad_model_path,
+    float vad_threshold,
+    int32_t vad_min_speech_ms,
+    int32_t vad_min_silence_ms,
+    int32_t vad_speech_pad_ms,
+    const char * initial_prompt,
+    const bool * abort_flag
+) {
+    struct whisper_full_params params = whispy_whisper_make_params(
+        language,
+        n_threads,
+        live,
+        timestamps,
+        vad_enabled,
+        vad_model_path,
+        vad_threshold,
+        vad_min_speech_ms,
+        vad_min_silence_ms,
+        vad_speech_pad_ms,
+        initial_prompt,
+        abort_flag
+    );
+    return whisper_full_with_state(ctx, state, params, samples, sample_count);
 }
 
 int32_t whispy_whisper_segment_count(struct whisper_context * ctx) {
@@ -110,9 +231,6 @@ const char * whispy_whisper_segment_text(struct whisper_context * ctx, int32_t s
     return whisper_full_get_segment_text(ctx, segment_index);
 }
 
-// Segment bounds, in whisper.cpp's native centiseconds. Meaningful only when
-// the transcribe call above ran with timestamps enabled; otherwise they degrade
-// to the boundaries of the 30-second decode window.
 int64_t whispy_whisper_segment_start_cs(struct whisper_context * ctx, int32_t segment_index) {
     return whisper_full_get_segment_t0(ctx, segment_index);
 }
@@ -121,9 +239,6 @@ int64_t whispy_whisper_segment_end_cs(struct whisper_context * ctx, int32_t segm
     return whisper_full_get_segment_t1(ctx, segment_index);
 }
 
-// The probability the decoder assigned to "this segment is not speech". Filled
-// for every decoded segment regardless of params.no_timestamps, which is what
-// makes it usable as silence evidence on the cheap path.
 float whispy_whisper_segment_no_speech_probability(struct whisper_context * ctx, int32_t segment_index) {
     return whisper_full_get_segment_no_speech_prob(ctx, segment_index);
 }
@@ -144,18 +259,56 @@ void whispy_whisper_segment_token(
     out->log_probability = data.plog;
 }
 
-// Vocabulary ids at or above this one are special: EOT, SOT, language and
-// timestamp markers. whisper.cpp strips them from segment text but not from
-// token data, so probability aggregates have to skip them or they average in
-// the decoder's own bookkeeping.
+int32_t whispy_whisper_state_segment_count(struct whisper_state * state) {
+    return whisper_full_n_segments_from_state(state);
+}
+
+const char * whispy_whisper_state_segment_text(struct whisper_state * state, int32_t segment_index) {
+    return whisper_full_get_segment_text_from_state(state, segment_index);
+}
+
+int64_t whispy_whisper_state_segment_start_cs(struct whisper_state * state, int32_t segment_index) {
+    return whisper_full_get_segment_t0_from_state(state, segment_index);
+}
+
+int64_t whispy_whisper_state_segment_end_cs(struct whisper_state * state, int32_t segment_index) {
+    return whisper_full_get_segment_t1_from_state(state, segment_index);
+}
+
+float whispy_whisper_state_segment_no_speech_probability(struct whisper_state * state, int32_t segment_index) {
+    return whisper_full_get_segment_no_speech_prob_from_state(state, segment_index);
+}
+
+int32_t whispy_whisper_state_segment_token_count(struct whisper_state * state, int32_t segment_index) {
+    return whisper_full_n_tokens_from_state(state, segment_index);
+}
+
+void whispy_whisper_state_segment_token(
+    struct whisper_state * state,
+    int32_t segment_index,
+    int32_t token_index,
+    whispy_token_s * out
+) {
+    const struct whisper_token_data data = whisper_full_get_token_data_from_state(state, segment_index, token_index);
+    out->identifier = data.id;
+    out->probability = data.p;
+    out->log_probability = data.plog;
+}
+
 int32_t whispy_whisper_special_token_floor(struct whisper_context * ctx) {
     return whisper_token_eot(ctx);
 }
 
-// Static string owned by whisper.cpp, valid for the process lifetime. NULL when
-// no language was resolved.
 const char * whispy_whisper_detected_language(struct whisper_context * ctx) {
     const int lang_id = whisper_full_lang_id(ctx);
+    if (lang_id < 0) {
+        return NULL;
+    }
+    return whisper_lang_str(lang_id);
+}
+
+const char * whispy_whisper_state_detected_language(struct whisper_state * state) {
+    const int lang_id = whisper_full_lang_id_from_state(state);
     if (lang_id < 0) {
         return NULL;
     }

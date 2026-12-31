@@ -39,6 +39,7 @@ pub const ModelRuntime = enum(c_int) {
     coreml = 1,
     onnx = 2,
     server = 3,
+    tinyasr = 4,
 
     pub fn fromAsrRuntime(runtime: asr.ModelRuntime) ModelRuntime {
         return switch (runtime) {
@@ -46,6 +47,7 @@ pub const ModelRuntime = enum(c_int) {
             .coreml => .coreml,
             .onnx => .onnx,
             .server => .server,
+            .tinyasr => .tinyasr,
         };
     }
 };

@@ -183,6 +183,10 @@ static void test_null_tolerance(void) {
     libwhisper_destroy(NULL);
     libwhisper_cancel(NULL);
     libwhisper_result_free(NULL);
+    libwhisper_t *shared = (libwhisper_t *) 0x1;
+    CHECK(libwhisper_create_shared(NULL, &shared) == LIBWHISPER_ERROR_INVALID_ARGUMENT,
+          "NULL source was accepted by create_shared");
+    CHECK(shared == NULL, "out_transcriber must be cleared by create_shared on failure");
     CHECK(libwhisper_set_initial_prompt(NULL, "x") == LIBWHISPER_ERROR_INVALID_ARGUMENT,
           "NULL transcriber was accepted by set_initial_prompt");
 }

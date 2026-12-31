@@ -19,9 +19,9 @@ static_output: std.Build.LazyPath,
 pkg_config: std.Build.LazyPath,
 
 pub fn init(b: *std.Build, deps: *const SharedDeps) !LibWhisper {
-    // One asr module feeds both linkages, so the whisper bridge and the ASR
-    // package are compiled once rather than once per library.
-    const asr_module = AsrBuild.createModule(b, deps, deps.target, deps.optimize);
+    // One whisper-only asr module feeds both linkages so standalone libwhisper
+    // stays Rust-free and compiles cleanly in offline Nix sandboxes.
+    const asr_module = AsrBuild.createWhisperOnlyModule(b, deps, deps.target, deps.optimize);
 
     const shared = try createLibrary(b, deps, asr_module, lib_name, .dynamic);
     if (deps.target.result.ofmt == .elf) {

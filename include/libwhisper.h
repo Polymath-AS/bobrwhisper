@@ -19,8 +19,9 @@ extern "C" {
  *
  * Threading: a single transcriber is not safe for concurrent use, except for
  * libwhisper_cancel, which may be called from any thread. Separate
- * transcribers may be used concurrently from different threads;
- * libwhisper_create serializes internally.
+ * transcribers — including shared-weight handles created with
+ * libwhisper_create_shared — may be created and used concurrently from
+ * different threads without lock contention.
  */
 
 #define LIBWHISPER_VERSION_MAJOR 0
@@ -218,6 +219,17 @@ void libwhisper_transcribe_options_init(libwhisper_transcribe_options_s *options
  */
 libwhisper_error_e libwhisper_create(
     const libwhisper_config_s *config,
+    libwhisper_t **out_transcriber
+);
+
+/**
+ * Create a lightweight transcriber sharing `source`'s immutable model weights
+ * (1x model RAM) with its own independent decoder state for concurrent
+ * transcription. Both handles are reference-counted and may be destroyed in any
+ * order with libwhisper_destroy.
+ */
+libwhisper_error_e libwhisper_create_shared(
+    const libwhisper_t *source,
     libwhisper_t **out_transcriber
 );
 

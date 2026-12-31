@@ -38,7 +38,7 @@ pub fn init(b: *std.Build, deps: *const SharedDeps) !WhispyLib {
         .root_module = root_module,
         .linkage = .static,
     });
-    AsrBuild.addWhisperBridge(b, lib, deps, deps.optimize);
+    AsrBuild.addAllBridges(b, lib, deps, deps.optimize);
 
     try deps.link(b, lib);
 
@@ -71,22 +71,32 @@ pub fn initStatic(b: *std.Build, deps: *const SharedDeps) !WhispyLib {
         .root_module = root_module,
         .linkage = .static,
     });
-    AsrBuild.addWhisperBridge(b, lib, deps, deps.optimize);
+    AsrBuild.addAllBridges(b, lib, deps, deps.optimize);
 
     try deps.link(b, lib);
     lib.bundle_compiler_rt = true;
 
     // The LazyPaths below already establish the dependency on each producing
     // step, so no explicit dependOn is needed.
+    var archive_sources: [5]std.Build.LazyPath = undefined;
+    var source_count: usize = 0;
+    archive_sources[source_count] = lib.getEmittedBin();
+    source_count += 1;
+    archive_sources[source_count] = deps.whisper.lib.getEmittedBin();
+    source_count += 1;
+    archive_sources[source_count] = deps.llama.lib.getEmittedBin();
+    source_count += 1;
+    archive_sources[source_count] = deps.llama.ggml.getEmittedBin();
+    source_count += 1;
+    if (deps.tinyasr) |ta| {
+        archive_sources[source_count] = ta.lib;
+        source_count += 1;
+    }
+
     const combined = CombineArchivesStep.create(b, .{
         .name = "whispy",
         .ofmt = deps.target.result.ofmt,
-        .sources = &.{
-            lib.getEmittedBin(),
-            deps.whisper.lib.getEmittedBin(),
-            deps.llama.lib.getEmittedBin(),
-            deps.llama.ggml.getEmittedBin(),
-        },
+        .sources = archive_sources[0..source_count],
     });
 
     return .{

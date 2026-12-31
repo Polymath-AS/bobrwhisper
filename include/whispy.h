@@ -23,6 +23,7 @@ typedef enum {
     WHISPY_MODEL_RUNTIME_COREML = 1,
     WHISPY_MODEL_RUNTIME_ONNX = 2,
     WHISPY_MODEL_RUNTIME_SERVER = 3,
+    WHISPY_MODEL_RUNTIME_TINYASR = 4,
 } whispy_model_runtime_e;
 
 typedef uint64_t whispy_model_capabilities_t;

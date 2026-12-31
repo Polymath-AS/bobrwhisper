@@ -1,0 +1,4 @@
+Upstream: https://github.com/dkaraush/tinyasr
+Commit:   c2e03f2 (main)
+License:  Apache-2.0
+Contents: Source-only Rust crate (Cargo.toml, LICENSE, include/, src/); model weights excluded (~804 KiB).
