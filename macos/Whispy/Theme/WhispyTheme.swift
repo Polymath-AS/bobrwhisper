@@ -12,9 +12,9 @@ enum WhispyPalette {
     static let inkMuted = dynamic(light: 0x5B5B56, dark: 0xA8A8A1)
     static let accent = dynamic(light: 0xC43F17, dark: 0xFF7043)
     static let onAccent = dynamic(light: 0xFFFFFF, dark: 0x0B0B0A)
-    static let danger = dynamic(light: 0xB3261E, dark: 0xFF8A80)
-    static let ready = Color(hex: 0x8FB39A)
-    static let caution = Color(hex: 0xF2A93B)
+    static let danger = dynamic(light: 0xB3261E, dark: 0xFF5C5C)
+    static let ready = dynamic(light: 0x15803D, dark: 0x4ADE80)
+    static let caution = dynamic(light: 0xB45309, dark: 0xFBBF24)
 
     // Fixed dark-instrument surfaces (Capsule & AppIcon)
     static let capsuleBlack = Color(hex: 0x0B0B0A)

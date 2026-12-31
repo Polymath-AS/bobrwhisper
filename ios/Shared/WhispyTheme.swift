@@ -75,14 +75,27 @@ public enum WhispyTheme {
     public static let danger = Color(
         UIColor { trait in
             trait.userInterfaceStyle == .dark
-                ? UIColor(hex: 0xFF8A80)
+                ? UIColor(hex: 0xFF5C5C)
                 : UIColor(hex: 0xB3261E)
         }
     )
 
-    /// Quiet hardware LED tones for status indicators.
-    public static let ready = Color(red: 0x8F / 255.0, green: 0xB3 / 255.0, blue: 0x9A / 255.0)
-    public static let caution = Color(red: 0xF2 / 255.0, green: 0xA9 / 255.0, blue: 0x3B / 255.0)
+    /// High-contrast adaptive status tones.
+    public static let ready = Color(
+        UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(hex: 0x4ADE80)
+                : UIColor(hex: 0x15803D)
+        }
+    )
+
+    public static let caution = Color(
+        UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(hex: 0xFBBF24)
+                : UIColor(hex: 0xB45309)
+        }
+    )
 
     // MARK: - Fixed Dark-Ground Tokens (Live Activity, Dynamic Island, Icon)
 
