@@ -127,6 +127,17 @@ const hal = if (builtin.os.tag == .macos) struct {
     pub const kAudioObjectSystemObject: AudioObjectID = 1;
     pub const kAudioObjectPropertyElementMain: UInt32 = 0;
 
+    pub extern "c" fn AudioObjectHasProperty(
+        inObjectID: AudioObjectID,
+        inAddress: *const AudioObjectPropertyAddress,
+    ) u8;
+
+    pub extern "c" fn AudioObjectIsPropertySettable(
+        inObjectID: AudioObjectID,
+        inAddress: *const AudioObjectPropertyAddress,
+        outIsSettable: *u8,
+    ) OSStatus;
+
     pub extern "c" fn AudioObjectGetPropertyData(
         inObjectID: AudioObjectID,
         inAddress: *const AudioObjectPropertyAddress,
@@ -134,6 +145,15 @@ const hal = if (builtin.os.tag == .macos) struct {
         inQualifierData: ?*const anyopaque,
         ioDataSize: *UInt32,
         outData: *anyopaque,
+    ) OSStatus;
+
+    pub extern "c" fn AudioObjectSetPropertyData(
+        inObjectID: AudioObjectID,
+        inAddress: *const AudioObjectPropertyAddress,
+        inQualifierDataSize: UInt32,
+        inQualifierData: ?*const anyopaque,
+        inDataSize: UInt32,
+        inData: *const anyopaque,
     ) OSStatus;
 
     pub extern "c" fn AudioObjectGetPropertyDataSize(
@@ -151,6 +171,20 @@ const hal = if (builtin.os.tag == .macos) struct {
         encoding: u32,
     ) u8;
 } else struct {};
+
+pub const MuteGuardStatus = enum {
+    unsupported,
+    not_muted,
+    unmuted,
+    muted_readonly,
+    unmute_failed,
+};
+
+const MutePropertyAddress = extern struct {
+    mSelector: u32,
+    mScope: u32,
+    mElement: u32,
+};
 
 inline fn fourCC(comptime s: *const [4]u8) u32 {
     return (@as(u32, s[0]) << 24) | (@as(u32, s[1]) << 16) | (@as(u32, s[2]) << 8) | @as(u32, s[3]);
@@ -181,6 +215,8 @@ const CoreAudio = struct {
     consecutive_zero_samples: std.atomic.Value(usize) = .init(0),
     /// RMS of the most recent buffer, for a level meter.
     level: std.atomic.Value(u32) = .init(0),
+    /// Outcome of the macOS muted-mic guard on the most recent `start`.
+    last_mute_guard_status: std.atomic.Value(u8) = .init(@intFromEnum(MuteGuardStatus.unsupported)),
 };
 
 pub fn open(
@@ -299,6 +335,15 @@ fn start(ptr: *anyopaque) capture.Error!void {
         if (c.AudioQueueEnqueueBuffer(queue, buffer, 0, null) != c.noErr) {
             return capture.Error.OpenFailed;
         }
+    }
+
+    // Best-effort macOS HAL guard: if the active input device is muted and
+    // writable, unmute it before starting AudioQueue so we never silently
+    // capture flat zeros.
+    if (comptime builtin.os.tag == .macos) {
+        const target_uid = if (self.fell_back_to_default.load(.acquire)) null else self.device_uid;
+        const guard_status = ensureActiveInputUnmuted(self.allocator, target_uid);
+        self.last_mute_guard_status.store(@intFromEnum(guard_status), .release);
     }
 
     // A failure here is usually a denied microphone permission.
@@ -542,6 +587,174 @@ fn transportKind(device_id: hal.AudioObjectID) capture.DeviceKind {
     };
 }
 
+fn resolveInputDeviceId(allocator: std.mem.Allocator, device_uid: ?[]const u8) ?hal.AudioObjectID {
+    if (comptime builtin.os.tag != .macos) return null;
+    if (device_uid) |target_uid| {
+        if (target_uid.len > 0) {
+            if (findInputDeviceByUid(allocator, target_uid)) |found| return found;
+        }
+    }
+    return defaultInputDeviceId() catch null;
+}
+
+fn findInputDeviceByUid(allocator: std.mem.Allocator, target_uid: []const u8) ?hal.AudioObjectID {
+    if (comptime builtin.os.tag != .macos) return null;
+
+    const addr = hal.AudioObjectPropertyAddress{
+        .mSelector = comptime fourCC("dev#"),
+        .mScope = comptime fourCC("glob"),
+        .mElement = hal.kAudioObjectPropertyElementMain,
+    };
+    var size: hal.UInt32 = 0;
+    if (hal.AudioObjectGetPropertyDataSize(hal.kAudioObjectSystemObject, &addr, 0, null, &size) != 0) {
+        return null;
+    }
+    const count = size / @sizeOf(hal.AudioObjectID);
+    if (count == 0) return null;
+    const ids = allocator.alloc(hal.AudioObjectID, count) catch return null;
+    defer allocator.free(ids);
+    if (hal.AudioObjectGetPropertyData(hal.kAudioObjectSystemObject, &addr, 0, null, &size, ids.ptr) != 0) {
+        return null;
+    }
+    const actual = @min(ids.len, size / @sizeOf(hal.AudioObjectID));
+    for (ids[0..actual]) |device_id| {
+        if (!hasInputChannels(device_id)) continue;
+        const uid = deviceUid(allocator, device_id) catch continue;
+        defer allocator.free(uid);
+        if (std.mem.eql(u8, uid, target_uid)) return device_id;
+    }
+    return null;
+}
+
+const MacosHalMuteOps = if (builtin.os.tag == .macos) struct {
+    fn hasProperty(_: void, device_id: u32, addr: *const MutePropertyAddress) bool {
+        const hal_addr: hal.AudioObjectPropertyAddress = .{
+            .mSelector = addr.mSelector,
+            .mScope = addr.mScope,
+            .mElement = addr.mElement,
+        };
+        return hal.AudioObjectHasProperty(device_id, &hal_addr) != 0;
+    }
+
+    fn getPropertyU32(_: void, device_id: u32, addr: *const MutePropertyAddress) ?u32 {
+        const hal_addr: hal.AudioObjectPropertyAddress = .{
+            .mSelector = addr.mSelector,
+            .mScope = addr.mScope,
+            .mElement = addr.mElement,
+        };
+        var value: hal.UInt32 = 0;
+        var size: hal.UInt32 = @sizeOf(hal.UInt32);
+        const status = hal.AudioObjectGetPropertyData(
+            device_id,
+            &hal_addr,
+            0,
+            null,
+            &size,
+            @ptrCast(&value),
+        );
+        if (status != 0 or size < @sizeOf(hal.UInt32)) return null;
+        return value;
+    }
+
+    fn isPropertySettable(_: void, device_id: u32, addr: *const MutePropertyAddress) bool {
+        const hal_addr: hal.AudioObjectPropertyAddress = .{
+            .mSelector = addr.mSelector,
+            .mScope = addr.mScope,
+            .mElement = addr.mElement,
+        };
+        var settable: u8 = 0;
+        if (hal.AudioObjectIsPropertySettable(device_id, &hal_addr, &settable) != 0) return false;
+        return settable != 0;
+    }
+
+    fn setPropertyU32(_: void, device_id: u32, addr: *const MutePropertyAddress, value: u32) i32 {
+        const hal_addr: hal.AudioObjectPropertyAddress = .{
+            .mSelector = addr.mSelector,
+            .mScope = addr.mScope,
+            .mElement = addr.mElement,
+        };
+        var raw: hal.UInt32 = value;
+        return hal.AudioObjectSetPropertyData(
+            device_id,
+            &hal_addr,
+            0,
+            null,
+            @sizeOf(hal.UInt32),
+            @ptrCast(&raw),
+        );
+    }
+} else struct {};
+
+fn ensureActiveInputUnmuted(allocator: std.mem.Allocator, device_uid: ?[]const u8) MuteGuardStatus {
+    if (comptime builtin.os.tag != .macos) return .unsupported;
+    const device_id = resolveInputDeviceId(allocator, device_uid) orelse return .unsupported;
+    return ensureInputDeviceUnmutedWith(MacosHalMuteOps, {}, device_id);
+}
+
+/// Query `kAudioDevicePropertyMute` (`'mute'`) on `kAudioDevicePropertyScopeInput`
+/// (`'inpt'`) for the active input device (main element 0, plus channel 1 if
+/// exposed) and unmute when settable so capture never silently records zeros.
+fn ensureInputDeviceUnmutedWith(comptime Ops: type, ctx: anytype, device_id: u32) MuteGuardStatus {
+    const mute_selector = comptime fourCC("mute");
+    const input_scope = comptime fourCC("inpt");
+    // Check main/master element (0) and channel 1 (some USB mics expose mute
+    // only on per-channel elements rather than element 0).
+    const elements = [_]u32{ 0, 1 };
+
+    var saw_property = false;
+    var any_unmuted = false;
+    var any_readonly = false;
+    var any_failed = false;
+
+    for (elements) |element| {
+        const addr: MutePropertyAddress = .{
+            .mSelector = mute_selector,
+            .mScope = input_scope,
+            .mElement = element,
+        };
+        if (!Ops.hasProperty(ctx, device_id, &addr)) continue;
+        const muted = Ops.getPropertyU32(ctx, device_id, &addr) orelse continue;
+        saw_property = true;
+        if (muted == 0) continue;
+
+        if (!Ops.isPropertySettable(ctx, device_id, &addr)) {
+            any_readonly = true;
+            if (!builtin.is_test) {
+                std.log.warn(
+                    "CoreAudio input device {d} (element {d}) is muted and read-only; mic may record silence",
+                    .{ device_id, element },
+                );
+            }
+            continue;
+        }
+
+        const status = Ops.setPropertyU32(ctx, device_id, &addr, 0);
+        if (status == 0) {
+            any_unmuted = true;
+            if (!builtin.is_test) {
+                std.log.info(
+                    "CoreAudio input device {d} (element {d}) was muted; unmuted before capture",
+                    .{ device_id, element },
+                );
+            }
+        } else {
+            any_failed = true;
+            if (!builtin.is_test) {
+                std.log.warn(
+                    "CoreAudio failed to unmute input device {d} (element {d}, status {d})",
+                    .{ device_id, element, status },
+                );
+            }
+        }
+    }
+
+    if (any_failed) return .unmute_failed;
+    if (any_readonly) return .muted_readonly;
+    if (any_unmuted) return .unmuted;
+    if (saw_property) return .not_muted;
+    return .unsupported;
+}
+
 /// Trailing bit-exact-zero sample count, for stuck-microphone detection.
 pub fn consecutiveZeroSamples(backend_ptr: *anyopaque) usize {
     const self: *CoreAudio = @ptrCast(@alignCast(backend_ptr));
@@ -561,12 +774,108 @@ pub fn didFallbackToDefaultDevice(backend_ptr: *anyopaque) bool {
     return self.fell_back_to_default.load(.acquire);
 }
 
+/// Outcome of the muted-mic guard from the most recent `start`.
+pub fn lastMuteGuardStatus(backend_ptr: *anyopaque) MuteGuardStatus {
+    const self: *CoreAudio = @ptrCast(@alignCast(backend_ptr));
+    return @enumFromInt(self.last_mute_guard_status.load(.acquire));
+}
+
 test "lists at least one input device with valid metadata" {
     const devices = try listDevices(std.testing.allocator);
     defer capture.freeDevices(std.testing.allocator, devices);
     try std.testing.expect(devices.len >= 1);
     for (devices) |device| {
         try std.testing.expect(device.name.len > 0);
+    }
+}
+
+test "muted-mic guard queries kAudioDevicePropertyMute on input scope and unmutes when settable" {
+    try std.testing.expectEqual(@as(u32, 0x6d757465), comptime fourCC("mute"));
+    try std.testing.expectEqual(@as(u32, 0x696e7074), comptime fourCC("inpt"));
+
+    const MockChannel = struct {
+        present: bool = false,
+        muted: u32 = 0,
+        settable: bool = true,
+        set_status: i32 = 0,
+        set_calls: usize = 0,
+    };
+
+    const MockHal = struct {
+        channels: [2]MockChannel = .{ .{}, .{} },
+
+        fn hasProperty(self: *@This(), _: u32, addr: *const MutePropertyAddress) bool {
+            const mute_selector = comptime fourCC("mute");
+            const input_scope = comptime fourCC("inpt");
+            if (addr.mSelector != mute_selector or addr.mScope != input_scope) {
+                return false;
+            }
+            if (addr.mElement >= self.channels.len) return false;
+            return self.channels[addr.mElement].present;
+        }
+
+        fn getPropertyU32(self: *@This(), _: u32, addr: *const MutePropertyAddress) ?u32 {
+            if (!self.hasProperty(0, addr)) return null;
+            return self.channels[addr.mElement].muted;
+        }
+
+        fn isPropertySettable(self: *@This(), _: u32, addr: *const MutePropertyAddress) bool {
+            if (!self.hasProperty(0, addr)) return false;
+            return self.channels[addr.mElement].settable;
+        }
+
+        fn setPropertyU32(self: *@This(), _: u32, addr: *const MutePropertyAddress, value: u32) i32 {
+            if (!self.hasProperty(0, addr)) return -1;
+            self.channels[addr.mElement].set_calls += 1;
+            if (self.channels[addr.mElement].set_status == 0) {
+                self.channels[addr.mElement].muted = value;
+            }
+            return self.channels[addr.mElement].set_status;
+        }
+    };
+
+    // 1. Property unsupported on device -> .unsupported
+    {
+        var mock: MockHal = .{};
+        try std.testing.expectEqual(MuteGuardStatus.unsupported, ensureInputDeviceUnmutedWith(MockHal, &mock, 42));
+    }
+
+    // 2. Device present and already unmuted -> .not_muted, no writes
+    {
+        var mock: MockHal = .{ .channels = .{ .{ .present = true, .muted = 0 }, .{} } };
+        try std.testing.expectEqual(MuteGuardStatus.not_muted, ensureInputDeviceUnmutedWith(MockHal, &mock, 42));
+        try std.testing.expectEqual(@as(usize, 0), mock.channels[0].set_calls);
+    }
+
+    // 3. Device muted and settable on element 0 -> .unmuted, value cleared to 0
+    {
+        var mock: MockHal = .{ .channels = .{ .{ .present = true, .muted = 1, .settable = true }, .{} } };
+        try std.testing.expectEqual(MuteGuardStatus.unmuted, ensureInputDeviceUnmutedWith(MockHal, &mock, 42));
+        try std.testing.expectEqual(@as(usize, 1), mock.channels[0].set_calls);
+        try std.testing.expectEqual(@as(u32, 0), mock.channels[0].muted);
+    }
+
+    // 4. Device muted and read-only -> .muted_readonly, no writes attempted
+    {
+        var mock: MockHal = .{ .channels = .{ .{ .present = true, .muted = 1, .settable = false }, .{} } };
+        try std.testing.expectEqual(MuteGuardStatus.muted_readonly, ensureInputDeviceUnmutedWith(MockHal, &mock, 42));
+        try std.testing.expectEqual(@as(usize, 0), mock.channels[0].set_calls);
+        try std.testing.expectEqual(@as(u32, 1), mock.channels[0].muted);
+    }
+
+    // 5. Device muted and settable, but HAL set fails -> .unmute_failed
+    {
+        var mock: MockHal = .{ .channels = .{ .{ .present = true, .muted = 1, .settable = true, .set_status = -50 }, .{} } };
+        try std.testing.expectEqual(MuteGuardStatus.unmute_failed, ensureInputDeviceUnmutedWith(MockHal, &mock, 42));
+        try std.testing.expectEqual(@as(usize, 1), mock.channels[0].set_calls);
+    }
+
+    // 6. Element 0 absent, channel 1 muted and settable -> .unmuted on element 1
+    {
+        var mock: MockHal = .{ .channels = .{ .{}, .{ .present = true, .muted = 1, .settable = true } } };
+        try std.testing.expectEqual(MuteGuardStatus.unmuted, ensureInputDeviceUnmutedWith(MockHal, &mock, 42));
+        try std.testing.expectEqual(@as(usize, 1), mock.channels[1].set_calls);
+        try std.testing.expectEqual(@as(u32, 0), mock.channels[1].muted);
     }
 }
 

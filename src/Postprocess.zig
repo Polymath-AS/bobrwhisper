@@ -10,6 +10,10 @@ pub const DeterministicResult = struct {
     text: []u8,
     resolved_correction: bool,
 };
+pub const ReplacementRule = struct {
+    source: []const u8,
+    target: []const u8,
+};
 
 pub fn evaluateLlm(elapsed_ms: i128, revision_is_current: bool, output_is_valid: bool) LlmOutcome {
     if (elapsed_ms > llm_deadline_ms) return .timeout;
@@ -20,6 +24,226 @@ pub fn evaluateLlm(elapsed_ms: i128, revision_is_current: bool, output_is_valid:
 
 pub fn deterministic(allocator: std.mem.Allocator, input: []const u8, mode: Mode) ![]u8 {
     return (try deterministicDetailed(allocator, input, mode)).text;
+}
+
+pub fn deterministicWithReplacements(
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    mode: Mode,
+    rules: []const ReplacementRule,
+) ![]u8 {
+    return (try deterministicDetailedWithReplacements(allocator, input, mode, rules)).text;
+}
+
+pub fn deterministicDetailedWithReplacements(
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    mode: Mode,
+    rules: []const ReplacementRule,
+) !DeterministicResult {
+    const base = try deterministicDetailed(allocator, input, mode);
+    if (rules.len == 0) return base;
+    defer allocator.free(base.text);
+    const replaced = try applyReplacements(allocator, base.text, rules);
+    return .{
+        .text = replaced,
+        .resolved_correction = base.resolved_correction,
+    };
+}
+
+/// Apply deterministic post-ASR word replacements and voice snippets in a
+/// single non-overlapping pass:
+/// - Case-insensitive ASCII matching at whole-word / phrase boundaries.
+/// - Longest-match-first regardless of input rule ordering.
+/// - Multi-word spoken triggers tolerate repeated ASCII spaces/tabs.
+/// - Preserves inline backtick spans, URLs, file/code paths, emails, CLI flags,
+///   and dotted sub-identifiers verbatim.
+/// - Emits `rule.target` verbatim (exact casing and formatting).
+pub fn applyReplacements(
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    rules: []const ReplacementRule,
+) ![]u8 {
+    if (input.len == 0 or rules.len == 0) return allocator.dupe(u8, input);
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, input.len);
+
+    var pos: usize = 0;
+    while (pos < input.len) {
+        if (input[pos] == '`') {
+            if (findInlineBacktickEnd(input, pos)) |close_pos| {
+                try out.appendSlice(allocator, input[pos .. close_pos + 1]);
+                pos = close_pos + 1;
+                continue;
+            }
+        }
+
+        if ((pos == 0 or isAsciiSpace(input[pos - 1])) and !isAsciiSpace(input[pos])) {
+            var tok_end = pos;
+            while (tok_end < input.len and !isAsciiSpace(input[tok_end])) : (tok_end += 1) {}
+            if (isSkippedCodeOrUrlToken(input[pos..tok_end])) {
+                try out.appendSlice(allocator, input[pos..tok_end]);
+                pos = tok_end;
+                continue;
+            }
+        }
+
+        if (isReplacementLeftBoundary(input, pos)) {
+            var best_rule: ?ReplacementRule = null;
+            var best_end: usize = pos;
+            var best_source_len: usize = 0;
+
+            const first_lower = std.ascii.toLower(input[pos]);
+            for (rules) |rule| {
+                if (rule.source.len == 0) continue;
+                if (std.ascii.toLower(rule.source[0]) != first_lower) continue;
+                if (matchReplacementAt(input, pos, rule.source)) |end_pos| {
+                    const span = end_pos - pos;
+                    const best_span = best_end - pos;
+                    if (best_rule == null or
+                        span > best_span or
+                        (span == best_span and rule.source.len > best_source_len))
+                    {
+                        best_rule = rule;
+                        best_end = end_pos;
+                        best_source_len = rule.source.len;
+                    }
+                }
+            }
+
+            if (best_rule) |matched| {
+                try out.appendSlice(allocator, matched.target);
+                pos = best_end;
+                continue;
+            }
+        }
+
+        try out.append(allocator, input[pos]);
+        pos += 1;
+    }
+
+    return out.toOwnedSlice(allocator);
+}
+
+fn isAsciiSpace(ch: u8) bool {
+    return ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n';
+}
+
+fn isWordChar(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '_' or ch >= 0x80;
+}
+
+fn findInlineBacktickEnd(text: []const u8, open_pos: usize) ?usize {
+    var i = open_pos + 1;
+    while (i < text.len and text[i] != '\n') : (i += 1) {
+        if (text[i] == '`') {
+            return if (i > open_pos + 1) i else null;
+        }
+    }
+    return null;
+}
+
+fn isUrlLike(token: []const u8) bool {
+    return std.mem.indexOf(u8, token, "://") != null or
+        startsWithIgnoreCase(token, "www.") or
+        startsWithIgnoreCase(token, "mailto:");
+}
+
+fn isEmailLike(token: []const u8) bool {
+    const at = std.mem.indexOfScalar(u8, token, '@') orelse return false;
+    if (at == 0 or at + 1 >= token.len) return false;
+    if (!isWordChar(token[at - 1])) return false;
+    const domain = token[at + 1 ..];
+    const dot = std.mem.indexOfScalar(u8, domain, '.') orelse return false;
+    return dot > 0 and dot + 1 < domain.len and isWordChar(domain[0]) and isWordChar(domain[dot + 1]);
+}
+
+fn isPathLike(token: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, token, '\\') != null) return true;
+    const slash = std.mem.indexOfScalar(u8, token, '/') orelse return false;
+    if (slash == 0 and token.len > 1 and (isWordChar(token[1]) or token[1] == '.')) return true;
+    return slash > 0 and slash + 1 < token.len and
+        (isWordChar(token[slash - 1]) or token[slash - 1] == '.') and
+        (isWordChar(token[slash + 1]) or token[slash + 1] == '.');
+}
+
+fn isSkippedCodeOrUrlToken(raw_token: []const u8) bool {
+    const core = std.mem.trim(u8, raw_token, "()[]{}<>\"',.;!?");
+    if (core.len == 0) return false;
+    return isUrlLike(core) or isPathLike(core) or isEmailLike(core) or isCliFlag(core);
+}
+
+fn isReplacementLeftBoundary(text: []const u8, pos: usize) bool {
+    if (pos == 0) return true;
+    const prev = text[pos - 1];
+    if (isWordChar(prev)) return false;
+    // Do not match the suffix of a contraction ("whisky's" -> don't match "s")
+    // or a segment after a dotted identifier separator ("whisper.cpp" -> don't match "cpp").
+    if ((prev == '\'' or prev == '.') and pos >= 2 and isWordChar(text[pos - 2])) return false;
+    return true;
+}
+
+fn isReplacementRightBoundary(text: []const u8, end: usize) bool {
+    if (end >= text.len) return true;
+    const next = text[end];
+    if (isWordChar(next)) return false;
+    // Do not match the prefix of a dotted identifier ("whisper.cpp" -> don't match "whisper").
+    if (next == '.' and end + 1 < text.len and isWordChar(text[end + 1])) return false;
+    return true;
+}
+
+fn matchReplacementAt(input: []const u8, pos: usize, source: []const u8) ?usize {
+    var si: usize = 0;
+    var ii: usize = pos;
+    while (si < source.len) {
+        if (source[si] == ' ' or source[si] == '\t') {
+            while (si < source.len and (source[si] == ' ' or source[si] == '\t')) : (si += 1) {}
+            const ws_start = ii;
+            while (ii < input.len and (input[ii] == ' ' or input[ii] == '\t')) : (ii += 1) {}
+            if (ii == ws_start) return null;
+            continue;
+        }
+        if (ii >= input.len) return null;
+        if (std.ascii.toLower(input[ii]) != std.ascii.toLower(source[si])) return null;
+        si += 1;
+        ii += 1;
+    }
+    if (!isReplacementRightBoundary(input, ii)) return null;
+    return ii;
+}
+
+fn isUrlContinuationChar(ch: u8) bool {
+    return isWordChar(ch) or
+        std.mem.indexOfScalar(u8, "/-_?#&=%~:", ch) != null;
+}
+
+fn isTargetRightBoundary(text: []const u8, end: usize, target: []const u8) bool {
+    if (end >= text.len) return true;
+    const next = text[end];
+    if (isUrlLike(target)) {
+        if (isUrlContinuationChar(next)) return false;
+        if (next == '.' and end + 1 < text.len and isWordChar(text[end + 1])) return false;
+        return true;
+    }
+    return isReplacementRightBoundary(text, end);
+}
+
+fn countExactTargetOccurrences(text: []const u8, target: []const u8) usize {
+    if (target.len == 0 or target.len > text.len) return 0;
+    var count: usize = 0;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, text, pos, target)) |idx| {
+        const end = idx + target.len;
+        if (isReplacementLeftBoundary(text, idx) and isTargetRightBoundary(text, end, target)) {
+            count += 1;
+            pos = end;
+        } else {
+            pos = idx + 1;
+        }
+    }
+    return count;
 }
 
 pub fn deterministicDetailed(allocator: std.mem.Allocator, input: []const u8, mode: Mode) !DeterministicResult {
@@ -187,8 +411,30 @@ pub fn restoreProtectedCasingAlloc(
     input: []const u8,
     candidate: []const u8,
 ) ![]u8 {
+    return restoreProtectedCasingWithReplacementsAlloc(allocator, input, candidate, &.{});
+}
+
+/// Like `restoreProtectedCasingAlloc`, while also treating exact single-token
+/// replacement targets present in `input` as protected (preserving exact user
+/// target casing such as `zig`, `whisper.cpp`, or `Whispy`).
+pub fn restoreProtectedCasingWithReplacementsAlloc(
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    candidate: []const u8,
+    rules: []const ReplacementRule,
+) ![]u8 {
     var protected_tokens: std.ArrayListUnmanaged([]const u8) = .empty;
     defer protected_tokens.deinit(allocator);
+
+    // Explicit replacement targets present in `input` take priority so user-defined
+    // casing (including lowercase targets like `zig` or `whisper.cpp`) is preserved.
+    for (rules) |rule| {
+        if (rule.target.len == 0) continue;
+        if (std.mem.indexOfAny(u8, rule.target, " \t\r\n") != null) continue;
+        if (countExactTargetOccurrences(input, rule.target) == 0) continue;
+        try protected_tokens.append(allocator, rule.target);
+    }
+    const replacement_target_count = protected_tokens.items.len;
 
     var in_iter = std.mem.tokenizeAny(u8, input, " \t\r\n");
     var token_index: usize = 0;
@@ -233,13 +479,27 @@ pub fn restoreProtectedCasingAlloc(
         const core = raw_word[lead..trail];
         var replacement = core;
         if (core.len > 0) {
-            for (protected_tokens.items) |prot| {
+            var matched_rule_target = false;
+            for (protected_tokens.items[0..replacement_target_count]) |prot| {
                 if (std.mem.eql(u8, core, prot)) {
                     replacement = core;
+                    matched_rule_target = true;
                     break;
                 }
                 if (std.ascii.eqlIgnoreCase(core, prot)) {
                     replacement = prot;
+                    matched_rule_target = true;
+                }
+            }
+            if (!matched_rule_target) {
+                for (protected_tokens.items[replacement_target_count..]) |prot| {
+                    if (std.mem.eql(u8, core, prot)) {
+                        replacement = core;
+                        break;
+                    }
+                    if (std.ascii.eqlIgnoreCase(core, prot)) {
+                        replacement = prot;
+                    }
                 }
             }
         }
@@ -621,6 +881,17 @@ fn structuralCorrectionDash(tokens: []const CorrectionToken, token: []const u8) 
 }
 
 pub fn validateLlmOutput(input: []const u8, candidate_raw: []const u8) bool {
+    return validateLlmOutputWithReplacements(input, candidate_raw, &.{});
+}
+
+/// Validate a cleanup-LLM candidate against `input`, additionally requiring
+/// every user replacement/snippet target that appears in `input` to survive
+/// verbatim (exact casing, boundaries, and multiplicity) in `candidate_raw`.
+pub fn validateLlmOutputWithReplacements(
+    input: []const u8,
+    candidate_raw: []const u8,
+    rules: []const ReplacementRule,
+) bool {
     if (std.mem.indexOf(u8, candidate_raw, "<think>") != null or
         std.mem.indexOf(u8, candidate_raw, "</think>") != null)
     {
@@ -657,11 +928,27 @@ pub fn validateLlmOutput(input: []const u8, candidate_raw: []const u8) bool {
         if (!is_backticked and !isProtectedAtPosition(token, token_index)) continue;
         if (!containsProtectedToken(candidate, token)) return false;
     }
+
+    for (rules) |rule| {
+        if (rule.target.len == 0) continue;
+        const in_count = countExactTargetOccurrences(input, rule.target);
+        if (in_count == 0) continue;
+        if (countExactTargetOccurrences(candidate, rule.target) < in_count) return false;
+    }
     return true;
 }
 
 pub fn validateLlmOutputForMode(input: []const u8, candidate: []const u8, mode: Mode) bool {
-    if (!validateLlmOutput(input, candidate)) return false;
+    return validateLlmOutputForModeWithReplacements(input, candidate, mode, &.{});
+}
+
+pub fn validateLlmOutputForModeWithReplacements(
+    input: []const u8,
+    candidate: []const u8,
+    mode: Mode,
+    rules: []const ReplacementRule,
+) bool {
+    if (!validateLlmOutputWithReplacements(input, candidate, rules)) return false;
     return mode != .conservative or hasConservativeWordSequence(input, candidate);
 }
 
@@ -1208,5 +1495,123 @@ test "transcript delimiter wrapping, defensive stripping, bounded max_tokens, an
         "stop recording",
         "Input: <transcript>stop recording</transcript> Output: Stop recording.",
         .conservative,
+    ));
+}
+
+test "applyReplacements handles whole-word, multi-word, longest-match-first, and skips URLs/paths/code" {
+    // Deliberately pass shorter rule before longer rule to verify longest-match-first.
+    const rules = [_]ReplacementRule{
+        .{ .source = "whisper", .target = "Whispy" },
+        .{ .source = "whisper cpp", .target = "whisper.cpp" },
+        .{ .source = "whisky", .target = "Whispy" },
+        .{ .source = "my calendly", .target = "https://cal.com/uzair" },
+        .{ .source = "zig lang", .target = "zig" },
+    };
+
+    const input =
+        "Use WHISPER CPP, not whisky or Whisky's rival! Book MY  CALENDLY and try zig lang. " ++
+        "Keep https://cal.com/whisky, (http://example.com/whisper), src/whisky/main.zig, " ++
+        "--whisky, user@whisky.io, `whisper cpp`, whisky_bar, and mywhisky untouched.";
+    const expected =
+        "Use whisper.cpp, not Whispy or Whispy's rival! Book https://cal.com/uzair and try zig. " ++
+        "Keep https://cal.com/whisky, (http://example.com/whisper), src/whisky/main.zig, " ++
+        "--whisky, user@whisky.io, `whisper cpp`, whisky_bar, and mywhisky untouched.";
+
+    const once = try applyReplacements(std.testing.allocator, input, &rules);
+    defer std.testing.allocator.free(once);
+    try std.testing.expectEqualStrings(expected, once);
+
+    // Must be idempotent: whisper.cpp must NOT be corrupted by the `whisper -> Whispy` rule.
+    const twice = try applyReplacements(std.testing.allocator, once, &rules);
+    defer std.testing.allocator.free(twice);
+    try std.testing.expectEqualStrings(once, twice);
+
+    // deterministicDetailedWithReplacements removes fillers first so split multi-word triggers still match,
+    // and still applies replacements in .literal mode.
+    const cleaned = try deterministicWithReplacements(
+        std.testing.allocator,
+        "Send my um calendly for whisky.",
+        .conservative,
+        &rules,
+    );
+    defer std.testing.allocator.free(cleaned);
+    try std.testing.expectEqualStrings("Send https://cal.com/uzair for Whispy.", cleaned);
+
+    const literal = try deterministicWithReplacements(
+        std.testing.allocator,
+        "  um my calendly  ",
+        .literal,
+        &rules,
+    );
+    defer std.testing.allocator.free(literal);
+    try std.testing.expectEqualStrings("um https://cal.com/uzair", literal);
+}
+
+test "validateLlmOutputWithReplacements protects exact replacement targets from LLM mangling" {
+    const rules = [_]ReplacementRule{
+        .{ .source = "whisky", .target = "Whispy" },
+        .{ .source = "my calendly", .target = "https://cal.com/uzair" },
+        .{ .source = "zig lang", .target = "zig" },
+        .{ .source = "my signoff", .target = "Best regards, Uzair" },
+    };
+
+    // Valid punctuation/capitalization cleanup keeps replacement targets verbatim.
+    try std.testing.expect(validateLlmOutputForModeWithReplacements(
+        "book time at https://cal.com/uzair using zig",
+        "Book time at https://cal.com/uzair using zig.",
+        .conservative,
+        &rules,
+    ));
+
+    // Lowercase replacement target ("zig") must not be altered to "Zig" or "Rust".
+    try std.testing.expect(!validateLlmOutputWithReplacements(
+        "book time using zig",
+        "Book time using Zig.",
+        &rules,
+    ));
+    try std.testing.expect(!validateLlmOutputWithReplacements(
+        "book time using zig",
+        "Book time using Rust.",
+        &rules,
+    ));
+
+    // Casing restoration rescues pure casing drift on a single-token replacement target.
+    const restored = try restoreProtectedCasingWithReplacementsAlloc(
+        std.testing.allocator,
+        "book time using zig and Whispy",
+        "Book time using Zig and whispy.",
+        &rules,
+    );
+    defer std.testing.allocator.free(restored);
+    try std.testing.expectEqualStrings("Book time using zig and Whispy.", restored);
+    try std.testing.expect(validateLlmOutputForModeWithReplacements(
+        "book time using zig and Whispy",
+        restored,
+        .conservative,
+        &rules,
+    ));
+
+    // Mangled URL snippet or altered multi-word snippet must be rejected.
+    try std.testing.expect(!validateLlmOutputWithReplacements(
+        "book at https://cal.com/uzair",
+        "Book at https://cal.com/uzair/extra.",
+        &rules,
+    ));
+    try std.testing.expect(!validateLlmOutputWithReplacements(
+        "Thanks. Best regards, Uzair",
+        "Thanks. Warm regards, Uzair.",
+        &rules,
+    ));
+    try std.testing.expect(validateLlmOutputWithReplacements(
+        "Thanks. Best regards, Uzair",
+        "Thanks! Best regards, Uzair.",
+        &rules,
+    ));
+
+    // Dropping a repeated target occurrence must be rejected.
+    try std.testing.expect(!validateLlmOutputWithReplacements(
+        "Whispy beats Whispy",
+        "Whispy beats whiskey.",
+        &rules,
     ));
 }

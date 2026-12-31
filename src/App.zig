@@ -901,7 +901,11 @@ pub fn startRecording(self: *App) !void {
 
     self.stuck_mic_warned = false;
     self.checkInputDevice(self.config.whisper_mode);
-    self.refreshDictionaryPrompt(null);
+    {
+        self.session_mutex.lock();
+        defer self.session_mutex.unlock();
+        self.refreshDictionaryPrompt(null);
+    }
     try self.audio.?.start();
     self.reportInputFallback();
     self.setStatus(.recording);
@@ -1185,9 +1189,27 @@ fn clauseCleanupWorker(task: *ClauseCleanupTask) void {
     if (self.clause_cleanup_cancel.load(.acquire)) return;
 
     const elapsed_ms = @divTrunc(compat.nanoTimestamp() - started, std.time.ns_per_ms);
-    const restored = Postprocess.restoreProtectedCasingAlloc(self.allocator, input_tail, formatted) catch return;
+    const validation = blk: {
+        self.session_mutex.lock();
+        defer self.session_mutex.unlock();
+        const rules = self.dictionary.replacementRules();
+        const restored_text = Postprocess.restoreProtectedCasingWithReplacementsAlloc(
+            self.allocator,
+            input_tail,
+            formatted,
+            rules,
+        ) catch return;
+        const valid = Postprocess.validateLlmOutputForModeWithReplacements(
+            input_tail,
+            restored_text,
+            task.mode,
+            rules,
+        );
+        break :blk .{ .restored = restored_text, .valid = valid };
+    };
+    const restored = validation.restored;
     defer self.allocator.free(restored);
-    const output_is_valid = Postprocess.validateLlmOutputForMode(input_tail, restored, task.mode);
+    const output_is_valid = validation.valid;
     const outcome = Postprocess.evaluateLlm(elapsed_ms, true, output_is_valid);
     if (outcome != .accepted) {
         std.log.info("Clause cleanup: outcome={s}, latency_ms={d}", .{ @tagName(outcome), elapsed_ms });
@@ -1250,9 +1272,10 @@ fn finishClauseCleanup(self: *App, wait_for_completion: bool) void {
             std.log.info("Clause cleanup: outcome=stale_revision", .{});
             return;
         }
-        const snapshot = session.updateCleaningAtRevision(
+        const snapshot = session.updateCleaningAtRevisionWithReplacements(
             completed.input_revision,
             completed.cleaned_text,
+            self.dictionary.replacementRules(),
         ) catch return;
 
         self.cached_clause_source.clearRetainingCapacity();
@@ -1889,10 +1912,17 @@ pub fn formatText(
     callback: ?c_api.TranscriptCallback,
     userdata: ?*anyopaque,
 ) !void {
+    const replaced_input = blk: {
+        self.session_mutex.lock();
+        defer self.session_mutex.unlock();
+        break :blk try Postprocess.applyReplacements(self.allocator, input, self.dictionary.replacementRules());
+    };
+    defer self.allocator.free(replaced_input);
+
     if (!has_llm) {
-        // On iOS, just return raw text (no LLM support yet)
+        // On iOS, return deterministically replaced text (no LLM support yet)
         if (callback) |cb| {
-            cb(userdata, c_api.String.fromSlice(input), true);
+            cb(userdata, c_api.String.fromSlice(replaced_input), true);
         }
         self.setStatus(.ready);
         return;
@@ -1903,7 +1933,7 @@ pub fn formatText(
     const prompts = blk: {
         self.session_mutex.lock();
         defer self.session_mutex.unlock();
-        break :blk try self.buildChatPromptsLocked(input, tone, if (tone == .neutral) .conservative else .polish);
+        break :blk try self.buildChatPromptsLocked(replaced_input, tone, if (tone == .neutral) .conservative else .polish);
     };
     defer self.allocator.free(prompts.system);
     defer self.allocator.free(prompts.user);
@@ -1920,7 +1950,7 @@ pub fn formatText(
         break :blk self.llama.?.generateChatWithin(
             prompts.system,
             prompts.user,
-            Postprocess.boundedMaxTokens(input),
+            Postprocess.boundedMaxTokens(replaced_input),
             Postprocess.llm_deadline_ms,
             null,
         ) catch |err| {
@@ -1937,14 +1967,23 @@ pub fn formatText(
 
     if (formatted) |text| {
         defer self.allocator.free(text);
-        const restored = Postprocess.restoreProtectedCasingAlloc(self.allocator, input, text) catch null;
+        const restored = blk: {
+            self.session_mutex.lock();
+            defer self.session_mutex.unlock();
+            break :blk Postprocess.restoreProtectedCasingWithReplacementsAlloc(
+                self.allocator,
+                replaced_input,
+                text,
+                self.dictionary.replacementRules(),
+            ) catch null;
+        };
         defer if (restored) |r| self.allocator.free(r);
         if (callback) |cb| {
             cb(userdata, c_api.String.fromSlice(restored orelse text), true);
         }
     } else {
         if (callback) |cb| {
-            cb(userdata, c_api.String.fromSlice(input), true);
+            cb(userdata, c_api.String.fromSlice(replaced_input), true);
         }
     }
 
@@ -1980,7 +2019,16 @@ fn finalizeTranscript(
         if (self.current_session) |session| break :blk session.mode;
         break :blk if (options.use_llm_formatting) .conservative else .literal;
     };
-    const cleanup = try Postprocess.deterministicDetailed(self.allocator, raw_text, mode);
+    const cleanup = blk: {
+        self.session_mutex.lock();
+        defer self.session_mutex.unlock();
+        break :blk try Postprocess.deterministicDetailedWithReplacements(
+            self.allocator,
+            raw_text,
+            mode,
+            self.dictionary.replacementRules(),
+        );
+    };
     const deterministic = cleanup.text;
     defer self.allocator.free(deterministic);
 
@@ -2116,9 +2164,27 @@ fn finalizeTranscript(
         else
             format_prep.input_revision == 0;
     };
-    const restored = try Postprocess.restoreProtectedCasingAlloc(self.allocator, cleanup_slice, formatted);
+    const validation = blk: {
+        self.session_mutex.lock();
+        defer self.session_mutex.unlock();
+        const rules = self.dictionary.replacementRules();
+        const restored_text = try Postprocess.restoreProtectedCasingWithReplacementsAlloc(
+            self.allocator,
+            cleanup_slice,
+            formatted,
+            rules,
+        );
+        const valid = Postprocess.validateLlmOutputForModeWithReplacements(
+            cleanup_slice,
+            restored_text,
+            mode,
+            rules,
+        );
+        break :blk .{ .restored = restored_text, .valid = valid };
+    };
+    const restored = validation.restored;
     defer self.allocator.free(restored);
-    const output_is_valid = Postprocess.validateLlmOutputForMode(cleanup_slice, restored, mode);
+    const output_is_valid = validation.valid;
     const outcome = Postprocess.evaluateLlm(elapsed_ms, revision_is_current, output_is_valid);
     const accepted = outcome == .accepted;
     const formatted_slice = std.mem.trim(u8, restored, " \t\r\n\"`");
@@ -2316,15 +2382,18 @@ fn notifyTranscript(self: *App, text: []const u8, is_final: bool) !void {
 
     var owned_update: ?OwnedUpdate = null;
     var has_session = false;
+    var legacy_replaced: ?[]u8 = null;
+    defer if (legacy_replaced) |r| self.allocator.free(r);
     {
         self.session_mutex.lock();
         defer self.session_mutex.unlock();
+        const rules = self.dictionary.replacementRules();
         if (self.current_session) |*session| {
             has_session = true;
             const update = if (is_final) blk: {
                 session.beginFinalizing();
-                break :blk try session.final(text);
-            } else try session.updateHypothesis(text);
+                break :blk try session.finalWithReplacements(text, rules);
+            } else try session.updateHypothesisWithReplacements(text, rules);
             if (update) |snapshot| {
                 const stable_copy = try self.allocator.dupe(u8, snapshot.stable_text);
                 errdefer self.allocator.free(stable_copy);
@@ -2337,6 +2406,8 @@ fn notifyTranscript(self: *App, text: []const u8, is_final: bool) !void {
                     .phase = snapshot.phase,
                 };
             }
+        } else if (!is_final and rules.len > 0) {
+            legacy_replaced = try Postprocess.applyReplacements(self.allocator, text, rules);
         }
     }
 
@@ -2359,7 +2430,7 @@ fn notifyTranscript(self: *App, text: []const u8, is_final: bool) !void {
         }
     } else if (!has_session) {
         if (self.config.on_transcript) |cb| {
-            cb(self.config.userdata, c_api.String.fromSlice(text), is_final);
+            cb(self.config.userdata, c_api.String.fromSlice(legacy_replaced orelse text), is_final);
         }
     }
 }
@@ -2406,7 +2477,7 @@ fn notifyCleaning(self: *App, text: []const u8) void {
         if (self.current_session) |*session| {
             has_session = true;
             session.beginFinalizing();
-            if (session.updateCleaning(text) catch null) |snapshot| {
+            if (session.updateCleaningWithReplacements(text, self.dictionary.replacementRules()) catch null) |snapshot| {
                 owned_stable = self.allocator.dupe(u8, snapshot.stable_text) catch null;
                 owned_unstable = self.allocator.dupe(u8, snapshot.unstable_text) catch null;
                 meta = snapshot;
@@ -2461,8 +2532,8 @@ fn refreshDictionaryPrompt(self: *App, context: ?*const ContextPack) void {
 
     if (prompt) |p| {
         std.log.info(
-            "Initial prompt: {d} bytes, {d} dictionary phrases active",
-            .{ p.len, self.dictionary.phrases.items.len },
+            "Initial prompt: {d} bytes, {d} dictionary phrases, {d} replacement rules active",
+            .{ p.len, self.dictionary.phrases.items.len, self.dictionary.replacements.items.len },
         );
     }
 
@@ -2783,4 +2854,117 @@ test "BlockingMutex provides mutual exclusion and non-blocking tryLock" {
     m.unlock();
     try std.testing.expect(m.tryLock());
     m.unlock();
+}
+
+test "App applies dictionary replacements and snippets across live and final paths" {
+    const allocator = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const rel_dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
+    defer allocator.free(rel_dir);
+    const models_dir_z = try allocator.dupeZ(u8, rel_dir);
+    defer allocator.free(models_dir_z);
+
+    try tmp_dir.dir.writeFile(compat.io(), .{
+        .sub_path = "dictionary.txt",
+        .data = "* whisky -> Whispy\nwhisper cpp -> whisper.cpp\n",
+    });
+    try tmp_dir.dir.writeFile(compat.io(), .{
+        .sub_path = "snippets.txt",
+        .data = "my calendly => https://cal.com/uzair\n",
+    });
+
+    const Capture = struct {
+        allocator: std.mem.Allocator,
+        live_text: ?[]u8 = null,
+        final_text: ?[]u8 = null,
+
+        fn onTranscript(userdata: ?*anyopaque, text: c_api.String, is_final: bool) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            const copy = self.allocator.dupe(u8, text.toSlice()) catch return;
+            if (is_final) {
+                if (self.final_text) |old| self.allocator.free(old);
+                self.final_text = copy;
+            } else {
+                if (self.live_text) |old| self.allocator.free(old);
+                self.live_text = copy;
+            }
+        }
+
+        fn deinit(self: *@This()) void {
+            if (self.live_text) |s| self.allocator.free(s);
+            if (self.final_text) |s| self.allocator.free(s);
+        }
+    };
+
+    var cap: Capture = .{ .allocator = allocator };
+    defer cap.deinit();
+
+    var app = try App.init(allocator, .{
+        .userdata = &cap,
+        .on_status_change = null,
+        .on_transcript = Capture.onTranscript,
+        .on_error = null,
+        .on_warning = null,
+        .models_dir = models_dir_z.ptr,
+        .config_path = null,
+        .llm_model_path = null,
+        .vad_model_path = null,
+        .whisper_mode = false,
+        .on_transcript_update = null,
+    });
+    defer app.deinit();
+
+    try std.testing.expectEqual(@as(usize, 3), app.dictionary.replacementRules().len);
+
+    // 1. Live partial update (sessionless path) applies deterministic replacements immediately.
+    try app.notifyTranscript("Try whisky with whisper cpp", false);
+    try std.testing.expectEqualStrings("Try Whispy with whisper.cpp", cap.live_text.?);
+
+    // 2. Finalization with LLM disabled (covers iOS & literal/deterministic path) applies snippets & replacements.
+    try app.finalizeTranscript(
+        "Use um whisky with whisper cpp and book my calendly.",
+        .{
+            .language = "en",
+            .tone = .neutral,
+            .remove_filler_words = false,
+            .auto_punctuate = false,
+            .use_llm_formatting = false,
+            .whisper_mode = false,
+        },
+        null,
+    );
+    try std.testing.expectEqualStrings(
+        "Use um Whispy with whisper.cpp and book https://cal.com/uzair.",
+        cap.final_text.?,
+    );
+
+    // 3. Session-based live + final path stays prefix-consistent and removes fillers in conservative mode.
+    app.use_llm_formatting = false;
+    {
+        app.session_mutex.lock();
+        defer app.session_mutex.unlock();
+        app.current_session = try TranscriptSession.init(allocator, 1, .conservative, .{});
+    }
+    try app.notifyTranscript("First whisky sentence. Second sentence. tail one", false);
+    try app.notifyTranscript("First whisky sentence. Second sentence. tail two", false);
+    try std.testing.expectEqualStrings("First Whispy sentence. Second sentence. tail two", cap.live_text.?);
+
+    try app.finalizeTranscript(
+        "First whisky sentence. Second sentence. book my calendly.",
+        .{
+            .language = "en",
+            .tone = .neutral,
+            .remove_filler_words = true,
+            .auto_punctuate = true,
+            .use_llm_formatting = false,
+            .whisper_mode = false,
+        },
+        null,
+    );
+    try std.testing.expectEqualStrings(
+        "First Whispy sentence. Second sentence. book https://cal.com/uzair.",
+        cap.final_text.?,
+    );
 }

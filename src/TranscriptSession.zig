@@ -49,10 +49,20 @@ pub fn isActive(self: @This()) bool {
 }
 
 pub fn updateHypothesis(self: *@This(), hypothesis: []const u8) !?Snapshot {
+    return self.updateHypothesisWithReplacements(hypothesis, &.{});
+}
+
+pub fn updateHypothesisWithReplacements(
+    self: *@This(),
+    hypothesis: []const u8,
+    rules: []const Postprocess.ReplacementRule,
+) !?Snapshot {
     if (self.lifecycle != .capturing) return null;
     const deterministic = try Postprocess.deterministic(self.allocator, hypothesis, self.mode);
     defer self.allocator.free(deterministic);
-    const cleaned = try self.context.applyContextCasing(self.allocator, deterministic);
+    const context_cased = try self.context.applyContextCasing(self.allocator, deterministic);
+    defer self.allocator.free(context_cased);
+    const cleaned = try Postprocess.applyReplacements(self.allocator, context_cased, rules);
     defer self.allocator.free(cleaned);
 
     const old_stable_len = self.stable.items.len;
@@ -84,10 +94,20 @@ pub fn beginFinalizing(self: *@This()) void {
 }
 
 pub fn updateCleaning(self: *@This(), text: []const u8) !?Snapshot {
+    return self.updateCleaningWithReplacements(text, &.{});
+}
+
+pub fn updateCleaningWithReplacements(
+    self: *@This(),
+    text: []const u8,
+    rules: []const Postprocess.ReplacementRule,
+) !?Snapshot {
     if (self.lifecycle != .draining and self.lifecycle != .finalizing) return null;
     const deterministic = try Postprocess.deterministic(self.allocator, text, self.mode);
     defer self.allocator.free(deterministic);
-    const cleaned = try self.context.applyContextCasing(self.allocator, deterministic);
+    const context_cased = try self.context.applyContextCasing(self.allocator, deterministic);
+    defer self.allocator.free(context_cased);
+    const cleaned = try Postprocess.applyReplacements(self.allocator, context_cased, rules);
     defer self.allocator.free(cleaned);
     if (!std.mem.startsWith(u8, cleaned, self.stable.items)) return null;
     self.unstable.clearRetainingCapacity();
@@ -100,9 +120,20 @@ pub fn updateCleaning(self: *@This(), text: []const u8) !?Snapshot {
 /// since the cleanup input was captured. The stable prefix remains immutable;
 /// only the session-owned tail may change.
 pub fn updateCleaningAtRevision(self: *@This(), input_revision: u64, text: []const u8) !?Snapshot {
+    return self.updateCleaningAtRevisionWithReplacements(input_revision, text, &.{});
+}
+
+pub fn updateCleaningAtRevisionWithReplacements(
+    self: *@This(),
+    input_revision: u64,
+    text: []const u8,
+    rules: []const Postprocess.ReplacementRule,
+) !?Snapshot {
     if (self.lifecycle != .capturing and self.lifecycle != .draining) return null;
     if (self.revision != input_revision) return null;
-    const cleaned = try self.context.applyContextCasing(self.allocator, text);
+    const context_cased = try self.context.applyContextCasing(self.allocator, text);
+    defer self.allocator.free(context_cased);
+    const cleaned = try Postprocess.applyReplacements(self.allocator, context_cased, rules);
     defer self.allocator.free(cleaned);
     if (!std.mem.startsWith(u8, cleaned, self.stable.items)) return null;
 
@@ -115,10 +146,20 @@ pub fn updateCleaningAtRevision(self: *@This(), input_revision: u64, text: []con
 }
 
 pub fn final(self: *@This(), text: []const u8) !?Snapshot {
+    return self.finalWithReplacements(text, &.{});
+}
+
+pub fn finalWithReplacements(
+    self: *@This(),
+    text: []const u8,
+    rules: []const Postprocess.ReplacementRule,
+) !?Snapshot {
     if (!self.isActive() or self.final_emitted) return null;
     const deterministic = try Postprocess.deterministic(self.allocator, text, self.mode);
     defer self.allocator.free(deterministic);
-    const cleaned = try self.context.applyContextCasing(self.allocator, deterministic);
+    const context_cased = try self.context.applyContextCasing(self.allocator, deterministic);
+    defer self.allocator.free(context_cased);
+    const cleaned = try Postprocess.applyReplacements(self.allocator, context_cased, rules);
     defer self.allocator.free(cleaned);
     if (!std.mem.startsWith(u8, cleaned, self.stable.items)) return error.StablePrefixConflict;
     try self.stable.appendSlice(self.allocator, cleaned[self.stable.items.len..]);
@@ -133,11 +174,25 @@ pub fn snapshot(self: @This(), phase: Phase) Snapshot {
     return .{ .session_id = self.id, .revision = self.revision, .stable_text = self.stable.items, .unstable_text = self.unstable.items, .phase = phase };
 }
 
+fn isClauseTerminalAt(text: []const u8, index: usize) bool {
+    const ch = text[index];
+    if (ch == '!' or ch == '?' or ch == ';') return true;
+    if (ch == '.') {
+        // Do not split mid-URL ("https://cal.com/uzair") or mid-identifier ("whisper.cpp").
+        return index + 1 >= text.len or std.ascii.isWhitespace(text[index + 1]);
+    }
+    return false;
+}
+
 fn commonTokenPrefix(a: []const u8, b: []const u8) usize {
     var i: usize = 0;
     var last_boundary: usize = 0;
     while (i < a.len and i < b.len and a[i] == b[i]) : (i += 1) {
-        if (std.ascii.isWhitespace(a[i]) or std.mem.indexOfScalar(u8, ".!?;", a[i]) != null) last_boundary = i + 1;
+        if (std.ascii.isWhitespace(a[i]) or
+            (isClauseTerminalAt(a, i) and isClauseTerminalAt(b, i)))
+        {
+            last_boundary = i + 1;
+        }
     }
     return last_boundary;
 }
@@ -149,7 +204,7 @@ fn freezeBoundary(text: []const u8, common: usize) usize {
     // cleanup without violating the append-only stable-prefix contract.
     var previous_terminal: usize = 0;
     var last_terminal: usize = 0;
-    for (text[0..common], 0..) |ch, i| if (ch == '.' or ch == '!' or ch == '?' or ch == ';') {
+    for (text[0..common], 0..) |_, i| if (isClauseTerminalAt(text, i)) {
         previous_terminal = last_terminal;
         last_terminal = i + 1;
         while (last_terminal < common and text[last_terminal] == ' ') last_terminal += 1;
@@ -260,4 +315,34 @@ test "asynchronous cleaning applies only to its input revision" {
         initial.revision,
         "Stale rewrite.",
     )) == null);
+}
+
+test "replacements stay consistent across live stable prefix and finalization" {
+    const rules = [_]Postprocess.ReplacementRule{
+        .{ .source = "whisky", .target = "Whispy" },
+        .{ .source = "my calendly", .target = "https://cal.com/uzair" },
+    };
+    var session = try @This().init(std.testing.allocator, 14, .conservative, .{});
+    defer session.deinit();
+
+    const first = (try session.updateHypothesisWithReplacements(
+        "Use whisky daily. Book my calendly. first tail",
+        &rules,
+    )) orelse return error.MissingUpdate;
+    try std.testing.expectEqualStrings("Use Whispy daily. Book https://cal.com/uzair. first tail", first.unstable_text);
+
+    const second = (try session.updateHypothesisWithReplacements(
+        "Use whisky daily. Book my calendly. second tail",
+        &rules,
+    )) orelse return error.MissingUpdate;
+    try std.testing.expectEqualStrings("Use Whispy daily. ", second.stable_text);
+
+    session.beginDraining();
+    session.beginFinalizing();
+    const fin = (try session.finalWithReplacements(
+        "Use Whispy daily. Book https://cal.com/uzair. final tail",
+        &rules,
+    )) orelse return error.MissingUpdate;
+    try std.testing.expectEqual(.final, fin.phase);
+    try std.testing.expectEqualStrings("Use Whispy daily. Book https://cal.com/uzair. final tail", fin.stable_text);
 }
