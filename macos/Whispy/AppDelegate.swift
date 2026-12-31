@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import Carbon.HIToolbox
 import WhispyKit
@@ -8,20 +9,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     let permissions = PermissionsCoordinator()
     let dictionary = DictionaryStore()
     let launchAtLogin = LaunchAtLoginController()
-    private var hotkeyMonitor: Any?
-    
+    let hotKeyController = GlobalHotKeyController()
+
+    private var accessibilityCancellable: AnyCancellable?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Initialize Zig core
         let result = whispy_init()
         guard result == 0 else {
             fatalError("Failed to initialize Whispy core")
         }
-        
+
         // Create app with runtime config
         appState.createApp()
         appState.overlayController = OverlayPanelController(appState: appState)
-        
-        // Register global hotkey (Fn key or custom)
+
+        // Register global CGEventTap hotkey state machine (with NSEvent fallback)
         setupHotkey()
 
         // Onboarding lives inside the dashboard window now. If permissions
@@ -44,11 +47,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             }
         }
     }
-    
+
     func applicationWillTerminate(_ notification: Notification) {
-        if let monitor = hotkeyMonitor {
-            NSEvent.removeMonitor(monitor)
-        }
+        accessibilityCancellable?.cancel()
+        accessibilityCancellable = nil
+        hotKeyController.stop()
         appState.destroyApp()
         whispy_deinit()
     }
@@ -56,69 +59,46 @@ class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
     }
-    
+
     private func setupHotkey() {
-        hotkeyMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.flagsChanged, .keyDown, .keyUp]
-        ) { [weak self] event in
-            self?.handleHotkeyEvent(event)
+        appState.onRecordingEnded = { [weak self] in
+            self?.hotKeyController.processor.syncExternalRecordingEnded()
         }
-    }
-    
-    private func handleHotkeyEvent(_ event: NSEvent) {
-        let hotkeyCombo = UserDefaults.standard.string(forKey: "hotkeyCombo") ?? "option+space"
-        
-        if hotkeyCombo == "option+space" {
-            handleOptionSpace(event)
-        } else if event.type == .flagsChanged {
-            handleFlagsChanged(event, combo: hotkeyCombo)
+
+        hotKeyController.isRecordingProvider = { [weak self] in
+            self?.appState.isRecording ?? false
         }
-    }
-    
-    private func handleOptionSpace(_ event: NSEvent) {
-        switch event.type {
-        case .keyDown:
-            if event.charactersIgnoringModifiers == " ", !event.isARepeat,
-               event.modifierFlags.contains(.option), !appState.isRecording {
-                appState.startRecording()
+
+        hotKeyController.onAction = { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .none:
+                break
+            case let .startRecording(locked):
+                self.appState.startRecording(locked: locked)
+            case .stopRecording:
+                self.appState.stopRecording()
+            case let .cancelRecording(silent):
+                self.appState.cancelRecording(silent: silent)
+            case .pasteLastDictation:
+                self.appState.pasteLastDictation()
             }
-        case .keyUp:
-            if event.charactersIgnoringModifiers == " ", appState.isRecording {
-                appState.stopRecording()
+        }
+
+        hotKeyController.start()
+
+        // Automatically upgrade from NSEvent fallback to swallowing CGEventTap
+        // the instant Accessibility permission flips on in System Settings.
+        accessibilityCancellable = permissions.$accessibility
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] state in
+                if state == .granted {
+                    self?.hotKeyController.upgradeToEventTapIfPossible()
+                }
             }
-        case .flagsChanged:
-            if !event.modifierFlags.contains(.option), appState.isRecording {
-                appState.stopRecording()
-            }
-        default:
-            break
-        }
     }
-    
-    private func handleFlagsChanged(_ event: NSEvent, combo: String) {
-        let flags = event.modifierFlags
-        
-        let keyPressed: Bool
-        switch combo {
-        case "fn+option+cmd":
-            keyPressed = flags.contains(.function) && flags.contains(.option) && flags.contains(.command)
-        case "fn+cmd":
-            keyPressed = flags.contains(.function) && flags.contains(.command)
-        case "option+cmd":
-            keyPressed = flags.contains(.option) && flags.contains(.command)
-        case "control+option":
-            keyPressed = flags.contains(.control) && flags.contains(.option)
-        default:
-            keyPressed = flags.contains(.function) && flags.contains(.option)
-        }
-        
-        if keyPressed && !appState.isRecording {
-            appState.startRecording()
-        } else if !keyPressed && appState.isRecording {
-            appState.stopRecording()
-        }
-    }
-    
+
     /// Open (or focus) the dashboard `WindowGroup`. Used on launch when
     /// onboarding needs to run, and from the menubar's "Open Dashboard" entry.
     /// Walks the existing window list first to focus an already-open dashboard

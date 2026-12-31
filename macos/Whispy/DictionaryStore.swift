@@ -1,7 +1,24 @@
 import Foundation
 
 /// A single entry in `dictionary.txt`.
+///
+/// Supports three forms:
+/// - Plain vocabulary phrase: `Whispy` (or `* Whispy`)
+/// - Word replacement rule: `spoken -> replacement` (or `* spoken -> replacement`)
+/// - Voice snippet rule: `trigger => expansion` (or `* trigger => expansion`)
 struct DictionaryEntry: Identifiable, Equatable, Hashable {
+    enum RuleKind: Equatable, Hashable {
+        case vocabulary
+        case replacement
+        case snippet
+    }
+
+    struct ParsedRule: Equatable, Hashable {
+        let kind: RuleKind
+        let trigger: String?
+        let target: String?
+    }
+
     let id: UUID
     var phrase: String
     var isStarred: Bool
@@ -11,6 +28,77 @@ struct DictionaryEntry: Identifiable, Equatable, Hashable {
         self.phrase = phrase
         self.isStarred = isStarred
     }
+
+    var parsedRule: ParsedRule {
+        Self.parseRule(phrase) ?? ParsedRule(kind: .vocabulary, trigger: nil, target: nil)
+    }
+
+    var kind: RuleKind { parsedRule.kind }
+    var trigger: String? { parsedRule.trigger }
+    var target: String? { parsedRule.target }
+
+    /// The token injected into Whisper/TinyASR's 768-byte decoder bias prompt:
+    /// the replacement target for `->` / `=>` rules, or the whole phrase for
+    /// plain vocabulary entries (matching `src/DictionaryStore.zig`).
+    var promptPhrase: String {
+        target ?? phrase
+    }
+
+    /// Display label using a clean `→` arrow for replacement and snippet chips.
+    var displayLabel: String {
+        if let trigger, let target {
+            return "\(trigger) → \(target)"
+        }
+        return phrase
+    }
+
+    /// Parses `phrase` into a vocabulary term, `->` replacement, or `=>` snippet.
+    /// Returns `nil` if an arrow separator is present with an empty left or right side.
+    static func parseRule(_ raw: String) -> ParsedRule? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let snippetRange = trimmed.range(of: "=>")
+        let replaceRange = trimmed.range(of: "->")
+
+        let chosen: (kind: RuleKind, range: Range<String.Index>)?
+        switch (snippetRange, replaceRange) {
+        case let (.some(s), .some(r)):
+            chosen = s.lowerBound <= r.lowerBound ? (.snippet, s) : (.replacement, r)
+        case let (.some(s), .none):
+            chosen = (.snippet, s)
+        case let (.none, .some(r)):
+            chosen = (.replacement, r)
+        case (.none, .none):
+            chosen = nil
+        }
+
+        guard let (kind, range) = chosen else {
+            return ParsedRule(kind: .vocabulary, trigger: nil, target: nil)
+        }
+
+        let lhs = trimmed[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        let rhs = trimmed[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !lhs.isEmpty, !rhs.isEmpty else {
+            return nil
+        }
+        return ParsedRule(kind: kind, trigger: lhs, target: rhs)
+    }
+
+    /// Canonical serialized form for a validated rule (`lhs -> rhs` / `lhs => rhs`).
+    static func canonicalPhrase(for raw: String) -> String? {
+        guard let parsed = parseRule(raw) else { return nil }
+        switch parsed.kind {
+        case .vocabulary:
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        case .replacement:
+            guard let trigger = parsed.trigger, let target = parsed.target else { return nil }
+            return "\(trigger) -> \(target)"
+        case .snippet:
+            guard let trigger = parsed.trigger, let target = parsed.target else { return nil }
+            return "\(trigger) => \(target)"
+        }
+    }
 }
 
 /// Pure, round-trip-preserving model of `~/.whispy/models/dictionary.txt`.
@@ -18,6 +106,8 @@ struct DictionaryEntry: Identifiable, Equatable, Hashable {
 /// Mirrors the parsing and prompt-budget semantics of `src/DictionaryStore.zig`:
 /// - `#` lines and blank lines are preserved across edits.
 /// - Lines starting with `*` are starred and emitted first in the decoder prompt.
+/// - Lines with `->` (word replacement) or `=>` (voice snippet) preserve both
+///   sides on disk while biasing the decoder with the target phrase.
 /// - The initial-prompt budget is capped at 768 UTF-8 bytes (`", "`-joined).
 struct DictionaryDocument: Equatable {
     static let maxPromptBytes = 768
@@ -144,7 +234,8 @@ struct DictionaryDocument: Equatable {
         var included = 0
 
         for entry in ordered {
-            let phraseBytes = entry.phrase.utf8.count
+            let token = entry.promptPhrase
+            let phraseBytes = token.utf8.count
             guard phraseBytes > 0 else { continue }
             let sepBytes = included == 0 ? 0 : 2
             if usedBytes + sepBytes + phraseBytes > maxBytes {
@@ -153,7 +244,7 @@ struct DictionaryDocument: Equatable {
             if sepBytes > 0 {
                 prompt.append(", ")
             }
-            prompt.append(entry.phrase)
+            prompt.append(token)
             usedBytes += sepBytes + phraseBytes
             included += 1
         }
@@ -174,7 +265,7 @@ struct DictionaryDocument: Equatable {
         var ids: Set<UUID> = []
 
         for entry in ordered {
-            let phraseBytes = entry.phrase.utf8.count
+            let phraseBytes = entry.promptPhrase.utf8.count
             guard phraseBytes > 0 else { continue }
             let sepBytes = ids.isEmpty ? 0 : 2
             if usedBytes + sepBytes + phraseBytes > maxBytes {
@@ -186,7 +277,8 @@ struct DictionaryDocument: Equatable {
         return ids
     }
 
-    /// Add a phrase, ignoring empty/whitespace or case-insensitive duplicates.
+    /// Add a phrase, replacement (`spoken -> replacement`), or snippet (`trigger => snippet`),
+    /// ignoring empty/whitespace, malformed empty-side arrows, or case-insensitive duplicates.
     @discardableResult
     mutating func add(phrase rawPhrase: String, starred: Bool = false) -> Bool {
         let cleaned = rawPhrase
@@ -195,14 +287,28 @@ struct DictionaryDocument: Equatable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty,
               !cleaned.hasPrefix("#"),
-              !cleaned.hasPrefix("*") else { return false }
-
-        let normalized = cleaned.lowercased()
-        if entries.contains(where: { $0.phrase.lowercased() == normalized }) {
+              !cleaned.hasPrefix("*"),
+              let parsed = DictionaryEntry.parseRule(cleaned),
+              let canonical = DictionaryEntry.canonicalPhrase(for: cleaned) else {
             return false
         }
 
-        lines.append(.entry(DictionaryEntry(phrase: cleaned, isStarred: starred)))
+        let normalized = canonical.lowercased()
+        let normalizedTrigger = parsed.trigger?.lowercased()
+        if entries.contains(where: { existing in
+            if existing.phrase.lowercased() == normalized { return true }
+            if let normalizedTrigger,
+               let existingTrigger = existing.trigger?.lowercased(),
+               existing.kind == parsed.kind,
+               existingTrigger == normalizedTrigger {
+                return true
+            }
+            return false
+        }) {
+            return false
+        }
+
+        lines.append(.entry(DictionaryEntry(phrase: canonical, isStarred: starred)))
         return true
     }
 
@@ -305,8 +411,9 @@ final class DictionaryStore: ObservableObject {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         if !FileManager.default.fileExists(atPath: fileURL.path) {
             let starter = """
-            # Whispy custom vocabulary (one phrase per line)
+            # Whispy custom vocabulary, replacements, and snippets (one rule per line)
             # Prefix high-priority names or terms with * to keep them first in the 768-byte decoder prompt.
+            # Use -> to replace a word (e.g. whisky -> Whispy), or => for a snippet (e.g. my email => hello@example.com).
             """
             try? (starter + "\n").write(to: fileURL, atomically: true, encoding: .utf8)
             reload()

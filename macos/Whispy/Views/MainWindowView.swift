@@ -373,7 +373,7 @@ struct MainWindowView: View {
                         Text("→ \(target)")
                     }
                     Text("·")
-                    Text(appState.dictationMode.displayName)
+                    Text((appState.activeRecordingMode ?? appState.dictationMode).displayName)
                 }
                 .silkscreen(size: 9.5, weight: .regular)
                 .foregroundStyle(WhispyPalette.inkMuted)
@@ -382,12 +382,12 @@ struct MainWindowView: View {
 
             if appState.isRecording {
                 Button {
-                    appState.stopRecording()
+                    appState.cancelRecording()
                 } label: {
                     KeycapView(label: "esc", fontSize: 10)
                 }
                 .buttonStyle(.plain)
-                .help("Stop dictation")
+                .help("Cancel dictation")
             }
         }
         .padding(.horizontal, 16)

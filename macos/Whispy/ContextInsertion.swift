@@ -1,6 +1,192 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import Foundation
+
+// MARK: - Dynamic Keyboard Layout Resolution (Carbon UCKeyTranslate)
+
+enum KeyboardLayout {
+    static let fallbackVKeyCode: CGKeyCode = CGKeyCode(kVK_ANSI_V) // 0x09
+
+    /// Resolves the virtual key code that produces `"v"` on the active keyboard
+    /// layout (Dvorak, Colemak, AZERTY, Norwegian, QWERTY, etc.) via Carbon's
+    /// `TISCopyCurrentKeyboardLayoutInputSource` + `UCKeyTranslate`.
+    /// Call on the main thread when invoking TIS APIs.
+    static func vKeyCode() -> CGKeyCode {
+        if let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+           let code = resolveKeyCode(for: "v", source: source) {
+            return code
+        }
+        if let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
+           let code = resolveKeyCode(for: "v", source: source) {
+            return code
+        }
+        return fallbackVKeyCode
+    }
+
+    static func resolveKeyCode(for character: Character, source: TISInputSource) -> CGKeyCode? {
+        guard let rawPtr = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {
+            return nil
+        }
+        let cfData = Unmanaged<CFData>.fromOpaque(rawPtr).takeUnretainedValue()
+        let data = cfData as Data
+        return resolveKeyCode(for: character, layoutData: data, keyboardType: UInt32(LMGetKbdType()))
+    }
+
+    /// Pure key-layout table lookup using `UCKeyTranslate` across all 128 ANSI/ISO
+    /// virtual key codes with no modifiers.
+    static func resolveKeyCode(
+        for character: Character,
+        layoutData: Data,
+        keyboardType: UInt32
+    ) -> CGKeyCode? {
+        let target = String(character).lowercased()
+        guard !target.isEmpty, layoutData.count >= MemoryLayout<UCKeyboardLayout>.size else {
+            return nil
+        }
+
+        return layoutData.withUnsafeBytes { rawBuffer -> CGKeyCode? in
+            guard let baseAddress = rawBuffer.baseAddress else { return nil }
+            let layoutPtr = baseAddress.assumingMemoryBound(to: UCKeyboardLayout.self)
+
+            for keyCode in UInt16(0)..<UInt16(128) {
+                var deadKeyState: UInt32 = 0
+                var chars = [UniChar](repeating: 0, count: 4)
+                var actualLength = 0
+                let status = UCKeyTranslate(
+                    layoutPtr,
+                    keyCode,
+                    UInt16(kUCKeyActionDisplay),
+                    0,
+                    keyboardType,
+                    OptionBits(kUCKeyTranslateNoDeadKeysBit),
+                    &deadKeyState,
+                    chars.count,
+                    &actualLength,
+                    &chars
+                )
+                guard status == noErr, actualLength > 0 else { continue }
+                let translated = String(utf16CodeUnits: chars, count: actualLength).lowercased()
+                if translated == target {
+                    return CGKeyCode(keyCode)
+                }
+            }
+            return nil
+        }
+    }
+}
+
+// MARK: - Bulletproof Paste Engine
+
+/// Posts an isolated, layout-aware `⌘V` via `.privateState` after waiting for
+/// any conflicting physical modifiers (`⌥`/`⌃`/`Fn`/`⇧`) to release, and
+/// restores the previous clipboard after 450 ms (guarded by `changeCount`).
+enum BulletproofPaste {
+    static let maxModifierWaitSeconds: TimeInterval = 0.120
+    static let modifierPollIntervalSeconds: TimeInterval = 0.010
+    static let clipboardRestoreDelaySeconds: TimeInterval = 0.450
+
+    /// Non-Cmd modifiers that would corrupt a synthetic `⌘V` into `⌘⌥V`, `⌘⌃V`,
+    /// `⌘FnV`, or `⌘⇧V` if still physically held at paste time.
+    static let conflictingModifiers: CGEventFlags = [
+        .maskAlternate,
+        .maskControl,
+        .maskSecondaryFn,
+        .maskShift,
+    ]
+
+    struct KeyEventStep: Equatable {
+        let virtualKey: CGKeyCode
+        let keyDown: Bool
+        let flags: CGEventFlags
+    }
+
+    static func hasConflictingModifiers(_ flags: CGEventFlags) -> Bool {
+        !flags.intersection(conflictingModifiers).isEmpty
+    }
+
+    /// Explicit 4-step sequence: Cmd down -> V down -> V up -> Cmd up.
+    static func pasteKeySequence(vKeyCode: CGKeyCode) -> [KeyEventStep] {
+        let cmdKey = CGKeyCode(kVK_Command)
+        return [
+            KeyEventStep(virtualKey: cmdKey, keyDown: true, flags: .maskCommand),
+            KeyEventStep(virtualKey: vKeyCode, keyDown: true, flags: .maskCommand),
+            KeyEventStep(virtualKey: vKeyCode, keyDown: false, flags: .maskCommand),
+            KeyEventStep(virtualKey: cmdKey, keyDown: false, flags: []),
+        ]
+    }
+
+    /// Polls `flagsProvider` until no conflicting modifiers remain or `maxWait`
+    /// elapses. Returns the total elapsed wait time.
+    @discardableResult
+    static func waitForModifiersToRelease(
+        maxWait: TimeInterval = maxModifierWaitSeconds,
+        pollInterval: TimeInterval = modifierPollIntervalSeconds,
+        flagsProvider: () -> CGEventFlags = { CGEventSource.flagsState(.hidSystemState) },
+        now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+    ) -> TimeInterval {
+        let start = now()
+        while hasConflictingModifiers(flagsProvider()) {
+            let elapsed = now() - start
+            if elapsed >= maxWait {
+                return elapsed
+            }
+            let remaining = maxWait - elapsed
+            sleep(min(pollInterval, remaining))
+        }
+        return now() - start
+    }
+
+    private static let pasteQueue = DispatchQueue(
+        label: "com.whispy.bulletproof-paste",
+        qos: .userInteractive
+    )
+
+    /// Copies `text` to `NSPasteboard.general`, waits off-main up to 120 ms for
+    /// conflicting modifiers to release, posts explicit `.privateState` `⌘V`,
+    /// and restores the prior clipboard 450 ms later if untouched.
+    static func pastePreservingClipboard(
+        _ text: String,
+        pasteboard: NSPasteboard = .general
+    ) {
+        guard !text.isEmpty else { return }
+
+        // Resolve V keycode on main thread (Carbon TIS is main-thread-affine).
+        let resolvedVKey: CGKeyCode = Thread.isMainThread
+            ? KeyboardLayout.vKeyCode()
+            : DispatchQueue.main.sync { KeyboardLayout.vKeyCode() }
+
+        let snapshot = PasteboardSnapshot(pasteboard: pasteboard)
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        let whispyChangeCount = pasteboard.changeCount
+        let steps = pasteKeySequence(vKeyCode: resolvedVKey)
+
+        pasteQueue.async {
+            _ = waitForModifiersToRelease()
+
+            let source = CGEventSource(stateID: .privateState)
+            for step in steps {
+                guard let event = CGEvent(
+                    keyboardEventSource: source,
+                    virtualKey: step.virtualKey,
+                    keyDown: step.keyDown
+                ) else { continue }
+                event.flags = step.flags
+                event.post(tap: .cghidEventTap)
+            }
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + clipboardRestoreDelaySeconds) {
+                guard pasteboard.changeCount == whispyChangeCount,
+                      pasteboard.string(forType: .string) == text else { return }
+                snapshot.restore(to: pasteboard)
+            }
+        }
+    }
+}
+
+// MARK: - Focused Context & Insertion Session
 
 /// Context captured before Whispy's overlay appears. Raw field text is
 /// held only for the lifetime of one recording and is never logged.
@@ -22,6 +208,12 @@ final class FocusedFieldSession {
 
     let context: FocusedContext
     private(set) var strategy: Strategy
+    /// Records which strategy actually delivered the final transcript commit.
+    private(set) var committedStrategy: Strategy = .overlayOnly
+
+    var didCommitViaFinalPaste: Bool {
+        committedStrategy == .finalPaste
+    }
 
     private let application: NSRunningApplication?
     private let applicationElement: AXUIElement?
@@ -35,14 +227,44 @@ final class FocusedFieldSession {
     static func capture(insertionEnabled: Bool) -> FocusedFieldSession {
         guard AXIsProcessTrusted(),
               let application = NSWorkspace.shared.frontmostApplication else {
-            return FocusedFieldSession.empty()
+            let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+            return FocusedFieldSession.empty(bundleID: bundleID)
         }
 
+        let bundleID = application.bundleIdentifier ?? ""
         let appElement = AXUIElementCreateApplication(application.processIdentifier)
         AXUIElementSetMessagingTimeout(appElement, 0.12)
         let contextDeadline = CFAbsoluteTimeGetCurrent() + 0.18
+
         guard let field: AXUIElement = copyAttribute(appElement, kAXFocusedUIElementAttribute) else {
-            return FocusedFieldSession.empty(bundleID: application.bundleIdentifier ?? "")
+            let fallbackStrategy = chooseFallbackStrategyWithoutFocusedElement(
+                insertionEnabled: insertionEnabled,
+                frontmostBundleID: bundleID,
+                ownBundleID: Bundle.main.bundleIdentifier
+            )
+            let window: AXUIElement? = CFAbsoluteTimeGetCurrent() < contextDeadline
+                ? copyAttribute(appElement, kAXFocusedWindowAttribute)
+                : nil
+            let title: String = window.flatMap { copyAttribute($0, kAXTitleAttribute) } ?? ""
+            NSLog("Whispy insertion strategy (no AX focused element): %@", fallbackStrategy.diagnosticName)
+            return FocusedFieldSession(
+                context: FocusedContext(
+                    bundleID: bundleID,
+                    windowTitle: title.utf8Prefix(maxBytes: 256),
+                    textBeforeCursor: "",
+                    textAfterCursor: "",
+                    selectedText: "",
+                    isSecure: false
+                ),
+                strategy: fallbackStrategy,
+                application: fallbackStrategy == .finalPaste ? application : nil,
+                applicationElement: fallbackStrategy == .finalPaste ? appElement : nil,
+                field: nil,
+                expectedValue: nil,
+                managedRange: nil,
+                expectedSelection: nil,
+                managedText: ""
+            )
         }
 
         let secure = isSecureField(field)
@@ -50,7 +272,7 @@ final class FocusedFieldSession {
             NSLog("Whispy insertion strategy: %@", Strategy.overlayOnly.diagnosticName)
             return FocusedFieldSession(
                 context: FocusedContext(
-                    bundleID: application.bundleIdentifier ?? "",
+                    bundleID: bundleID,
                     windowTitle: "",
                     textBeforeCursor: "",
                     textAfterCursor: "",
@@ -100,7 +322,7 @@ final class FocusedFieldSession {
         NSLog("Whispy insertion strategy: %@", strategy.diagnosticName)
         return FocusedFieldSession(
             context: FocusedContext(
-                bundleID: retrievalTimedOut ? "" : (application.bundleIdentifier ?? ""),
+                bundleID: bundleID,
                 windowTitle: retrievalTimedOut ? "" : boundedTitle,
                 textBeforeCursor: retrievalTimedOut ? "" : before,
                 textAfterCursor: retrievalTimedOut ? "" : after,
@@ -121,6 +343,23 @@ final class FocusedFieldSession {
     static func chooseStrategy(insertionEnabled: Bool, secure: Bool, supportsManagedRange: Bool) -> Strategy {
         if !insertionEnabled || secure { return .overlayOnly }
         return supportsManagedRange ? .managedRange : .finalPaste
+    }
+
+    /// Fallback strategy when `kAXFocusedUIElementAttribute` fails (common in
+    /// Electron, terminals, Chromium webviews, and custom toolkits): allow
+    /// `.finalPaste` whenever `autoPaste` is enabled and the frontmost app is
+    /// not Whispy itself.
+    static func chooseFallbackStrategyWithoutFocusedElement(
+        insertionEnabled: Bool,
+        frontmostBundleID: String?,
+        ownBundleID: String?
+    ) -> Strategy {
+        guard insertionEnabled else { return .overlayOnly }
+        if let frontmost = frontmostBundleID, !frontmost.isEmpty,
+           let own = ownBundleID, frontmost == own {
+            return .overlayOnly
+        }
+        return .finalPaste
     }
 
     private static func empty(bundleID: String = "") -> FocusedFieldSession {
@@ -168,28 +407,43 @@ final class FocusedFieldSession {
 
     /// Replace only text previously owned by this session. Any focus,
     /// selection, process, or content mismatch permanently detaches it.
-    func apply(text: String, isFinal: Bool) {
-        guard !detached else { return }
+    /// Returns the strategy that actually delivered text on this call.
+    @discardableResult
+    func apply(text: String, isFinal: Bool) -> Strategy {
+        guard !detached else { return .overlayOnly }
         switch strategy {
         case .managedRange:
             guard replaceManagedRange(with: text) else {
                 detach(reason: "managed-range ownership changed")
-                return
+                return .overlayOnly
             }
+            if isFinal {
+                committedStrategy = .managedRange
+            }
+            return .managedRange
         case .finalPaste:
-            guard isFinal else { return }
+            guard isFinal else { return .overlayOnly }
+            guard !text.isEmpty else {
+                detach(reason: "empty final transcript")
+                return .overlayOnly
+            }
             guard stillOwnsOriginalFocus() else {
                 detach(reason: "original field lost focus")
-                return
+                return .overlayOnly
             }
             guard stillMatchesOriginalField() else {
                 detach(reason: "original field contents or selection changed")
-                return
+                return .overlayOnly
             }
-            pasteOncePreservingClipboard(text)
+            BulletproofPaste.pastePreservingClipboard(text)
+            committedStrategy = .finalPaste
             detach(reason: "final paste completed")
+            return .finalPaste
         case .overlayOnly:
-            return
+            if isFinal {
+                committedStrategy = .overlayOnly
+            }
+            return .overlayOnly
         }
     }
 
@@ -230,8 +484,21 @@ final class FocusedFieldSession {
 
     private func stillOwnsOriginalFocus() -> Bool {
         guard let application, !application.isTerminated,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier,
-              let applicationElement, let field,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier else {
+            return false
+        }
+        guard let field else {
+            // Fallback final-paste session (no AX focused element exposed at capture):
+            // verify original app is still frontmost and that focus hasn't moved into
+            // a secure password field.
+            if let applicationElement,
+               let focused: AXUIElement = copyAttribute(applicationElement, kAXFocusedUIElementAttribute),
+               isSecureField(focused) {
+                return false
+            }
+            return true
+        }
+        guard let applicationElement,
               let focused: AXUIElement = copyAttribute(applicationElement, kAXFocusedUIElementAttribute) else {
             return false
         }
@@ -239,7 +506,9 @@ final class FocusedFieldSession {
     }
 
     private func stillMatchesOriginalField() -> Bool {
-        guard let field else { return false }
+        guard let field else {
+            return expectedValue == nil && expectedSelection == nil
+        }
         let currentValue: String? = copyAttribute(field, kAXValueAttribute)
         let currentSelection = copyRange(field, kAXSelectedTextRangeAttribute)
         return insertionStateMatches(
@@ -248,29 +517,6 @@ final class FocusedFieldSession {
             expectedSelection: expectedSelection,
             currentSelection: currentSelection
         )
-    }
-
-    private func pasteOncePreservingClipboard(_ text: String) {
-        guard !text.isEmpty else { return }
-        let pasteboard = NSPasteboard.general
-        let snapshot = PasteboardSnapshot(pasteboard: pasteboard)
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
-        let whispyChangeCount = pasteboard.changeCount
-
-        let source = CGEventSource(stateID: .hidSystemState)
-        let down = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true)
-        let up = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false)
-        down?.flags = .maskCommand
-        up?.flags = .maskCommand
-        down?.post(tap: .cghidEventTap)
-        up?.post(tap: .cghidEventTap)
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            guard pasteboard.changeCount == whispyChangeCount,
-                  pasteboard.string(forType: .string) == text else { return }
-            snapshot.restore(to: pasteboard)
-        }
     }
 }
 

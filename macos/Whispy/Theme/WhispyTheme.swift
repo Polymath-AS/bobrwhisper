@@ -404,6 +404,8 @@ struct WhispyDivider: View {
 enum HotkeyKeycaps {
     static func tokens(for combo: String) -> [String] {
         switch combo {
+        case "fn": return ["fn"]
+        case "right_option": return ["Right ⌥"]
         case "fn+option": return ["fn", "⌥"]
         case "fn+option+cmd": return ["fn", "⌥", "⌘"]
         case "fn+cmd": return ["fn", "⌘"]
@@ -415,6 +417,8 @@ enum HotkeyKeycaps {
 
     static func displayLabel(for combo: String) -> String {
         switch combo {
+        case "fn": return "Fn / Globe"
+        case "right_option": return "Right Option (Right ⌥)"
         case "fn+option": return "Fn + Option (⌥)"
         case "fn+option+cmd": return "Fn + Option (⌥) + Command (⌘)"
         case "fn+cmd": return "Fn + Command (⌘)"
@@ -425,12 +429,14 @@ enum HotkeyKeycaps {
     }
 
     static let allCombos: [String] = [
+        "fn",
+        "right_option",
         "option+space",
         "fn+option",
-        "fn+option+cmd",
-        "fn+cmd",
         "option+cmd",
         "control+option",
+        "fn+cmd",
+        "fn+option+cmd",
     ]
 }
 

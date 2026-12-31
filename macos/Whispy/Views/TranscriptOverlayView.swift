@@ -186,7 +186,7 @@ struct NotchOverlayView: View {
 
                 Spacer(minLength: 0)
 
-                if autoPasteEnabled {
+                if appState.lastCommitUsedFinalPaste {
                     Text("⌘Z to undo")
                 }
             }
@@ -208,7 +208,7 @@ struct NotchOverlayView: View {
 
     private var activeStateLabel: String {
         switch appState.status {
-        case .recording: return "LIVE"
+        case .recording: return appState.isRecordingLocked ? "LOCKED" : "LIVE"
         case .transcribing, .formatting: return "SETTLING"
         case .error: return "ERROR"
         default: return "READY"

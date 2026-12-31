@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import AVFoundation
 import Combine
+import CoreGraphics
 import Foundation
 
 /// Tri-state for OS-granted privacy permissions.
@@ -16,15 +17,20 @@ enum PermissionState: Equatable {
     case notDetermined
 }
 
-/// Tracks Microphone (mandatory) and Accessibility (auto-paste only) permissions.
+/// Tracks Microphone (mandatory), Accessibility (auto-paste & swallowing
+/// `CGEventTap`), and Input Monitoring (`CGPreflightListenEventAccess` recovery)
+/// permissions.
 ///
-/// macOS does not deliver a reliable signal when the user changes a TCC entry
-/// in System Settings, so we re-poll on app activation and on a coarse fallback
-/// timer. This coordinator deliberately knows nothing about the Zig core or the
-/// `whispy_app_t` lifecycle; it is a pure SwiftUI/AppKit concern.
+/// Tightens polling to `0.35 s` while `isOnboardingActive == true` so granted
+/// toggles auto-advance without requiring a manual "Refresh" click, and relaxes
+/// to `2.0 s` when idle.
 final class PermissionsCoordinator: ObservableObject {
+    static let activeOnboardingPollInterval: TimeInterval = 0.35
+    static let idlePollInterval: TimeInterval = 2.0
+
     @Published private(set) var microphone: PermissionState = .notDetermined
     @Published private(set) var accessibility: PermissionState = .notDetermined
+    @Published private(set) var inputMonitoring: PermissionState = .notDetermined
 
     private static let onboardingCompletedKey = "hasCompletedOnboarding"
 
@@ -34,12 +40,27 @@ final class PermissionsCoordinator: ObservableObject {
 
     var micGranted: Bool { microphone == .granted }
     var accessibilityGranted: Bool { accessibility == .granted }
+    var inputMonitoringGranted: Bool { inputMonitoring == .granted }
+
+    /// Surface an inline Input Monitoring recovery hint only when Accessibility
+    /// is granted yet macOS still reports `CGPreflightListenEventAccess() == false`.
+    var needsInputMonitoringRecovery: Bool {
+        accessibilityGranted && !inputMonitoringGranted
+    }
 
     /// True when the dashboard should render the onboarding flow instead of
     /// the transcript table. Mandatory permission missing OR the user has
-    /// never completed the flow. Settings surfaces optional regression
-    /// (accessibility only) inline rather than blocking the dashboard.
-    @Published var isOnboardingActive: Bool = false
+    /// never completed the flow.
+    @Published var isOnboardingActive: Bool = false {
+        didSet {
+            guard isOnboardingActive != oldValue else { return }
+            reschedulePollTimer()
+        }
+    }
+
+    var currentPollInterval: TimeInterval {
+        isOnboardingActive ? Self.activeOnboardingPollInterval : Self.idlePollInterval
+    }
 
     /// Whether the dashboard should auto-show on launch (because onboarding
     /// needs to run). Independent of `isOnboardingActive` so we can decide
@@ -51,6 +72,7 @@ final class PermissionsCoordinator: ObservableObject {
 
     func beginOnboarding() {
         isOnboardingActive = true
+        refresh()
     }
 
     func finishOnboarding() {
@@ -58,20 +80,24 @@ final class PermissionsCoordinator: ObservableObject {
         isOnboardingActive = false
     }
 
+    private let observeSystem: Bool
     private var pollTimer: Timer?
     private var activationObserver: NSObjectProtocol?
     private var workspaceObserver: NSObjectProtocol?
 
-    init() {
+    init(observeSystem: Bool = true) {
+        self.observeSystem = observeSystem
         refresh()
-        startObserving()
+        if observeSystem {
+            startObserving()
+        }
     }
 
     deinit {
         stopObserving()
     }
 
-    /// Re-read both permissions from the OS. Cheap; safe to call from a timer.
+    /// Re-read permissions from the OS. Cheap; safe to call from a timer.
     func refresh() {
         let newMic: PermissionState
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
@@ -82,10 +108,25 @@ final class PermissionsCoordinator: ObservableObject {
         }
 
         let newAX: PermissionState = AXIsProcessTrusted() ? .granted : .denied
+        let newInputMonitoring: PermissionState = CGPreflightListenEventAccess() ? .granted : .denied
 
         if newMic != microphone { microphone = newMic }
         if newAX != accessibility { accessibility = newAX }
+        if newInputMonitoring != inputMonitoring { inputMonitoring = newInputMonitoring }
     }
+
+    #if DEBUG
+    /// Deterministic state injection for previews and visual verification.
+    func applyPreviewPermissions(
+        microphone: PermissionState,
+        accessibility: PermissionState,
+        inputMonitoring: PermissionState = .granted
+    ) {
+        self.microphone = microphone
+        self.accessibility = accessibility
+        self.inputMonitoring = inputMonitoring
+    }
+    #endif
 
     /// Triggers the system microphone prompt. Only effective in `notDetermined`;
     /// after a denial the user has to toggle it in System Settings, so callers
@@ -111,6 +152,12 @@ final class PermissionsCoordinator: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
+    func openInputMonitoringSettings() {
+        _ = CGRequestListenEventAccess()
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") else { return }
+        NSWorkspace.shared.open(url)
+    }
+
     func markOnboardingComplete() {
         UserDefaults.standard.set(true, forKey: Self.onboardingCompletedKey)
     }
@@ -122,9 +169,6 @@ final class PermissionsCoordinator: ObservableObject {
     // MARK: - Observation
 
     private func startObserving() {
-        // App activation is the most common moment for the user to flip back
-        // from System Settings. AppKit fires this even for our own app
-        // returning from background.
         activationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
@@ -133,8 +177,6 @@ final class PermissionsCoordinator: ObservableObject {
             self?.refresh()
         }
 
-        // Workspace activation catches the case where another app (e.g., System
-        // Settings itself) becomes active and back without us regaining focus.
         workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
@@ -143,20 +185,28 @@ final class PermissionsCoordinator: ObservableObject {
             self?.refresh()
         }
 
-        // TCC changes don't always fire a usable notification. A 2 s coarse
-        // poll covers the gap; cost is negligible since `AXIsProcessTrusted`
-        // and `AVCaptureDevice.authorizationStatus` are both in-process reads.
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        reschedulePollTimer()
+    }
+
+    private func reschedulePollTimer() {
+        guard observeSystem else { return }
+        pollTimer?.invalidate()
+        let interval = currentPollInterval
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             self?.refresh()
         }
+        RunLoop.main.add(timer, forMode: .common)
+        pollTimer = timer
     }
 
     private func stopObserving() {
         if let obs = activationObserver {
             NotificationCenter.default.removeObserver(obs)
+            activationObserver = nil
         }
         if let obs = workspaceObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            workspaceObserver = nil
         }
         pollTimer?.invalidate()
         pollTimer = nil

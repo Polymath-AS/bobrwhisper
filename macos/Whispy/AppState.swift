@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Foundation
 import Combine
 import WhispyKit
@@ -14,15 +15,25 @@ class AppState: ObservableObject {
     static let dictationModeKey = "dictationMode"
     static let whisperModeKey = "whisperMode"
     static let cleanupModelIDKey = "cleanupModelID"
+    static let smartAppStyleKey = "smartAppStyle"
+    static let recordingAudioBehaviorKey = "recordingAudioBehavior"
+    static let soundCuesEnabledKey = "soundCuesEnabled"
 
     @Published private(set) var status: Status = .idle
     @Published private(set) var isRecording: Bool = false
+    @Published private(set) var isRecordingLocked: Bool = false
     /// Committed transcript prefix that will not be revised.
     @Published private(set) var stableTranscript: String = ""
     /// Live hypothesis suffix still being decoded or cleaned.
     @Published private(set) var unstableTranscript: String = ""
     @Published private(set) var lastTranscript: String = ""
     @Published private(set) var lastTargetAppName: String?
+    /// True only when the most recent finalized commit used single-shot `.finalPaste`
+    /// (so `⌘Z to undo` is accurate).
+    @Published private(set) var lastCommitUsedFinalPaste: Bool = false
+    @Published private(set) var lastCommitStrategy: FocusedFieldSession.Strategy = .overlayOnly
+    /// Effective dictation mode for the active recording session (reflects Smart app style).
+    @Published private(set) var activeRecordingMode: DictationMode?
     @Published private(set) var recordingElapsedSeconds: Int = 0
     @Published private(set) var errorMessage: String?
     /// Non-fatal advisory text (stuck mic, Bluetooth mic, etc.). Cleared
@@ -63,6 +74,33 @@ class AppState: ObservableObject {
             persistSettings()
         }
     }
+    static func initialSmartAppStyle(defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: smartAppStyleKey) != nil {
+            return defaults.bool(forKey: smartAppStyleKey)
+        }
+        return true
+    }
+
+    @Published var smartAppStyle: Bool = AppState.initialSmartAppStyle() {
+        didSet {
+            UserDefaults.standard.set(smartAppStyle, forKey: AppState.smartAppStyleKey)
+        }
+    }
+
+    @Published var recordingAudioBehavior: RecordingAudioBehavior = RecordingAudioBehavior.fromStoredValue(
+        UserDefaults.standard.string(forKey: AppState.recordingAudioBehaviorKey)
+    ) {
+        didSet {
+            UserDefaults.standard.set(recordingAudioBehavior.rawValue, forKey: AppState.recordingAudioBehaviorKey)
+        }
+    }
+
+    @Published var soundCuesEnabled: Bool = UserDefaults.standard.bool(forKey: AppState.soundCuesEnabledKey) {
+        didSet {
+            UserDefaults.standard.set(soundCuesEnabled, forKey: AppState.soundCuesEnabledKey)
+        }
+    }
+
     static func initialUseLLMFormatting(defaults: UserDefaults = .standard) -> Bool {
         if defaults.object(forKey: useLLMFormattingKey) != nil {
             return defaults.bool(forKey: useLLMFormattingKey)
@@ -90,6 +128,9 @@ class AppState: ObservableObject {
     }
 
     var overlayController: OverlayPanelController?
+    var onRecordingEnded: (() -> Void)?
+    let audioController = RecordingAudioController()
+    let soundCuePlayer = TactileSoundCuePlayer()
 
     private var app: whispy_app_t?
     private var audioLevelTimer: Timer?
@@ -193,6 +234,44 @@ class AppState: ObservableObject {
         availableModels.first { $0.id == id }
     }
 
+    /// Preferred starter speech model for background download during onboarding:
+    /// TinyASR English first (~38 MB, instant streaming), else first downloadable model.
+    var recommendedStarterModel: SpeechModelDescriptor? {
+        if let tiny = availableModels.first(where: { $0.id == "tinyasr-en" && $0.downloadURL != nil }) {
+            return tiny
+        }
+        if let tinyRuntime = availableModels.first(where: { $0.runtime == .tinyasr && $0.downloadURL != nil }) {
+            return tinyRuntime
+        }
+        if let small = availableModels.first(where: { $0.id == "whisper-small" && $0.downloadURL != nil }) {
+            return small
+        }
+        return availableModels.first(where: { $0.downloadURL != nil })
+    }
+
+    /// Kicks off a non-blocking background download of the recommended starter
+    /// speech model if no speech model is loaded or installed yet.
+    func ensureStarterModelDownloadingIfNeeded() {
+        guard !isModelLoaded, !isLoadingModel, !isDownloading else { return }
+        if availableModels.contains(where: { modelExists($0) }) {
+            loadDefaultModel()
+            return
+        }
+        guard let starter = recommendedStarterModel else { return }
+        selectedModelID = starter.id
+        downloadModel(starter)
+    }
+
+    /// Short uppercase label for the currently downloading speech model (e.g. `"TINYASR"`).
+    var downloadingModelShortLabel: String {
+        guard let id = downloadingModelID else { return "MODEL" }
+        if id.contains("tinyasr") { return "TINYASR" }
+        if let model = resolveModel(id: id) {
+            return model.cleanDisplayName.uppercased()
+        }
+        return "MODEL"
+    }
+
     func createApp() {
         let modelsDir = modelsDirectory.path
 
@@ -234,8 +313,11 @@ class AppState: ObservableObject {
                 appState.stableTranscript = isFinal ? transcript : stable
                 appState.unstableTranscript = isFinal ? "" : unstable
                 appState.lastTranscript = transcript
-                appState.focusedFieldSession?.apply(text: transcript, isFinal: isFinal)
+                let appliedStrategy = appState.focusedFieldSession?.apply(text: transcript, isFinal: isFinal) ?? .overlayOnly
                 if isFinal {
+                    appState.lastCommitStrategy = appliedStrategy
+                    appState.lastCommitUsedFinalPaste = (appliedStrategy == .finalPaste)
+                    appState.activeRecordingMode = nil
                     let finalTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !finalTranscript.isEmpty {
                         // Zig owns persistence of raw and final text. Swift only
@@ -363,6 +445,8 @@ class AppState: ObservableObject {
     }
 
     func destroyApp() {
+        audioController.endRecording(synchronous: true)
+        soundCuePlayer.shutdownNow()
         if let app = app {
             whispy_app_free(app)
             self.app = nil
@@ -421,17 +505,21 @@ class AppState: ObservableObject {
         }
     }
 
-    func startRecording() {
+    func startRecording(locked: Bool = false) {
         guard let app = app else { return }
         guard !isRecording, status != .transcribing, status != .formatting else { return }
 
         let autoPasteEnabled = (UserDefaults.standard.object(forKey: "autoPaste") as? Bool) ?? true
         let fieldSession = FocusedFieldSession.capture(insertionEnabled: autoPasteEnabled)
         let context = fieldSession.context
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let resolvedBundleID = !context.bundleID.isEmpty
+            ? context.bundleID
+            : (frontApp?.bundleIdentifier ?? "")
 
         let strings = [
             strdup("en"),
-            strdup(context.bundleID),
+            strdup(resolvedBundleID),
             strdup(context.windowTitle),
             strdup(context.textBeforeCursor),
             strdup(context.textAfterCursor),
@@ -447,7 +535,12 @@ class AppState: ObservableObject {
         recordingContext.selected_text = UnsafePointer(strings[5])
         recordingContext.is_secure = context.isSecure
 
-        let params = dictationMode.recordingParameters(
+        let effectiveMode = AppStyleResolver.effectiveMode(
+            userDefault: dictationMode,
+            bundleID: resolvedBundleID,
+            smartAppStyleEnabled: smartAppStyle
+        )
+        let params = effectiveMode.recordingParameters(
             tone: tone,
             useLLMFormatting: useLLMFormatting,
             hasInstalledCleanupModel: hasInstalledCleanupModel,
@@ -468,7 +561,6 @@ class AppState: ObservableObject {
             activeSessionID = sessionID
             latestSessionRevision = 0
             focusedFieldSession = fieldSession
-            let frontApp = NSWorkspace.shared.frontmostApplication
             if frontApp?.bundleIdentifier != Bundle.main.bundleIdentifier {
                 lastTargetAppName = frontApp?.localizedName
             } else {
@@ -477,11 +569,19 @@ class AppState: ObservableObject {
             recordingStartDate = Date()
             recordingElapsedSeconds = 0
             isRecording = true
+            isRecordingLocked = locked
+            activeRecordingMode = effectiveMode
+            lastCommitUsedFinalPaste = false
+            lastCommitStrategy = .overlayOnly
             stableTranscript = ""
             unstableTranscript = ""
             lastTranscript = ""
             overlayController?.show()
             startAudioLevelPolling()
+            audioController.beginRecording(behavior: recordingAudioBehavior)
+            if soundCuesEnabled {
+                soundCuePlayer.play(.start)
+            }
         } else {
             fieldSession.detach()
         }
@@ -492,7 +592,13 @@ class AppState: ObservableObject {
 
         stopAudioLevelPolling()
         isRecording = false
+        isRecordingLocked = false
         status = .transcribing
+        audioController.endRecording()
+        if soundCuesEnabled {
+            soundCuePlayer.play(.stop)
+        }
+        onRecordingEnded?()
         let sessionID = activeSessionID
 
         // Stop/transcribe off the main thread so the recording UI can update immediately.
@@ -504,9 +610,58 @@ class AppState: ObservableObject {
                 self?.focusedFieldSession?.detach()
                 self?.focusedFieldSession = nil
                 self?.activeSessionID = 0
+                self?.activeRecordingMode = nil
                 self?.errorMessage = "Failed to transcribe recording"
                 self?.status = .error
             }
+        }
+    }
+
+    /// Cancels the active recording without transcribing or pasting.
+    /// Pass `silent: true` for accidental-tap discards (no cancel sound cue).
+    func cancelRecording(silent: Bool = false) {
+        guard let app = app, isRecording else { return }
+
+        stopAudioLevelPolling()
+        isRecording = false
+        isRecordingLocked = false
+        activeRecordingMode = nil
+        status = .idle
+        stableTranscript = ""
+        unstableTranscript = ""
+        lastTranscript = ""
+        lastCommitUsedFinalPaste = false
+        lastCommitStrategy = .overlayOnly
+
+        let sessionID = activeSessionID
+        activeSessionID = 0
+        focusedFieldSession?.detach(reason: silent ? "accidental-tap cancel" : "cancelled by user")
+        focusedFieldSession = nil
+        overlayController?.hide()
+
+        audioController.endRecording()
+        if !silent && soundCuesEnabled {
+            soundCuePlayer.play(.cancel)
+        }
+        onRecordingEnded?()
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            whispy_recording_cancel(app, sessionID)
+        }
+    }
+
+    /// Re-pastes the most recent dictation via the global `⌥⇧V` shortcut.
+    func pasteLastDictation() {
+        let text = latestTranscriptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            presentWarning("No previous dictation to paste.")
+            return
+        }
+        if AXIsProcessTrusted() {
+            BulletproofPaste.pastePreservingClipboard(text)
+        } else {
+            copyTranscript(text)
+            presentWarning("Copied last dictation — grant Accessibility to auto-paste.")
         }
     }
 
@@ -928,6 +1083,39 @@ struct RecordingParameters: Equatable {
     let autoPunctuate: Bool
     let useLLMFormatting: Bool
     let whisperMode: Bool
+}
+
+// MARK: - Per-App Smart Style Resolution
+
+enum AppStyleResolver {
+    static let codeBundleIDs: Set<String> = [
+        "com.apple.dt.Xcode",
+        "com.microsoft.VSCode",
+        "com.todesktop.230313mzl4w4u92", // Cursor
+        "dev.zed.Zed",
+        "com.mitchellh.ghostty",
+        "com.apple.Terminal",
+        "com.googlecode.iterm2",
+        "net.kovidgoyal.kitty",
+        "org.alacritty",
+    ]
+
+    static func isCodeApplication(bundleID: String) -> Bool {
+        let normalized = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return false }
+        return codeBundleIDs.contains(normalized)
+    }
+
+    /// Automatically selects `Code` style for supported editors & terminals when
+    /// Smart app style is enabled, preserving the user's default everywhere else.
+    static func effectiveMode(
+        userDefault: DictationMode,
+        bundleID: String,
+        smartAppStyleEnabled: Bool
+    ) -> DictationMode {
+        guard smartAppStyleEnabled else { return userDefault }
+        return isCodeApplication(bundleID: bundleID) ? .code : userDefault
+    }
 }
 
 enum DictationMode: String, CaseIterable, Identifiable {

@@ -20,7 +20,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 
     var idealHeight: CGFloat {
         switch self {
-        case .general: return 642
+        case .general: return 684
         case .models: return 684
         case .dictionary: return 538
         case .about: return 564
@@ -69,7 +69,11 @@ struct SettingsView: View {
     @EnvironmentObject var dictionary: DictionaryStore
     @EnvironmentObject var launchAtLogin: LaunchAtLoginController
 
-    @State private var selectedTab: SettingsTab = .general
+    @State private var selectedTab: SettingsTab
+
+    init(initialTab: SettingsTab = .general) {
+        _selectedTab = State(initialValue: initialTab)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -200,9 +204,21 @@ struct GeneralSettingsView: View {
 
                     WhispyDivider().padding(.horizontal, 16)
 
+                    Toggle(isOn: $appState.smartAppStyle) {
+                        rowLabels(
+                            title: "Smart app style",
+                            subtitle: "Use Code style automatically in editors and terminals"
+                        )
+                    }
+                    .toggleStyle(InstrumentToggleStyle())
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+
+                    WhispyDivider().padding(.horizontal, 16)
+
                     settingsRow(
                         title: "Hotkey",
-                        subtitle: "Hold to record, release to transcribe"
+                        subtitle: "Hold to speak · double-tap to lock · Esc to cancel"
                     ) {
                         HStack(spacing: 8) {
                             HStack(spacing: 4) {
@@ -237,6 +253,19 @@ struct GeneralSettingsView: View {
 
                     WhispyDivider().padding(.horizontal, 16)
 
+                    settingsRow(
+                        title: "Paste last dictation",
+                        subtitle: "Re-paste your most recent transcript anywhere"
+                    ) {
+                        HStack(spacing: 4) {
+                            KeycapView(label: "⌥", fontSize: 10.5)
+                            KeycapView(label: "⇧", fontSize: 10.5)
+                            KeycapView(label: "V", fontSize: 10.5)
+                        }
+                    }
+
+                    WhispyDivider().padding(.horizontal, 16)
+
                     settingsRow(title: "Microphone") {
                         sharpMenuPicker(label: selectedMicrophoneName) {
                             Button {
@@ -264,6 +293,40 @@ struct GeneralSettingsView: View {
                         }
                         .disabled(appState.isRecording)
                     }
+
+                    WhispyDivider().padding(.horizontal, 16)
+
+                    settingsRow(
+                        title: "While recording audio",
+                        subtitle: appState.recordingAudioBehavior.subtitle
+                    ) {
+                        sharpMenuPicker(label: appState.recordingAudioBehavior.displayName) {
+                            ForEach(RecordingAudioBehavior.allCases) { behavior in
+                                Button {
+                                    appState.recordingAudioBehavior = behavior
+                                } label: {
+                                    HStack {
+                                        Text(behavior.displayName)
+                                        if appState.recordingAudioBehavior == behavior {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    WhispyDivider().padding(.horizontal, 16)
+
+                    Toggle(isOn: $appState.soundCuesEnabled) {
+                        rowLabels(
+                            title: "Sound cues",
+                            subtitle: "Subtle tactile cues on start, stop, and cancel"
+                        )
+                    }
+                    .toggleStyle(InstrumentToggleStyle())
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
 
                     WhispyDivider().padding(.horizontal, 16)
 
@@ -933,7 +996,7 @@ struct DictionarySettingsView: View {
         VStack(spacing: 0) {
             // Sharp inline add bar
             HStack(spacing: 8) {
-                TextField("Add a word, name or phrase…", text: $newPhrase)
+                TextField("Use -> to replace a word, or => for a snippet", text: $newPhrase)
                     .textFieldStyle(.plain)
                     .font(WhispyFont.ui(12.5))
                     .foregroundStyle(WhispyPalette.ink)
@@ -1022,7 +1085,7 @@ struct DictionarySettingsView: View {
                                 .font(WhispyFont.transcript(18, weight: .regular))
                                 .foregroundStyle(WhispyPalette.ink)
 
-                            Text("Names, acronyms and technical terms get a boost during recognition. Star key terms to keep them prioritized.")
+                            Text("Names, acronyms and technical terms get a boost during recognition. Use -> to replace a word, or => for a snippet. Star key terms to keep them prioritized.")
                                 .font(WhispyFont.ui(11.5))
                                 .foregroundStyle(WhispyPalette.inkMuted)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -1109,9 +1172,21 @@ struct DictionarySettingsView: View {
             .buttonStyle(.plain)
             .help(entry.isStarred ? "Remove priority" : "Prioritize this word")
 
-            Text(entry.phrase)
+            if let trigger = entry.trigger, let target = entry.target {
+                HStack(spacing: 4) {
+                    Text(trigger)
+                        .foregroundStyle(WhispyPalette.inkMuted)
+                    Text("→")
+                        .foregroundStyle(entry.kind == .snippet ? WhispyPalette.accent : WhispyPalette.inkMuted)
+                    Text(target)
+                        .foregroundStyle(inBudget ? WhispyPalette.ink : WhispyPalette.inkMuted)
+                }
                 .font(WhispyFont.mono(11.5, weight: .regular))
-                .foregroundStyle(inBudget ? WhispyPalette.ink : WhispyPalette.inkMuted)
+            } else {
+                Text(entry.phrase)
+                    .font(WhispyFont.mono(11.5, weight: .regular))
+                    .foregroundStyle(inBudget ? WhispyPalette.ink : WhispyPalette.inkMuted)
+            }
 
             Button {
                 dictionary.removeEntry(id: entry.id)

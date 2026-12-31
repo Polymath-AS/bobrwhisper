@@ -26,6 +26,10 @@
 		A100000000000017 /* DailyDriverTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000017 /* DailyDriverTests.swift */; };
 		A100000000000018 /* WhispyTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000018 /* WhispyTheme.swift */; };
 		A100000000000019 /* BrandMarks.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000019 /* BrandMarks.swift */; };
+		A100000000000023 /* HotKeyProcessor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000023 /* HotKeyProcessor.swift */; };
+		A100000000000024 /* AudioFeedback.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000024 /* AudioFeedback.swift */; };
+		A100000000000025 /* HotKeyProcessorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000025 /* HotKeyProcessorTests.swift */; };
+		A100000000000026 /* PasteAndProfileTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000026 /* PasteAndProfileTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -61,6 +65,10 @@
 		A200000000000020 /* Whispy.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Whispy.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A200000000000022 /* WhispyTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = WhispyTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A200000000000021 /* Whispy.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Whispy.entitlements; sourceTree = "<group>"; };
+		A200000000000023 /* HotKeyProcessor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotKeyProcessor.swift; sourceTree = "<group>"; };
+		A200000000000024 /* AudioFeedback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioFeedback.swift; sourceTree = "<group>"; };
+		A200000000000025 /* HotKeyProcessorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotKeyProcessorTests.swift; sourceTree = "<group>"; };
+		A200000000000026 /* PasteAndProfileTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PasteAndProfileTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -98,8 +106,10 @@
 				A200000000000001 /* App.swift */,
 				A200000000000002 /* AppDelegate.swift */,
 				A200000000000003 /* AppState.swift */,
+				A200000000000024 /* AudioFeedback.swift */,
 				A200000000000013 /* ContextInsertion.swift */,
 				A200000000000015 /* DictionaryStore.swift */,
+				A200000000000023 /* HotKeyProcessor.swift */,
 				A200000000000016 /* LaunchAtLoginController.swift */,
 				A200000000000008 /* PermissionsCoordinator.swift */,
 				A400000000000007 /* Theme */,
@@ -133,6 +143,8 @@
 			children = (
 				A200000000000014 /* ContextInsertionTests.swift */,
 				A200000000000017 /* DailyDriverTests.swift */,
+				A200000000000025 /* HotKeyProcessorTests.swift */,
+				A200000000000026 /* PasteAndProfileTests.swift */,
 			);
 			path = WhispyTests;
 			sourceTree = "<group>";
@@ -253,8 +265,10 @@
 				A100000000000001 /* App.swift in Sources */,
 				A100000000000002 /* AppDelegate.swift in Sources */,
 				A100000000000003 /* AppState.swift in Sources */,
+				A100000000000024 /* AudioFeedback.swift in Sources */,
 				A100000000000013 /* ContextInsertion.swift in Sources */,
 				A100000000000015 /* DictionaryStore.swift in Sources */,
+				A100000000000023 /* HotKeyProcessor.swift in Sources */,
 				A100000000000016 /* LaunchAtLoginController.swift in Sources */,
 				A100000000000008 /* PermissionsCoordinator.swift in Sources */,
 				A100000000000007 /* MainWindowView.swift in Sources */,
@@ -273,6 +287,8 @@
 			files = (
 				A100000000000014 /* ContextInsertionTests.swift in Sources */,
 				A100000000000017 /* DailyDriverTests.swift in Sources */,
+				A100000000000025 /* HotKeyProcessorTests.swift in Sources */,
+				A100000000000026 /* PasteAndProfileTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
