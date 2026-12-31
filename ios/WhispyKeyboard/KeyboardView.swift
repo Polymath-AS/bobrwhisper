@@ -6,6 +6,7 @@ final class KeyboardViewModel: ObservableObject {
     @Published var detachedInsertText: String?
     @Published var needsInputModeSwitchKey: Bool = true
     @Published var hasFullAccess: Bool = true
+    @Published var recordingStartedAt: Date?
 
     var onStartWarm: (() -> Void)?
     var onStop: (() -> Void)?
@@ -18,7 +19,14 @@ final class KeyboardViewModel: ObservableObject {
     var onNextKeyboard: (() -> Void)?
 
     func applySnapshot(_ newSnapshot: SharedLiveSnapshot, forceWarm: Bool = false) {
+        let wasRecording = snapshot.isRecording
         snapshot = newSnapshot
+        if newSnapshot.isRecording && !wasRecording {
+            recordingStartedAt = Date()
+        } else if !newSnapshot.isRecording {
+            recordingStartedAt = nil
+        }
+
         if forceWarm || newSnapshot.isRecording || newSnapshot.isHostWarm() {
             isHostWarm = true
         } else {
@@ -28,33 +36,35 @@ final class KeyboardViewModel: ObservableObject {
 
     var activeModelBadge: String {
         guard snapshot.isModelLoaded, let id = snapshot.selectedModelID else {
-            return "No Model"
+            return "NO VOICE"
         }
-        if id.hasPrefix("tinyasr") { return "TinyASR" }
+        if id.hasPrefix("tinyasr") { return "TINYASR" }
         return id
-            .replacingOccurrences(of: "whisper-", with: "Whisper ")
+            .replacingOccurrences(of: "whisper-", with: "WHISPER ")
             .replacingOccurrences(of: ".en", with: " EN")
-            .capitalized
+            .uppercased()
     }
 
     var statusLabel: String {
         if !hasFullAccess {
-            return "Enable Allow Full Access in Keyboard Settings"
+            return "Allow Full Access in Settings"
         }
         if !snapshot.canRecord {
-            return "Open Whispy to load a speech model"
+            return "Set up a voice in Whispy"
         }
         switch snapshot.status {
         case .recording: return "Listening…"
-        case .transcribing: return "Transcribing…"
-        case .formatting: return "Formatting…"
+        case .transcribing: return "Finishing up…"
+        case .formatting: return "Polishing…"
         case .error: return snapshot.warning ?? "Error — open Whispy"
         case .idle, .ready:
-            return isHostWarm ? "Instant dictation ready" : "Tap mic to wake & dictate"
+            return isHostWarm ? "Hold to speak" : "Tap to speak"
         }
     }
 }
 
+/// Panel D: Polymath × Whispy Keyboard — one wide physical keycap with continuous
+/// Breath curve, top right-to-left ticker strip, and sharp ink utility row.
 struct KeyboardView: View {
     @ObservedObject var viewModel: KeyboardViewModel
     @State private var deleteHoldWorkItem: DispatchWorkItem?
@@ -68,215 +78,191 @@ struct KeyboardView: View {
     private static let deleteRepeatIntervalSeconds: TimeInterval = 0.08
 
     var body: some View {
-        VStack(spacing: 8) {
-            topStatusBar
-            transcriptPreviewStrip
-            centerActionRow
-            bottomUtilityRow
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(WhispyTheme.line)
+                .frame(height: 1)
+
+            topTickerStrip
+
+            Rectangle()
+                .fill(WhispyTheme.line)
+                .frame(height: 1)
+
+            VStack(spacing: 10) {
+                physicalDictationKeycap
+                bottomUtilityRow
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
         .frame(maxWidth: .infinity)
-        .frame(height: 232)
-        .background(Color(.systemGroupedBackground))
+        .frame(height: 236)
+        .background(WhispyTheme.surface)
         .onDisappear {
             stopDeleteRepeat()
         }
     }
 
-    // MARK: - Top Status Bar
+    // MARK: - Top Live Ticker Strip
 
-    private var topStatusBar: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(statusDotColor)
-                    .frame(width: 7, height: 7)
-                Text("Whispy")
-                    .font(.caption.weight(.semibold))
+    private var topTickerStrip: some View {
+        let ticker = LiveTickerFormatter.format(
+            stableText: viewModel.snapshot.stableText,
+            unstableText: viewModel.snapshot.unstableText,
+            maxCharacters: 26
+        )
+
+        return HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                SignalLED(color: statusLEDColor, size: 6)
+                Text("\(viewModel.activeModelBadge) · LOCAL")
+                    .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
+                    .lineLimit(1)
             }
 
-            Text(viewModel.activeModelBadge)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(Color(.secondarySystemGroupedBackground))
-                .clipShape(Capsule())
-
-            Spacer(minLength: 4)
+            Spacer(minLength: 6)
 
             if let pending = viewModel.detachedInsertText, !pending.isEmpty {
                 Button {
                     viewModel.onInsertDetached?(pending)
                 } label: {
-                    Label("Insert", systemImage: "text.insert")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Color.accentColor)
-                        .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-            } else if !viewModel.snapshot.canRecord {
-                Link(destination: Self.openAppURL) {
-                    Label("Open App", systemImage: "arrow.up.forward.app")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(Color.accentColor)
+                    Text("INSERT ↵")
+                        .monoSilkscreen(size: 9.5, weight: .semibold, color: WhispyTheme.surface)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
-                        .background(Color.accentColor.opacity(0.12))
-                        .clipShape(Capsule())
+                        .background(
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .fill(WhispyTheme.ink)
+                        )
                 }
-            } else {
-                Text(viewModel.isHostWarm ? "Live" : "Standby")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(viewModel.isHostWarm ? .green : .secondary)
-            }
-        }
-    }
-
-    // MARK: - Live Stable + Unstable Preview Strip
-
-    private var transcriptPreviewStrip: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            if let warning = viewModel.snapshot.warning, !warning.isEmpty {
-                HStack(spacing: 5) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                    Text(warning)
-                        .font(.caption2)
-                        .foregroundStyle(.primary)
+                .buttonStyle(.plain)
+            } else if !ticker.isEmpty {
+                HStack(spacing: 1) {
+                    if ticker.hasLeadingTrim {
+                        Text("… ")
+                            .font(.system(size: 13, weight: .regular, design: .serif))
+                            .foregroundStyle(WhispyTheme.inkMuted)
+                    }
+                    (Text(ticker.committed).foregroundColor(WhispyTheme.ink)
+                        + Text(ticker.partial).foregroundColor(WhispyTheme.ink.opacity(0.45)))
+                        .font(.system(size: 13.5, weight: .regular, design: .serif))
                         .lineLimit(1)
+                    if viewModel.snapshot.isRecording {
+                        Rectangle()
+                            .fill(WhispyTheme.accent)
+                            .frame(width: 1.6, height: 14)
+                            .padding(.leading, 1)
+                    }
                 }
+            } else if let warning = viewModel.snapshot.warning, !warning.isEmpty {
+                Text(warning)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(WhispyTheme.danger)
+                    .lineLimit(1)
             }
 
-            if !viewModel.snapshot.fullText.isEmpty {
-                ScrollView(.vertical, showsIndicators: false) {
-                    (Text(viewModel.snapshot.stableText)
-                        .foregroundColor(.primary)
-                        + Text(viewModel.snapshot.unstableText)
-                        .foregroundColor(.secondary.opacity(0.75)))
-                        .font(.subheadline)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(height: 44)
-            } else {
-                Text(viewModel.statusLabel)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .frame(height: 44)
-            }
+            Text("EN")
+                .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.horizontal, 12)
+        .frame(height: 34)
+        .background(WhispyTheme.surfaceMuted)
     }
 
-    // MARK: - Center Action Row (Visualizer + Mic Pill + Cancel)
+    // MARK: - Wide Physical Dictation Keycap
 
-    private var centerActionRow: some View {
-        HStack(spacing: 12) {
-            if viewModel.snapshot.isRecording {
+    @ViewBuilder
+    private var physicalDictationKeycap: some View {
+        let isRecording = viewModel.snapshot.isRecording
+
+        ZStack(alignment: .topTrailing) {
+            Group {
+                if isRecording {
+                    Button {
+                        viewModel.onStop?()
+                    } label: {
+                        keycapInterior(isRecording: true)
+                    }
+                    .buttonStyle(PolymathKeyPressStyle())
+                } else if !viewModel.snapshot.canRecord {
+                    Link(destination: Self.openAppURL) {
+                        keycapInterior(isRecording: false)
+                    }
+                } else if viewModel.isHostWarm {
+                    Button {
+                        viewModel.onStartWarm?()
+                    } label: {
+                        keycapInterior(isRecording: false)
+                    }
+                    .buttonStyle(PolymathKeyPressStyle())
+                } else {
+                    Link(destination: Self.recordURL) {
+                        keycapInterior(isRecording: false)
+                    }
+                }
+            }
+
+            if isRecording {
                 Button {
                     viewModel.onCancel?()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 40, height: 40)
-                        .background(Color(.secondarySystemGroupedBackground))
-                        .clipShape(Circle())
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(WhispyTheme.inkMuted)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .padding(6)
                 .accessibilityLabel("Cancel dictation")
             }
-
-            micActionControl
-
-            if viewModel.snapshot.isRecording {
-                KeyboardLevelBars(level: viewModel.snapshot.audioLevel)
-                    .frame(width: 44, height: 28)
-            }
         }
-        .frame(height: 48)
+        .frame(maxWidth: .infinity)
+        .frame(height: 128)
     }
 
-    @ViewBuilder
-    private var micActionControl: some View {
-        if viewModel.snapshot.isRecording {
-            Button {
-                viewModel.onStop?()
-            } label: {
-                HStack(spacing: 8) {
-                    RoundedRectangle(cornerRadius: 3)
-                        .fill(Color.white)
-                        .frame(width: 14, height: 14)
-                    Text("Stop")
-                        .font(.headline)
-                        .foregroundStyle(.white)
+    private func keycapInterior(isRecording: Bool) -> some View {
+        VStack(spacing: 14) {
+            LiveBreathWaveView(
+                audioLevel: viewModel.snapshot.audioLevel,
+                isLive: isRecording,
+                strokeColor: WhispyTheme.ink,
+                dotColor: WhispyTheme.accent,
+                lineWidth: 1.7,
+                dotSize: 5.0
+            )
+            .frame(width: 176, height: 32)
+
+            HStack(spacing: 6) {
+                Text(viewModel.statusLabel)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(WhispyTheme.ink)
+
+                if isRecording, let started = viewModel.recordingStartedAt {
+                    Text(timerInterval: started...Date.distantFuture, countsDown: false)
+                        .font(WhispyFont.mono(12, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(WhispyTheme.inkMuted)
                 }
-                .padding(.horizontal, 26)
-                .frame(height: 44)
-                .background(Color.red)
-                .clipShape(Capsule())
-            }
-            .buttonStyle(.plain)
-        } else if !viewModel.snapshot.canRecord {
-            Link(destination: Self.openAppURL) {
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.down.circle")
-                        .font(.headline)
-                    Text("Load Model in Whispy")
-                        .font(.subheadline.weight(.semibold))
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 20)
-                .frame(height: 44)
-                .background(Color.accentColor)
-                .clipShape(Capsule())
-            }
-        } else if viewModel.isHostWarm {
-            // Host background audio session is warm -> zero-app-switch Darwin command.
-            Button {
-                viewModel.onStartWarm?()
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "mic.fill")
-                        .font(.headline)
-                    Text("Dictate")
-                        .font(.headline)
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 28)
-                .frame(height: 44)
-                .background(Color.accentColor)
-                .clipShape(Capsule())
-            }
-            .buttonStyle(.plain)
-        } else {
-            // Cold host -> 100% public SwiftUI Link bootstrap via whispy://record.
-            Link(destination: Self.recordURL) {
-                HStack(spacing: 8) {
-                    Image(systemName: "mic.fill")
-                        .font(.headline)
-                    Text("Dictate")
-                        .font(.headline)
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 28)
-                .frame(height: 44)
-                .background(Color.accentColor)
-                .clipShape(Capsule())
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(WhispyTheme.surfaceMuted)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .strokeBorder(
+                            isRecording ? WhispyTheme.accent : WhispyTheme.lineStrong,
+                            lineWidth: isRecording ? 1.5 : 1.0
+                        )
+                )
+        )
     }
 
-    // MARK: - Bottom Utility Key Row
+    // MARK: - Bottom Utility Row
 
     private var bottomUtilityRow: some View {
         HStack(spacing: 6) {
@@ -285,13 +271,12 @@ struct KeyboardView: View {
                     viewModel.onNextKeyboard?()
                 } label: {
                     Image(systemName: "globe")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .frame(width: 44, height: 38)
-                        .background(Color(.tertiarySystemFill))
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .font(.system(size: 16, weight: .regular))
+                        .foregroundStyle(WhispyTheme.ink)
+                        .frame(width: 46, height: 42)
+                        .background(keycapSurface(fill: WhispyTheme.surfaceMuted, border: WhispyTheme.lineStrong))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PolymathKeyPressStyle())
                 .accessibilityLabel("Next Keyboard")
             }
 
@@ -299,34 +284,24 @@ struct KeyboardView: View {
                 viewModel.onInsertSpace?()
             } label: {
                 Text("space")
-                    .font(.subheadline)
-                    .foregroundStyle(.primary)
+                    .font(.system(size: 14.5, weight: .regular))
+                    .foregroundStyle(WhispyTheme.ink)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 38)
-                    .background(Color(.secondarySystemGroupedBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .frame(height: 42)
+                    .background(keycapSurface(fill: WhispyTheme.surface, border: WhispyTheme.lineStrong))
             }
-            .buttonStyle(.plain)
-
-            Button {
-                viewModel.onInsertReturn?()
-            } label: {
-                Image(systemName: "return")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .frame(width: 56, height: 38)
-                    .background(Color(.tertiarySystemFill))
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Return")
+            .buttonStyle(PolymathKeyPressStyle())
 
             Image(systemName: "delete.left")
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(.primary)
-                .frame(width: 48, height: 38)
-                .background(Color(.tertiarySystemFill))
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .font(.system(size: 16, weight: .regular))
+                .foregroundStyle(WhispyTheme.ink)
+                .frame(width: 46, height: 42)
+                .background(
+                    keycapSurface(
+                        fill: isDeletePressed ? WhispyTheme.line : WhispyTheme.surfaceMuted,
+                        border: WhispyTheme.lineStrong
+                    )
+                )
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { _ in
@@ -338,17 +313,44 @@ struct KeyboardView: View {
                         }
                 )
                 .accessibilityLabel("Delete")
+
+            // Stark Ink Return key matching Panel D
+            Button {
+                viewModel.onInsertReturn?()
+            } label: {
+                Image(systemName: "return")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(WhispyTheme.surface)
+                    .frame(width: 56, height: 42)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(WhispyTheme.ink)
+                    )
+            }
+            .buttonStyle(PolymathKeyPressStyle())
+            .accessibilityLabel("Return")
         }
     }
 
-    private var statusDotColor: Color {
+    private func keycapSurface(fill: Color, border: Color) -> some View {
+        RoundedRectangle(cornerRadius: 4, style: .continuous)
+            .fill(fill)
+            .overlay(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .strokeBorder(border, lineWidth: 1)
+            )
+    }
+
+    private var statusLEDColor: Color {
         switch viewModel.snapshot.status {
-        case .recording: return .red
-        case .transcribing, .formatting: return .blue
-        case .error: return .orange
-        case .idle, .ready: return viewModel.isHostWarm ? .green : .gray
+        case .recording: return WhispyTheme.accent
+        case .transcribing, .formatting: return WhispyTheme.caution
+        case .error: return WhispyTheme.danger
+        case .idle, .ready: return viewModel.isHostWarm ? WhispyTheme.ready : WhispyTheme.lineStrong
         }
     }
+
+    // MARK: - Delete Repeat Handling
 
     private func beginDeletePress() {
         isDeletePressed = true
@@ -391,19 +393,10 @@ struct KeyboardView: View {
     }
 }
 
-private struct KeyboardLevelBars: View {
-    let level: Float
-    private let scales: [CGFloat] = [0.4, 0.7, 1.0, 0.85, 0.65, 0.9, 0.45]
-
-    var body: some View {
-        HStack(spacing: 3) {
-            ForEach(0..<scales.count, id: \.self) { index in
-                let normalized = CGFloat(min(max(level / 0.12, 0.1), 1.0))
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(Color.red)
-                    .frame(width: 3, height: max(4, normalized * 24 * scales[index]))
-                    .animation(.easeOut(duration: 0.08), value: level)
-            }
-        }
+private struct PolymathKeyPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.78 : 1.0)
+            .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
     }
 }

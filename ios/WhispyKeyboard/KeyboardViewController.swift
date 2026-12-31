@@ -156,6 +156,7 @@ final class KeyboardViewController: UIInputViewController {
                 textDocumentProxy.insertText(insertText)
             }
             viewModel.detachedInsertText = nil
+            DarwinNotifier.post(.keyboardConsumed)
         case let .detached(availableText):
             viewModel.detachedInsertText = availableText
         }

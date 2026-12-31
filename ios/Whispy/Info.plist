@@ -17,6 +17,8 @@
 	</array>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Whispy needs microphone access to transcribe your voice locally on-device, including while dictating from the Whispy Keyboard.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

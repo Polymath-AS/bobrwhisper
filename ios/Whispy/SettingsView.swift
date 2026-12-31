@@ -1,147 +1,406 @@
 import SwiftUI
+import UIKit
 
 struct SettingsView: View {
     @EnvironmentObject var appState: AppState
     @Environment(\.dismiss) private var dismiss
+    @State private var showingAllModels: Bool = false
 
-    private var mobileFastModels: [SpeechModelDescriptor] {
-        appState.availableModels.filter { $0.runtime == .tinyasr }
+    private static let featuredModelOrder: [String] = [
+        "tinyasr-en",
+        "whisper-tiny.en",
+        "whisper-base",
+    ]
+
+    private var featuredModels: [SpeechModelDescriptor] {
+        var result: [SpeechModelDescriptor] = []
+        var includedIDs: Set<String> = []
+
+        for id in Self.featuredModelOrder {
+            if let model = appState.availableModels.first(where: { $0.id == id }) {
+                result.append(model)
+                includedIDs.insert(model.id)
+            }
+        }
+
+        for model in appState.availableModels where !includedIDs.contains(model.id) {
+            if appState.modelExists(model)
+                || (appState.selectedModelID == model.id && appState.isModelLoaded)
+                || appState.downloadingModelID == model.id {
+                result.append(model)
+                includedIDs.insert(model.id)
+            }
+        }
+
+        if result.isEmpty {
+            return Array(appState.availableModels.prefix(3))
+        }
+        return result
     }
 
-    private var englishWhisperModels: [SpeechModelDescriptor] {
-        appState.availableModels.filter { $0.runtime != .tinyasr && $0.isEnglishOnly }
+    private var additionalModelCount: Int {
+        max(0, appState.availableModels.count - featuredModels.count)
     }
 
-    private var multilingualWhisperModels: [SpeechModelDescriptor] {
-        appState.availableModels.filter { $0.runtime != .tinyasr && !$0.isEnglishOnly }
+    private var keyboardStepsCompleted: Int {
+        appState.isWhispyKeyboardEnabled ? 2 : 0
     }
 
     var body: some View {
         NavigationStack {
-            List {
-                if !mobileFastModels.isEmpty {
-                    Section {
-                        ForEach(mobileFastModels) { model in
-                            ModelRow(model: model)
-                                .environmentObject(appState)
+            ZStack {
+                WhispyTheme.surface
+                    .ignoresSafeArea()
+
+                VStack(spacing: 0) {
+                    // Stark flat header matching Panel C
+                    ZStack {
+                        Text("Settings")
+                            .font(.system(size: 16.5, weight: .semibold))
+                            .foregroundStyle(WhispyTheme.ink)
+
+                        HStack {
+                            Spacer()
+                            Button("Done") {
+                                dismiss()
+                            }
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(WhispyTheme.ink)
+                            .buttonStyle(.plain)
                         }
-                    } header: {
-                        Text("Recommended for Mobile (Low RAM)")
-                    } footer: {
-                        Text("TinyASR runs streaming on-device with a compact memory footprint ideal for background keyboard dictation.")
                     }
-                }
+                    .padding(.horizontal, 20)
+                    .padding(.top, 16)
+                    .padding(.bottom, 14)
 
-                if !englishWhisperModels.isEmpty {
-                    Section {
-                        ForEach(englishWhisperModels) { model in
-                            ModelRow(model: model)
-                                .environmentObject(appState)
+                    ScrollView(showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 22) {
+                            speechModelsSection
+                            dictationSection
+                            keyboardSetupSection
+                            aboutPolymathSection
                         }
-                    } header: {
-                        Text("English Speech Models")
-                    } footer: {
-                        Text("Compact English-only models offer faster transcription and lower memory use than multilingual models.")
+                        .padding(.horizontal, 20)
+                        .padding(.top, 6)
+                        .padding(.bottom, 32)
                     }
                 }
-
-                Section {
-                    ForEach(multilingualWhisperModels) { model in
-                        ModelRow(model: model)
-                            .environmentObject(appState)
-                    }
-                } header: {
-                    Text("Multilingual Speech Models")
-                } footer: {
-                    Text("Larger models are more accurate but use more memory. Models are stored locally in the shared Whispy App Group container.")
-                }
-
-                transcriptionSection
-                keyboardSection
-                aboutSection
             }
-            .navigationTitle("Settings")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Done") {
-                        dismiss()
-                    }
-                }
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(isPresented: $showingAllModels) {
+                AllModelsView()
+                    .environmentObject(appState)
             }
         }
     }
 
-    private var transcriptionSection: some View {
-        Section {
-            Picker("Tone", selection: $appState.tone) {
-                ForEach(Tone.allCases) { tone in
-                    Label(tone.rawValue, systemImage: tone.icon)
-                        .tag(tone)
-                }
-            }
+    // MARK: - SPEECH MODELS
 
-            Toggle("Remove Filler Words", isOn: $appState.removeFillerWords)
-            Toggle("Auto-Punctuate", isOn: $appState.autoPunctuate)
-            Toggle("Quiet / Whisper Speech", isOn: $appState.whisperMode)
-        } header: {
-            Text("Transcription")
-        } footer: {
-            Text("Quiet Speech lowers VAD sensitivity for soft or whispered dictation.")
-        }
-    }
-
-    private var keyboardSection: some View {
-        Section {
-            VStack(alignment: .leading, spacing: 6) {
-                Label("Enable Whispy Keyboard", systemImage: "keyboard")
-                    .font(.subheadline.weight(.semibold))
-                Text("Go to Settings → General → Keyboard → Keyboards → Add New Keyboard → Whispy, then enable Allow Full Access so the keyboard can receive live local transcripts from Whispy.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.vertical, 4)
-
-            if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
-                Link(destination: settingsURL) {
-                    Label("Open iOS Settings", systemImage: "gear")
-                }
-            }
-        } header: {
-            Text("Live Dictation Keyboard")
-        }
-    }
-
-    private var aboutSection: some View {
-        Section {
+    private var speechModelsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Version")
+                Text("SPEECH MODELS")
+                    .monoSilkscreen(size: 10, weight: .medium, color: WhispyTheme.inkMuted)
                 Spacer()
-                Text("0.1.0")
-                    .foregroundColor(.secondary)
+                Text("ON-DEVICE")
+                    .monoSilkscreen(size: 10, weight: .medium, color: WhispyTheme.inkMuted)
             }
 
-            NavigationLink {
-                AboutView()
-            } label: {
-                Text("About Whispy")
-            }
+            VStack(spacing: 0) {
+                ForEach(Array(featuredModels.enumerated()), id: \.element.id) { index, model in
+                    PolymathModelRow(model: model)
+                        .environmentObject(appState)
 
-            Link(destination: URL(string: "https://github.com/polymath-as/bobrwhisper")!) {
-                HStack {
-                    Text("GitHub")
-                    Spacer()
-                    Image(systemName: "arrow.up.right.square")
-                        .foregroundColor(.secondary)
+                    if index < featuredModels.count - 1 || additionalModelCount > 0 {
+                        rowDivider
+                    }
+                }
+
+                if additionalModelCount > 0 {
+                    Button {
+                        showingAllModels = true
+                    } label: {
+                        HStack {
+                            Text("More voices")
+                                .font(.system(size: 15, weight: .regular))
+                                .foregroundStyle(WhispyTheme.ink)
+                            Spacer()
+                            Text("\(additionalModelCount)")
+                                .font(WhispyFont.mono(11.5, weight: .regular))
+                                .foregroundStyle(WhispyTheme.inkMuted)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(WhispyTheme.inkMuted)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-        } header: {
-            Text("About")
+            .background(groupSurface)
         }
+    }
+
+    // MARK: - DICTATION
+
+    private var dictationSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("DICTATION")
+                .monoSilkscreen(size: 10, weight: .medium, color: WhispyTheme.inkMuted)
+
+            VStack(spacing: 0) {
+                // Tone picker row
+                HStack {
+                    Text("Tone")
+                        .font(.system(size: 15, weight: .regular))
+                        .foregroundStyle(WhispyTheme.ink)
+                    Spacer()
+                    Menu {
+                        ForEach(Tone.allCases) { option in
+                            Button {
+                                appState.tone = option
+                            } label: {
+                                if appState.tone == option {
+                                    Label(option.rawValue, systemImage: "checkmark")
+                                } else {
+                                    Text(option.rawValue)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(appState.tone.rawValue)
+                                .font(.system(size: 14.5, weight: .regular))
+                                .foregroundStyle(WhispyTheme.inkMuted)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(WhispyTheme.inkMuted)
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 13)
+
+                rowDivider
+
+                Toggle("Auto-punctuate", isOn: $appState.autoPunctuate)
+                    .font(.system(size: 15, weight: .regular))
+                    .foregroundStyle(WhispyTheme.ink)
+                    .toggleStyle(InstrumentToggleStyle())
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+
+                rowDivider
+
+                Toggle("Remove filler words", isOn: $appState.removeFillerWords)
+                    .font(.system(size: 15, weight: .regular))
+                    .foregroundStyle(WhispyTheme.ink)
+                    .toggleStyle(InstrumentToggleStyle())
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+
+                rowDivider
+
+                Toggle("Quiet speech", isOn: $appState.whisperMode)
+                    .font(.system(size: 15, weight: .regular))
+                    .foregroundStyle(WhispyTheme.ink)
+                    .toggleStyle(InstrumentToggleStyle())
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+            }
+            .background(groupSurface)
+        }
+    }
+
+    // MARK: - KEYBOARD SETUP
+
+    private var keyboardSetupSection: some View {
+        let keyboardInstalled = appState.isWhispyKeyboardEnabled
+        let settingsURL = URL(string: UIApplication.openSettingsURLString)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("KEYBOARD SETUP")
+                    .monoSilkscreen(size: 10, weight: .medium, color: WhispyTheme.inkMuted)
+                Spacer()
+                Text("\(keyboardStepsCompleted) / 3")
+                    .monoSilkscreen(size: 10, weight: .medium, color: WhispyTheme.inkMuted)
+            }
+
+            VStack(spacing: 0) {
+                keyboardStepRow(
+                    number: "01",
+                    title: "Add Whispy Keyboard",
+                    statusLabel: keyboardInstalled ? "DONE" : "OPEN ↗",
+                    ledColor: keyboardInstalled ? WhispyTheme.ready : WhispyTheme.caution,
+                    statusTextColor: keyboardInstalled ? WhispyTheme.inkMuted : WhispyTheme.ink,
+                    destination: settingsURL
+                )
+
+                rowDivider
+
+                keyboardStepRow(
+                    number: "02",
+                    title: "Allow Full Access",
+                    statusLabel: keyboardInstalled ? "DONE" : "PENDING",
+                    ledColor: keyboardInstalled ? WhispyTheme.ready : WhispyTheme.lineStrong.opacity(0.55),
+                    statusTextColor: WhispyTheme.inkMuted,
+                    destination: settingsURL
+                )
+
+                rowDivider
+
+                HStack(spacing: 12) {
+                    Text("03")
+                        .font(WhispyFont.mono(11, weight: .medium))
+                        .foregroundStyle(WhispyTheme.inkMuted)
+
+                    HStack(spacing: 5) {
+                        Text("Switch with")
+                            .font(.system(size: 14.5, weight: .regular))
+                            .foregroundStyle(keyboardInstalled ? WhispyTheme.ink : WhispyTheme.inkMuted)
+                        Image(systemName: "globe")
+                            .font(.system(size: 13, weight: .regular))
+                            .foregroundStyle(keyboardInstalled ? WhispyTheme.ink : WhispyTheme.inkMuted)
+                    }
+
+                    Spacer()
+
+                    HStack(spacing: 5) {
+                        SignalLED(
+                            color: keyboardInstalled ? WhispyTheme.caution : WhispyTheme.lineStrong.opacity(0.55),
+                            size: 6
+                        )
+                        Text(keyboardInstalled ? "TRY IT" : "PENDING")
+                            .monoSilkscreen(
+                                size: 9.5,
+                                weight: .semibold,
+                                color: keyboardInstalled ? WhispyTheme.ink : WhispyTheme.inkMuted
+                            )
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 13)
+            }
+            .background(groupSurface)
+        }
+    }
+
+    @ViewBuilder
+    private func keyboardStepRow(
+        number: String,
+        title: String,
+        statusLabel: String,
+        ledColor: Color,
+        statusTextColor: Color = WhispyTheme.inkMuted,
+        destination: URL?
+    ) -> some View {
+        let content = HStack(spacing: 12) {
+            Text(number)
+                .font(WhispyFont.mono(11, weight: .medium))
+                .foregroundStyle(WhispyTheme.inkMuted)
+
+            Text(title)
+                .font(.system(size: 14.5, weight: .regular))
+                .foregroundStyle(WhispyTheme.ink)
+                .lineLimit(1)
+
+            Spacer()
+
+            HStack(spacing: 5) {
+                SignalLED(color: ledColor, size: 6)
+                Text(statusLabel)
+                    .monoSilkscreen(size: 9.5, weight: .semibold, color: statusTextColor)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 13)
+        .contentShape(Rectangle())
+
+        if let destination {
+            Link(destination: destination) {
+                content
+            }
+            .buttonStyle(.plain)
+        } else {
+            content
+        }
+    }
+
+    // MARK: - ABOUT POLYMATH
+
+    private var aboutPolymathSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("ABOUT")
+                .monoSilkscreen(size: 10, weight: .medium, color: WhispyTheme.inkMuted)
+
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(spacing: 14) {
+                    WhispyIconMark(size: 44, cornerRadius: 10)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        WhispyWordmark(size: 20)
+                        Text("A Polymath product")
+                            .font(.system(size: 13, weight: .regular))
+                            .foregroundStyle(WhispyTheme.inkMuted)
+                    }
+
+                    Spacer()
+                }
+
+                Rectangle()
+                    .fill(WhispyTheme.line)
+                    .frame(height: 1)
+
+                // Exact Polymath open-frame logo from polymath-as/design/assets/logos/polymath-logo.svg
+                PolymathLogoView(width: 124, color: WhispyTheme.ink)
+                    .padding(.vertical, 2)
+
+                Text("Made in Ås, Norway. Everything Whispy hears stays on this iPhone.")
+                    .font(.system(size: 13, weight: .regular))
+                    .lineSpacing(3)
+                    .foregroundStyle(WhispyTheme.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack {
+                    Text("V0.1.0 · © 2026 POLYMATH AS")
+                        .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
+                    Spacer()
+                    Link(destination: URL(string: "https://github.com/polymath-as/bobrwhisper")!) {
+                        Text("GITHUB ↗")
+                            .monoSilkscreen(size: 9.5, weight: .semibold, color: WhispyTheme.ink)
+                    }
+                }
+            }
+            .padding(16)
+            .background(groupSurface)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private var groupSurface: some View {
+        RoundedRectangle(cornerRadius: 4, style: .continuous)
+            .fill(WhispyTheme.surfaceMuted)
+            .overlay(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .strokeBorder(WhispyTheme.line, lineWidth: 1)
+            )
+    }
+
+    private var rowDivider: some View {
+        Rectangle()
+            .fill(WhispyTheme.line)
+            .frame(height: 1)
+            .padding(.horizontal, 14)
     }
 }
 
-struct ModelRow: View {
+// MARK: - Polymath Model Row
+
+struct PolymathModelRow: View {
     let model: SpeechModelDescriptor
     @EnvironmentObject var appState: AppState
 
@@ -153,171 +412,221 @@ struct ModelRow: View {
         appState.selectedModelID == model.id && appState.isModelLoaded
     }
 
+    private var isLoadingThisModel: Bool {
+        appState.isLoadingModel && appState.selectedModelID == model.id
+    }
+
     private var isDownloading: Bool {
-        appState.isDownloading && appState.selectedModelID == model.id
+        appState.isDownloading && appState.downloadingModelID == model.id
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(model.displayName)
-                            .font(.subheadline.weight(.semibold))
+            Button {
+                handlePrimaryAction()
+            } label: {
+                HStack(spacing: 10) {
+                    Text(model.cleanDisplayName)
+                        .font(.system(size: 15, weight: isSelected ? .medium : .regular))
+                        .foregroundStyle(WhispyTheme.ink)
+                        .lineLimit(1)
 
-                        if isSelected {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundColor(.green)
-                        }
-                    }
+                    Spacer(minLength: 8)
 
-                    Text(model.detailsText)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                    trailingIndicator
                 }
-
-                Spacer()
-
-                modelButton
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .disabled(appState.isDownloading && !isDownloading)
 
             if isDownloading {
-                ProgressView(value: appState.downloadProgress)
-                    .progressViewStyle(.linear)
-
-                HStack {
-                    Text("\(Int(appState.downloadProgress * 100))%")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-
-                    Spacer()
-
-                    Button("Cancel") {
-                        appState.cancelDownload()
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Rectangle()
+                            .fill(WhispyTheme.line)
+                            .frame(height: 3)
+                        Rectangle()
+                            .fill(WhispyTheme.accent)
+                            .frame(width: max(3, geo.size.width * appState.downloadProgress), height: 3)
                     }
-                    .font(.caption)
                 }
+                .frame(height: 3)
             }
         }
-        .padding(.vertical, 4)
-        .swipeActions(edge: .trailing) {
+        .padding(.horizontal, 14)
+        .padding(.vertical, 13)
+        .contextMenu {
             if isDownloaded {
                 Button(role: .destructive) {
                     appState.deleteModel(model)
                 } label: {
-                    Label("Delete", systemImage: "trash")
+                    Label("Remove Model", systemImage: "trash")
                 }
             }
         }
     }
 
     @ViewBuilder
-    private var modelButton: some View {
+    private var trailingIndicator: some View {
         if isDownloading {
-            ProgressView()
-                .progressViewStyle(.circular)
-        } else if !isDownloaded {
-            Button("Download") {
-                appState.selectedModelID = model.id
-                appState.downloadModel(model)
+            HStack(spacing: 8) {
+                Text("\(Int(appState.downloadProgress * 100))%")
+                    .font(WhispyFont.mono(11, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(WhispyTheme.accent)
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(WhispyTheme.inkMuted)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .disabled(appState.isDownloading)
+        } else if isLoadingThisModel {
+            Text("LOADING")
+                .monoSilkscreen(size: 9.5, weight: .semibold, color: WhispyTheme.inkMuted)
         } else if isSelected {
-            Button("Unload") {
-                appState.unloadModel()
+            HStack(spacing: 6) {
+                SignalLED(color: WhispyTheme.accent, size: 6.5)
+                Text("ACTIVE")
+                    .monoSilkscreen(size: 9.5, weight: .semibold, color: WhispyTheme.ink)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+        } else if isDownloaded {
+            HStack(spacing: 10) {
+                Text("USE")
+                    .monoSilkscreen(size: 9.5, weight: .semibold, color: WhispyTheme.ink)
+                Button {
+                    appState.deleteModel(model)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(WhispyTheme.inkMuted)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Delete \(model.cleanDisplayName)")
+            }
         } else {
-            Button("Load") {
-                appState.selectedModelID = model.id
-                appState.loadModel()
+            HStack(spacing: 8) {
+                Text(model.formattedSize)
+                    .font(WhispyFont.mono(11, weight: .regular))
+                    .foregroundStyle(WhispyTheme.inkMuted)
+                Image(systemName: "arrow.down.to.line")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(WhispyTheme.inkMuted)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+        }
+    }
+
+    private func handlePrimaryAction() {
+        if isDownloading {
+            appState.cancelDownload()
+        } else if !isDownloaded {
+            guard !appState.isDownloading else { return }
+            appState.selectedModelID = model.id
+            appState.downloadModel(model)
+        } else if !isSelected {
+            appState.selectedModelID = model.id
+            appState.loadModel()
         }
     }
 }
 
-struct AboutView: View {
+// MARK: - Full Voice Catalog
+
+private struct AllModelsView: View {
+    @EnvironmentObject var appState: AppState
+    @Environment(\.dismiss) private var dismiss
+
+    private var streamingModels: [SpeechModelDescriptor] {
+        appState.availableModels.filter { $0.runtime == .tinyasr }
+    }
+
+    private var englishModels: [SpeechModelDescriptor] {
+        appState.availableModels.filter { $0.runtime != .tinyasr && $0.isEnglishOnly }
+    }
+
+    private var multilingualModels: [SpeechModelDescriptor] {
+        appState.availableModels.filter { $0.runtime != .tinyasr && !$0.isEnglishOnly }
+    }
+
     var body: some View {
-        ScrollView {
-            VStack(spacing: 24) {
-                VStack(spacing: 12) {
-                    Image(systemName: "waveform.circle.fill")
-                        .font(.system(size: 80))
-                        .foregroundColor(.accentColor)
+        ZStack {
+            WhispyTheme.surface
+                .ignoresSafeArea()
 
-                    Text("Whispy")
-                        .font(.largeTitle)
-                        .fontWeight(.bold)
+            VStack(spacing: 0) {
+                HStack {
+                    Button {
+                        dismiss()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text("Settings")
+                                .font(.system(size: 15, weight: .medium))
+                        }
+                        .foregroundStyle(WhispyTheme.ink)
+                    }
+                    .buttonStyle(.plain)
 
-                    Text("v0.1.0")
-                        .foregroundColor(.secondary)
+                    Spacer()
+
+                    Text("ALL VOICES")
+                        .monoSilkscreen(size: 11, weight: .semibold, color: WhispyTheme.ink)
+
+                    Spacer()
+
+                    Color.clear.frame(width: 68, height: 1)
                 }
-                .padding(.top, 40)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 16)
 
-                Text("100% local, privacy-first voice-to-text")
-                    .font(.headline)
-                    .multilineTextAlignment(.center)
+                Rectangle()
+                    .fill(WhispyTheme.line)
+                    .frame(height: 1)
 
-                Divider()
-                    .padding(.horizontal, 40)
-
-                VStack(alignment: .leading, spacing: 16) {
-                    FeatureRow(
-                        icon: "lock.shield.fill",
-                        title: "Private by Design",
-                        description: "All processing happens on-device. Your voice never leaves your phone."
-                    )
-                    FeatureRow(
-                        icon: "keyboard.fill",
-                        title: "Live Dictation Keyboard",
-                        description: "Streams transcripts directly into any app using Apple's public App Group and Darwin notification APIs."
-                    )
-                    FeatureRow(
-                        icon: "cpu.fill",
-                        title: "Compact On-Device ASR",
-                        description: "Supports fast low-memory speech models tuned for mobile dictation."
-                    )
-                    FeatureRow(
-                        icon: "bolt.fill",
-                        title: "Metal Accelerated",
-                        description: "Leverages Apple Silicon for fast, low-latency transcription."
-                    )
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 22) {
+                        if !streamingModels.isEmpty {
+                            modelGroup(title: "FAST STREAMING", models: streamingModels)
+                        }
+                        if !englishModels.isEmpty {
+                            modelGroup(title: "ENGLISH", models: englishModels)
+                        }
+                        if !multilingualModels.isEmpty {
+                            modelGroup(title: "MULTILINGUAL", models: multilingualModels)
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 20)
                 }
-                .padding(.horizontal)
-
-                Spacer(minLength: 40)
             }
         }
-        .navigationTitle("About")
-        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .navigationBar)
     }
-}
 
-struct FeatureRow: View {
-    let icon: String
-    let title: String
-    let description: String
+    private func modelGroup(title: String, models: [SpeechModelDescriptor]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .monoSilkscreen(size: 10, weight: .medium, color: WhispyTheme.inkMuted)
 
-    var body: some View {
-        HStack(alignment: .top, spacing: 16) {
-            Image(systemName: icon)
-                .font(.title2)
-                .foregroundColor(.accentColor)
-                .frame(width: 32)
+            VStack(spacing: 0) {
+                ForEach(Array(models.enumerated()), id: \.element.id) { index, model in
+                    PolymathModelRow(model: model)
+                        .environmentObject(appState)
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.headline)
-
-                Text(description)
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
+                    if index < models.count - 1 {
+                        Rectangle()
+                            .fill(WhispyTheme.line)
+                            .frame(height: 1)
+                    }
+                }
             }
+            .background(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(WhispyTheme.surfaceMuted)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .strokeBorder(WhispyTheme.line, lineWidth: 1)
+                    )
+            )
         }
     }
 }

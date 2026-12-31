@@ -1,8 +1,23 @@
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @EnvironmentObject var appState: AppState
-    @State private var showingSettings = false
+    @State private var copiedEntryID: UUID?
+    @State private var copiedLatest: Bool = false
+    @State private var showingHistory: Bool = false
+    @State private var hasAppliedLaunchArguments: Bool = false
+    @State private var pressStartedAt: Date?
+    @State private var startedRecordingOnThisPress: Bool = false
+    #if DEBUG
+    @State private var debugShowcaseSurface: DebugShowcaseSurface?
+    #endif
+
+    private static let metadataFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "EEE d MMM · HH:mm"
+        return formatter
+    }()
 
     private static let logTimestampFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -11,398 +26,1070 @@ struct ContentView: View {
         return formatter
     }()
 
+    private var showOnboardingState: Bool {
+        !appState.isModelLoaded && !appState.isLoadingModel && appState.transcriptLog.isEmpty
+    }
+
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 20) {
-                    if appState.launchedFromKeyboard && (appState.isRecording || appState.isWarmForKeyboard) {
-                        keyboardDictationBanner
-                    }
+        ZStack {
+            WhispyTheme.surface
+                .ignoresSafeArea()
 
-                    if let warning = appState.warningMessage {
-                        warningBanner(warning)
-                    }
-
-                    statusSection
-
-                    if appState.isRecording || !appState.lastTranscript.isEmpty {
-                        liveTranscriptCard
-                    }
-
-                    if !appState.isModelLoaded {
-                        modelPrompt
-                    }
-
-                    if !appState.transcriptLog.isEmpty {
-                        transcriptSection
-                    }
-
-                    Spacer(minLength: 110)
-                }
-                .padding()
+            #if DEBUG
+            if let surface = debugShowcaseSurface {
+                DebugShowcaseHostView(surface: surface)
+            } else if showOnboardingState {
+                setupScreen
+            } else {
+                recorderScreen
             }
-            .safeAreaInset(edge: .bottom) {
-                recordControlBar
+            #else
+            if showOnboardingState {
+                setupScreen
+            } else {
+                recorderScreen
             }
-            .navigationTitle("Whispy")
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    if appState.isModelLoaded {
-                        Label(appState.activeModelDisplayName, systemImage: "cpu")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
-                        showingSettings = true
-                    } label: {
-                        Image(systemName: "gear")
-                    }
-                    .accessibilityLabel("Settings")
-                }
-            }
-            .sheet(isPresented: $showingSettings) {
-                SettingsView()
-                    .environmentObject(appState)
-            }
+            #endif
+        }
+        .sheet(isPresented: $appState.shouldPresentSettings) {
+            SettingsView()
+                .environmentObject(appState)
+        }
+        .sheet(isPresented: $showingHistory) {
+            TranscriptHistorySheet(
+                copiedEntryID: $copiedEntryID,
+                onCopy: { text, id in copyWithFeedback(text, entryID: id) }
+            )
+            .environmentObject(appState)
         }
         .onAppear {
             appState.createApp()
+            if !hasAppliedLaunchArguments {
+                hasAppliedLaunchArguments = true
+                let args = ProcessInfo.processInfo.arguments
+                if args.contains("-open-settings") {
+                    DispatchQueue.main.async {
+                        appState.shouldPresentSettings = true
+                    }
+                }
+                #if DEBUG
+                if args.contains("-preview-recorder-live") {
+                    DispatchQueue.main.async {
+                        appState.applyLiveRecorderPreviewState(startSystemLiveActivity: true)
+                    }
+                } else if args.contains("-preview-keyboard-live") {
+                    debugShowcaseSurface = .keyboardLive
+                } else if args.contains("-preview-live-activity-lockscreen") {
+                    debugShowcaseSurface = .lockScreenLiveActivity
+                } else if args.contains("-preview-dynamic-island-expanded") {
+                    debugShowcaseSurface = .dynamicIslandExpanded
+                } else if args.contains("-preview-dynamic-island-compact") {
+                    debugShowcaseSurface = .dynamicIslandCompact
+                }
+                #endif
+            }
         }
     }
 
-    // MARK: - Keyboard Background Banner
+    // MARK: - Panel A: Setup / Spec-Sheet Screen
 
-    private var keyboardDictationBanner: some View {
-        HStack(spacing: 12) {
-            Image(systemName: appState.isRecording ? "waveform.badge.mic" : "keyboard")
-                .font(.title3)
-                .foregroundStyle(.white)
+    private var setupScreen: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // Top bar: whispy. + sliders settings button
+            HStack {
+                WhispyWordmark(size: 22)
+                Spacer()
+                Button {
+                    appState.shouldPresentSettings = true
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 18, weight: .regular))
+                        .foregroundStyle(WhispyTheme.ink)
+                        .frame(width: 36, height: 36, alignment: .trailing)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Settings")
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 14)
+            .padding(.bottom, 22)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(appState.isRecording ? "Dictating — switch back to your app" : "Keyboard Audio Ready")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                Text(
-                    appState.isRecording
-                        ? "Live text is streaming directly to Whispy Keyboard."
-                        : "Switch back to any app to dictate without leaving it."
-                )
-                .font(.caption)
-                .foregroundStyle(.white.opacity(0.88))
+            GeometryReader { geo in
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if let warning = appState.warningMessage {
+                            warningStrip(warning)
+                                .padding(.bottom, 16)
+                        }
+
+                        Text("Speak.\nIt stays here.")
+                            .font(WhispyFont.hero(40))
+                            .lineSpacing(1)
+                            .foregroundStyle(WhispyTheme.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text("Private dictation that runs entirely on your iPhone, in Whispy and in every app.")
+                            .font(.system(size: 15, weight: .regular))
+                            .lineSpacing(3)
+                            .foregroundStyle(WhispyTheme.inkMuted)
+                            .padding(.top, 14)
+
+                        Spacer(minLength: 28)
+
+                        specSheetSetupCard
+                            .padding(.bottom, 14)
+                    }
+                    .padding(.horizontal, 24)
+                    .frame(minHeight: geo.size.height, alignment: .topLeading)
+                }
             }
 
-            Spacer(minLength: 4)
+            // Quiet hardware footer
+            HStack(spacing: 8) {
+                SignalLED(color: WhispyTheme.ready, size: 6)
+                Text("ON-DEVICE · NOTHING LEAVES THIS PHONE")
+                    .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 24)
+            .padding(.bottom, 18)
+            .padding(.top, 6)
+        }
+    }
+
+    private var specSheetSetupCard: some View {
+        let starter = appState.recommendedStarterModel
+        let modelName = starter?.cleanDisplayName ?? "TinyASR English"
+        let specLine = starter?.specLineText ?? "38 MB · OFFLINE · STREAMING"
+        let speed = starter?.speedPips ?? 5
+        let accuracy = starter?.accuracyPips ?? 4
+        let memory = starter?.memoryPips ?? 5
+        let downloadingName = appState.downloadingModelID
+            .flatMap { appState.resolveModel(id: $0)?.cleanDisplayName }
+            ?? modelName
+
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("YOUR FIRST VOICE")
+                    .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
+                Spacer()
+                Text("RECOMMENDED")
+                    .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
+            }
+
+            Text(modelName)
+                .font(.system(size: 21, weight: .semibold))
+                .foregroundStyle(WhispyTheme.ink)
+                .padding(.top, 12)
+
+            Text(specLine)
+                .monoSilkscreen(size: 10, weight: .medium, color: WhispyTheme.inkMuted)
+                .padding(.top, 4)
+
+            Rectangle()
+                .fill(WhispyTheme.line)
+                .frame(height: 1)
+                .padding(.vertical, 18)
+
+            HStack(alignment: .top, spacing: 0) {
+                SpecMeterView(label: "SPEED", filledCount: speed)
+                Spacer(minLength: 10)
+                SpecMeterView(label: "ACCURACY", filledCount: accuracy)
+                Spacer(minLength: 10)
+                SpecMeterView(label: "MEMORY", filledCount: memory)
+            }
+
+            if appState.isDownloading {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("DOWNLOADING \(downloadingName.uppercased())")
+                            .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.ink)
+                            .lineLimit(1)
+                        Spacer()
+                        Text("\(Int(appState.downloadProgress * 100))%")
+                            .font(WhispyFont.mono(11, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(WhispyTheme.accent)
+                    }
+
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Rectangle()
+                                .fill(WhispyTheme.line)
+                                .frame(height: 4)
+                            Rectangle()
+                                .fill(WhispyTheme.accent)
+                                .frame(width: max(4, geo.size.width * appState.downloadProgress), height: 4)
+                        }
+                    }
+                    .frame(height: 4)
+
+                    Button {
+                        appState.cancelDownload()
+                    } label: {
+                        Text("Cancel download")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(WhispyTheme.inkMuted)
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 4)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.top, 22)
+            } else {
+                Button {
+                    if starter != nil {
+                        appState.downloadRecommendedModel()
+                    } else {
+                        appState.shouldPresentSettings = true
+                    }
+                } label: {
+                    HStack(spacing: 9) {
+                        SignalLED(color: WhispyTheme.accent, size: 7)
+                        Text("Download \(modelName)")
+                            .font(.system(size: 15, weight: .semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.9)
+                    }
+                    .foregroundStyle(WhispyTheme.surface)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 48)
+                    .background(
+                        Rectangle()
+                            .fill(WhispyTheme.ink)
+                    )
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 22)
+
+                Button {
+                    appState.shouldPresentSettings = true
+                } label: {
+                    Text("Choose another voice →")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(WhispyTheme.ink)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 14)
+                        .padding(.bottom, 2)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            Rectangle()
+                .fill(WhispyTheme.surface)
+                .overlay(
+                    Rectangle()
+                        .strokeBorder(WhispyTheme.ink, lineWidth: 2)
+                )
+        )
+    }
+
+    // MARK: - Panel B: Live Recorder & Transcripts Screen
+
+    private var recorderScreen: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // Top bar: whispy. on left; live Ember timer when recording, or history/settings when idle
+            HStack(spacing: 14) {
+                WhispyWordmark(size: 22)
+
+                Spacer()
+
+                if appState.isRecording {
+                    HStack(spacing: 6) {
+                        SignalLED(color: WhispyTheme.accent, size: 7)
+                        Text(appState.formattedElapsedDuration)
+                            .font(WhispyFont.mono(13, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(WhispyTheme.ink)
+                    }
+                } else {
+                    if !appState.transcriptLog.isEmpty {
+                        Button {
+                            showingHistory = true
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text("\(appState.transcriptLog.count)")
+                                    .font(WhispyFont.mono(11, weight: .medium))
+                                Image(systemName: "clock")
+                                    .font(.system(size: 15, weight: .regular))
+                            }
+                            .foregroundStyle(WhispyTheme.inkMuted)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                    .strokeBorder(WhispyTheme.line, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Recent transcripts")
+                    }
+
+                    Button {
+                        appState.shouldPresentSettings = true
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 18, weight: .regular))
+                            .foregroundStyle(WhispyTheme.ink)
+                            .frame(width: 32, height: 32, alignment: .trailing)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Settings")
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 14)
+            .padding(.bottom, 12)
+
+            if appState.launchedFromKeyboard && (appState.isRecording || appState.isWarmForKeyboard) {
+                keyboardStatusStrip
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 10)
+            }
+
+            if let warning = appState.warningMessage {
+                warningStrip(warning)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 10)
+            }
+
+            if appState.isLoadingModel {
+                loadingModelStrip
+                    .padding(.horizontal, 24)
+                    .padding(.top, 20)
+                Spacer()
+            } else if !appState.isModelLoaded {
+                ScrollView(showsIndicators: false) {
+                    specSheetSetupCard
+                        .padding(.horizontal, 24)
+                        .padding(.top, 12)
+                }
+            } else {
+                // Live serif transcript viewport
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        HStack {
+                            Text(metadataHeaderText)
+                                .monoSilkscreen(size: 10, weight: .medium, color: WhispyTheme.inkMuted)
+                            Spacer()
+                            if !appState.isRecording && !displayedTranscriptText.isEmpty {
+                                HStack(spacing: 14) {
+                                    Button {
+                                        copyWithFeedback(displayedTranscriptText, entryID: nil)
+                                    } label: {
+                                        Text(copiedLatest ? "COPIED" : "COPY")
+                                            .monoSilkscreen(
+                                                size: 10,
+                                                weight: .semibold,
+                                                color: copiedLatest ? WhispyTheme.accent : WhispyTheme.ink
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    ShareLink(item: displayedTranscriptText) {
+                                        Text("SHARE")
+                                            .monoSilkscreen(size: 10, weight: .semibold, color: WhispyTheme.inkMuted)
+                                    }
+                                }
+                            }
+                        }
+
+                        liveSerifTranscriptBody
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.top, 14)
+                    .padding(.bottom, 20)
+                }
+
+                // Bottom Instrument Zone: Breath Curve + 96 pt Ember Record/Stop Key + Mono Readout
+                recorderThumbZone
+            }
+        }
+    }
+
+    private var metadataHeaderText: String {
+        let stamp = Self.metadataFormatter.string(from: appState.recordingStartedAt ?? Date()).uppercased()
+        if appState.launchedFromKeyboard && appState.isRecording {
+            return "\(stamp) · KEYBOARD"
+        }
+        return "\(stamp) · \(appState.tone.rawValue.uppercased())"
+    }
+
+    private var displayedTranscriptText: String {
+        if !appState.lastTranscript.isEmpty {
+            return appState.lastTranscript
+        }
+        return appState.transcriptLog.first?.text ?? ""
+    }
+
+    @ViewBuilder
+    private var liveSerifTranscriptBody: some View {
+        let stable = appState.stableTranscript
+        let unstable = appState.unstableTranscript
+        let hasLive = !stable.isEmpty || !unstable.isEmpty
+
+        if hasLive {
+            HStack(alignment: .lastTextBaseline, spacing: 0) {
+                (Text(stable).foregroundColor(WhispyTheme.ink)
+                    + Text(unstable).foregroundColor(WhispyTheme.ink.opacity(0.45))
+                    + Text(appState.isRecording ? "│" : "").foregroundColor(WhispyTheme.accent))
+                    .font(WhispyFont.transcript(28))
+                    .lineSpacing(6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+            }
+        } else if appState.isRecording {
+            (Text("Listening… ").foregroundColor(WhispyTheme.inkMuted)
+                + Text("│").foregroundColor(WhispyTheme.accent))
+                .font(WhispyFont.transcript(28))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else if appState.status == .transcribing || appState.status == .formatting {
+            Text("Finishing up…")
+                .font(WhispyFont.transcript(28))
+                .foregroundStyle(WhispyTheme.inkMuted)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else if let latest = appState.transcriptLog.first {
+            Text(latest.text)
+                .font(WhispyFont.transcript(28))
+                .lineSpacing(6)
+                .foregroundStyle(WhispyTheme.ink)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+        } else {
+            Text("Tap below to speak.\nYour words appear here.")
+                .font(WhispyFont.transcript(28))
+                .lineSpacing(6)
+                .foregroundStyle(WhispyTheme.inkMuted.opacity(0.75))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var recorderThumbZone: some View {
+        VStack(spacing: 18) {
+            // Continuous live Breath wave
+            LiveBreathWaveView(
+                audioLevel: appState.audioLevel,
+                isLive: appState.isRecording,
+                strokeColor: WhispyTheme.ink,
+                dotColor: WhispyTheme.accent,
+                lineWidth: 1.8,
+                dotSize: 5.5
+            )
+            .frame(height: 36)
+            .padding(.horizontal, 28)
+
+            // Centered 96 pt Ember record/stop button with balanced side controls
+            HStack(alignment: .center) {
+                Group {
+                    if appState.isRecording {
+                        Button {
+                            appState.cancelRecording()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(WhispyTheme.ink)
+                                .frame(width: 44, height: 44)
+                                .background(WhispyTheme.surfaceMuted)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                        .strokeBorder(WhispyTheme.lineStrong, lineWidth: 1)
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Cancel recording")
+                    } else {
+                        toneSelectorMenu
+                    }
+                }
+                .frame(width: 92, alignment: .leading)
+
+                Spacer(minLength: 8)
+
+                recordThumbButton
+
+                Spacer(minLength: 8)
+
+                Group {
+                    if appState.isWarmForKeyboard && !appState.isRecording {
+                        HStack(spacing: 5) {
+                            SignalLED(color: WhispyTheme.ready, size: 6)
+                            Text("KB")
+                                .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
+                        }
+                    } else {
+                        Color.clear.frame(height: 1)
+                    }
+                }
+                .frame(width: 92, alignment: .trailing)
+            }
+            .padding(.horizontal, 24)
+
+            // Mono instrument readout
+            VStack(spacing: 4) {
+                Text(primaryReadoutLine)
+                    .monoSilkscreen(size: 10.5, weight: .medium, color: WhispyTheme.ink)
+                    .monospacedDigit()
+                Text(secondaryReadoutLine)
+                    .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
+            }
+        }
+        .padding(.top, 10)
+        .padding(.bottom, 22)
+        .frame(maxWidth: .infinity)
+        .background(WhispyTheme.surface)
+    }
+
+    private var recordThumbButton: some View {
+        let isBusy = appState.status == .transcribing || appState.status == .formatting
+        let isRec = appState.isRecording
+
+        return ZStack {
+            Circle()
+                .fill(WhispyTheme.accent)
+                .frame(width: 96, height: 96)
+
+            if isBusy {
+                ProgressView()
+                    .tint(WhispyTheme.onAccent)
+            } else if isRec {
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(WhispyTheme.onAccent)
+                    .frame(width: 24, height: 24)
+            } else {
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 32, weight: .medium))
+                    .foregroundStyle(WhispyTheme.onAccent)
+            }
+        }
+        .contentShape(Circle())
+        .opacity(isBusy ? 0.65 : 1.0)
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    guard !isBusy, pressStartedAt == nil else { return }
+                    pressStartedAt = Date()
+                    if !appState.isRecording {
+                        startedRecordingOnThisPress = true
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        appState.startRecording()
+                    } else {
+                        startedRecordingOnThisPress = false
+                    }
+                }
+                .onEnded { _ in
+                    defer {
+                        pressStartedAt = nil
+                        startedRecordingOnThisPress = false
+                    }
+                    guard !isBusy, let started = pressStartedAt else { return }
+                    let heldDuration = Date().timeIntervalSince(started)
+                    if !startedRecordingOnThisPress && appState.isRecording {
+                        // Tap while already recording stops immediately
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        appState.stopRecording()
+                    } else if startedRecordingOnThisPress && heldDuration >= 0.40 && appState.isRecording {
+                        // Hold-to-talk release stops immediately
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        appState.stopRecording()
+                    }
+                }
+        )
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(isRec ? "Stop dictation" : "Start dictation")
+        .accessibilityAddTraits(.isButton)
+    }
+
+    private var toneSelectorMenu: some View {
+        Menu {
+            ForEach(Tone.allCases) { option in
+                Button {
+                    appState.tone = option
+                } label: {
+                    if appState.tone == option {
+                        Label(option.rawValue, systemImage: "checkmark")
+                    } else {
+                        Text(option.rawValue)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(appState.tone.rawValue)
+                    .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.ink)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(WhispyTheme.inkMuted)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(WhispyTheme.surfaceMuted)
+            .overlay(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .strokeBorder(WhispyTheme.lineStrong, lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+        }
+        .accessibilityLabel("Dictation tone: \(appState.tone.rawValue)")
+    }
+
+    private var primaryReadoutLine: String {
+        if appState.isRecording {
+            let words = appState.liveWordCount
+            let wordLabel = words == 1 ? "WORD" : "WORDS"
+            return "\(appState.formattedElapsedDuration) · \(words) \(wordLabel) · \(appState.activeModelMonoLabel)"
+        }
+        if appState.status == .transcribing {
+            return "TRANSCRIBING · \(appState.activeModelMonoLabel)"
+        }
+        if appState.status == .formatting {
+            return "POLISHING · \(appState.activeModelMonoLabel)"
+        }
+        return "READY · \(appState.activeModelMonoLabel)"
+    }
+
+    private var secondaryReadoutLine: String {
+        if appState.isRecording {
+            return "TAP TO STOP · HOLD TO TALK"
+        }
+        return "TAP TO SPEAK · HOLD TO TALK"
+    }
+
+    // MARK: - Strips
+
+    private var keyboardStatusStrip: some View {
+        HStack(spacing: 10) {
+            SignalLED(
+                color: appState.isRecording ? WhispyTheme.accent : WhispyTheme.ready,
+                size: 7
+            )
+
+            Text(
+                appState.isRecording
+                    ? "Listening for Whispy Keyboard — switch back to your app"
+                    : "Whispy Keyboard is ready — switch back to your app"
+            )
+            .font(.system(size: 12.5, weight: .medium))
+            .foregroundStyle(WhispyTheme.ink)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             Button {
                 appState.dismissKeyboardBanner()
             } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(.white.opacity(0.8))
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(WhispyTheme.inkMuted)
+                    .padding(4)
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss keyboard banner")
         }
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(appState.isRecording ? Color.red : Color.accentColor)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(WhispyTheme.surfaceMuted)
+        .overlay(
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .strokeBorder(appState.isRecording ? WhispyTheme.accent : WhispyTheme.lineStrong, lineWidth: 1)
         )
     }
 
-    private func warningBanner(_ message: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
+    private func warningStrip(_ message: String) -> some View {
+        HStack(spacing: 10) {
+            SignalLED(color: WhispyTheme.danger, size: 7)
+
             Text(message)
-                .font(.caption)
-                .foregroundStyle(.primary)
+                .font(.system(size: 12.5, weight: .regular))
+                .foregroundStyle(WhispyTheme.ink)
                 .frame(maxWidth: .infinity, alignment: .leading)
+
             Button {
                 appState.dismissWarning()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(WhispyTheme.inkMuted)
+                    .padding(4)
             }
+            .buttonStyle(.plain)
         }
-        .padding(12)
-        .background(Color.orange.opacity(0.14))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    // MARK: - Status & Live Preview
-
-    private var statusSection: some View {
-        VStack(spacing: 12) {
-            ZStack {
-                Circle()
-                    .fill(Color(appState.statusColor).opacity(0.14))
-                    .frame(width: 112, height: 112)
-
-                Circle()
-                    .stroke(Color(appState.statusColor), lineWidth: 3)
-                    .frame(width: 112, height: 112)
-
-                if appState.isRecording {
-                    HostAudioLevelBars(level: appState.audioLevel)
-                } else {
-                    Image(systemName: appState.statusIcon)
-                        .font(.system(size: 44))
-                        .foregroundColor(Color(appState.statusColor))
-                }
-            }
-
-            Text(appState.statusText)
-                .font(.headline)
-                .foregroundColor(.secondary)
-
-            HStack(spacing: 8) {
-                Label(appState.tone.rawValue, systemImage: appState.tone.icon)
-                    .font(.caption.weight(.medium))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color(.systemGray6))
-                    .clipShape(Capsule())
-
-                if appState.isWarmForKeyboard {
-                    Label("Keyboard Ready", systemImage: "bolt.fill")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.green)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.green.opacity(0.12))
-                        .clipShape(Capsule())
-                }
-            }
-        }
-        .padding(.top, 12)
-    }
-
-    private var liveTranscriptCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(appState.isRecording ? "Live Transcript" : "Latest Transcript")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if !appState.lastTranscript.isEmpty {
-                    Button {
-                        appState.copyToClipboard(appState.lastTranscript)
-                    } label: {
-                        Label("Copy", systemImage: "doc.on.doc")
-                            .font(.caption)
-                    }
-                }
-            }
-
-            if appState.stableTranscript.isEmpty && appState.unstableTranscript.isEmpty {
-                Text("Speak now — words appear here as you talk.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            } else {
-                (Text(appState.stableTranscript).foregroundColor(.primary)
-                    + Text(appState.unstableTranscript).foregroundColor(.secondary))
-                    .font(.body)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
-            }
-        }
-        .padding(14)
-        .background(Color(.systemGray6))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
-
-    // MARK: - Activity Log
-
-    private var transcriptSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Activity Log")
-                    .font(.headline)
-
-                Text("\(appState.transcriptLog.count)")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2)
-                    .background(Color(.systemGray5))
-                    .clipShape(Capsule())
-
-                Spacer()
-
-                Button {
-                    appState.clearTranscript()
-                } label: {
-                    Image(systemName: "trash")
-                        .foregroundColor(.secondary)
-                }
-                .accessibilityLabel("Clear transcript log")
-            }
-
-            VStack(spacing: 0) {
-                ForEach(appState.transcriptLog) { entry in
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text(Self.logTimestampFormatter.string(from: entry.createdAt))
-                                .font(.caption2.monospacedDigit())
-                                .foregroundColor(.secondary)
-                            Spacer()
-                            Button {
-                                appState.copyToClipboard(entry.text)
-                            } label: {
-                                Image(systemName: "doc.on.doc")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-
-                        Text(entry.text)
-                            .font(.body)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-
-                    if entry.id != appState.transcriptLog.last?.id {
-                        Divider()
-                    }
-                }
-            }
-            .background(Color(.systemGray6))
-            .cornerRadius(12)
-
-            HStack(spacing: 12) {
-                Button {
-                    appState.copyToClipboard()
-                } label: {
-                    Label("Copy Latest", systemImage: "doc.on.doc")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-
-                ShareLink(item: appState.latestTranscriptText) {
-                    Label("Share", systemImage: "square.and.arrow.up")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-            }
-        }
-    }
-
-    private var modelPrompt: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "cpu")
-                .font(.system(size: 38))
-                .foregroundColor(.secondary)
-
-            Text("No Speech Model Loaded")
-                .font(.headline)
-
-            Text("Download a fast, low-memory on-device speech model to start dictating in Whispy or from the Whispy Keyboard.")
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
-
-            Button("Choose Model in Settings") {
-                showingSettings = true
-            }
-            .buttonStyle(.borderedProminent)
-        }
-        .padding()
-        .frame(maxWidth: .infinity)
-        .background(Color(.systemGray6))
-        .cornerRadius(16)
-    }
-
-    // MARK: - Bottom Record Controls
-
-    private var recordControlBar: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 24) {
-                if appState.isRecording {
-                    Button {
-                        appState.cancelRecording()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.headline)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 48, height: 48)
-                            .background(Color(.systemGray5))
-                            .clipShape(Circle())
-                    }
-                    .accessibilityLabel("Cancel recording")
-                }
-
-                Button {
-                    if appState.isRecording {
-                        appState.stopRecording()
-                    } else {
-                        appState.startRecording()
-                    }
-                } label: {
-                    ZStack {
-                        Circle()
-                            .fill(appState.isRecording ? Color.red : Color.accentColor)
-                            .frame(width: 78, height: 78)
-                            .shadow(
-                                color: (appState.isRecording ? Color.red : Color.accentColor).opacity(0.35),
-                                radius: 10
-                            )
-
-                        if appState.isRecording {
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(Color.white)
-                                .frame(width: 26, height: 26)
-                        } else {
-                            Image(systemName: "mic.fill")
-                                .font(.system(size: 30))
-                                .foregroundColor(.white)
-                        }
-                    }
-                }
-                .disabled(!appState.isModelLoaded || appState.status == .transcribing)
-                .opacity(appState.isModelLoaded ? 1 : 0.45)
-
-                if appState.isRecording {
-                    Color.clear.frame(width: 48, height: 48)
-                }
-            }
-
-            Text(appState.isRecording ? "Tap to stop & finalize" : "Tap to dictate")
-                .font(.caption)
-                .foregroundColor(.secondary)
-        }
-        .padding(.bottom, 18)
-        .padding(.top, 10)
-        .frame(maxWidth: .infinity)
-        .background(
-            LinearGradient(
-                colors: [Color(.systemBackground).opacity(0), Color(.systemBackground)],
-                startPoint: .top,
-                endPoint: .center
-            )
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(WhispyTheme.surfaceMuted)
+        .overlay(
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .strokeBorder(WhispyTheme.danger, lineWidth: 1)
         )
     }
-}
 
-private struct HostAudioLevelBars: View {
-    let level: Float
-    private let scales: [CGFloat] = [0.45, 0.75, 1.0, 0.75, 0.45]
+    private var loadingModelStrip: some View {
+        HStack(spacing: 12) {
+            ProgressView()
+                .tint(WhispyTheme.ink)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("LOADING \(appState.activeModelMonoLabel)")
+                    .monoSilkscreen(size: 10, weight: .semibold, color: WhispyTheme.ink)
+                Text("Preparing on-device speech recognition")
+                    .font(.system(size: 13))
+                    .foregroundStyle(WhispyTheme.inkMuted)
+            }
+            Spacer()
+        }
+        .padding(16)
+        .background(WhispyTheme.surfaceMuted)
+        .overlay(
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .strokeBorder(WhispyTheme.line, lineWidth: 1)
+        )
+    }
 
-    var body: some View {
-        HStack(spacing: 4) {
-            ForEach(0..<scales.count, id: \.self) { index in
-                let normalized = CGFloat(min(max(level / 0.12, 0.08), 1.0))
-                RoundedRectangle(cornerRadius: 2.5)
-                    .fill(Color.red)
-                    .frame(width: 5, height: max(8, normalized * 46 * scales[index]))
-                    .animation(.easeOut(duration: 0.08), value: level)
+    private func copyWithFeedback(_ text: String, entryID: UUID?) {
+        appState.copyToClipboard(text)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+
+        withAnimation(.easeInOut(duration: 0.14)) {
+            if let entryID {
+                copiedEntryID = entryID
+            } else {
+                copiedLatest = true
             }
         }
-        .frame(height: 48)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            withAnimation(.easeInOut(duration: 0.14)) {
+                if let entryID {
+                    if copiedEntryID == entryID {
+                        copiedEntryID = nil
+                    }
+                } else {
+                    copiedLatest = false
+                }
+            }
+        }
     }
 }
+
+// MARK: - Recent Transcripts Sheet
+
+private struct TranscriptHistorySheet: View {
+    @EnvironmentObject var appState: AppState
+    @Environment(\.dismiss) private var dismiss
+    @Binding var copiedEntryID: UUID?
+    let onCopy: (String, UUID) -> Void
+
+    private static let timeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
+    var body: some View {
+        ZStack {
+            WhispyTheme.surface
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                HStack {
+                    Text("LOGBOOK")
+                        .monoSilkscreen(size: 11, weight: .semibold, color: WhispyTheme.ink)
+                    Spacer()
+                    if !appState.transcriptLog.isEmpty {
+                        Button("Clear") {
+                            appState.clearTranscript()
+                        }
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(WhispyTheme.danger)
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 14)
+                    }
+                    Button("Done") {
+                        dismiss()
+                    }
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(WhispyTheme.ink)
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 16)
+
+                Rectangle()
+                    .fill(WhispyTheme.line)
+                    .frame(height: 1)
+
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(appState.transcriptLog) { entry in
+                            let isCopied = copiedEntryID == entry.id
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text(entry.text)
+                                    .font(WhispyFont.transcript(19))
+                                    .lineSpacing(4)
+                                    .foregroundStyle(WhispyTheme.ink)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+
+                                HStack(spacing: 14) {
+                                    Text(Self.timeFormatter.string(from: entry.createdAt))
+                                        .font(WhispyFont.mono(11, weight: .regular))
+                                        .foregroundStyle(WhispyTheme.inkMuted)
+
+                                    Text("\(LiveTickerFormatter.countWords(in: entry.text)) WORDS")
+                                        .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
+
+                                    Spacer()
+
+                                    Button {
+                                        onCopy(entry.text, entry.id)
+                                    } label: {
+                                        Text(isCopied ? "COPIED" : "COPY")
+                                            .monoSilkscreen(
+                                                size: 10,
+                                                weight: .semibold,
+                                                color: isCopied ? WhispyTheme.accent : WhispyTheme.ink
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    ShareLink(item: entry.text) {
+                                        Text("SHARE")
+                                            .monoSilkscreen(size: 10, weight: .semibold, color: WhispyTheme.inkMuted)
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 16)
+
+                            Rectangle()
+                                .fill(WhispyTheme.line)
+                                .frame(height: 1)
+                                .padding(.leading, 20)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#if DEBUG
+private enum DebugShowcaseSurface {
+    case keyboardLive
+    case lockScreenLiveActivity
+    case dynamicIslandExpanded
+    case dynamicIslandCompact
+}
+
+private struct DebugShowcaseHostView: View {
+    let surface: DebugShowcaseSurface
+    @StateObject private var keyboardViewModel: KeyboardViewModel = {
+        let vm = KeyboardViewModel()
+        vm.isHostWarm = true
+        vm.hasFullAccess = true
+        vm.needsInputModeSwitchKey = true
+        vm.recordingStartedAt = Date().addingTimeInterval(-7)
+        vm.snapshot = SharedLiveSnapshot(
+            sessionID: 42,
+            revision: 7,
+            stableText: "Okay, quick note for Thursday: move the design review to ten, ",
+            unstableText: "and ask",
+            phase: .recognizing,
+            isRecording: true,
+            statusRaw: KeyboardStatus.recording.rawValue,
+            audioLevel: 0.085,
+            warning: nil,
+            hostHeartbeatUnixMs: SharedLiveSnapshot.nowUnixMs(),
+            selectedModelID: "tinyasr-en",
+            isModelLoaded: true
+        )
+        return vm
+    }()
+
+    private let previewStartedAt = Date().addingTimeInterval(-7)
+    private let previewCommitted = "Thursday: move the design review to ten, "
+    private let previewPartial = "and ask"
+
+    var body: some View {
+        switch surface {
+        case .keyboardLive:
+            VStack(spacing: 0) {
+                HStack {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text("Notes")
+                            .font(.system(size: 16, weight: .regular))
+                    }
+                    .foregroundStyle(WhispyTheme.inkMuted)
+                    Spacer()
+                    Text("Done")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(WhispyTheme.ink)
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 14)
+                .padding(.bottom, 16)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Thursday")
+                        .font(.system(size: 28, weight: .bold))
+                        .foregroundStyle(WhispyTheme.ink)
+
+                    Text("31 December 2026 at 16:42")
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(WhispyTheme.inkMuted)
+                        .padding(.bottom, 8)
+
+                    (Text("Running late. Okay, quick note for Thursday: move the design review to ten, ")
+                        .foregroundColor(WhispyTheme.ink)
+                        + Text("and ask").foregroundColor(WhispyTheme.ink.opacity(0.45))
+                        + Text("│").foregroundColor(WhispyTheme.accent))
+                        .font(.system(size: 18, weight: .regular))
+                        .lineSpacing(5)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20)
+
+                Spacer()
+
+                KeyboardView(viewModel: keyboardViewModel)
+            }
+            .background(WhispyTheme.surface.ignoresSafeArea())
+
+        case .lockScreenLiveActivity:
+            ZStack {
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.08, green: 0.08, blue: 0.08),
+                        Color(red: 0.14, green: 0.12, blue: 0.10),
+                        Color(red: 0.05, green: 0.05, blue: 0.05),
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                .ignoresSafeArea()
+
+                VStack(spacing: 0) {
+                    VStack(spacing: 4) {
+                        Text("Wednesday 31 December")
+                            .font(.system(size: 20, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.88))
+                        Text("9:41")
+                            .font(.system(size: 86, weight: .bold))
+                            .foregroundStyle(Color.white)
+                            .tracking(-2)
+                    }
+                    .padding(.top, 38)
+
+                    Spacer()
+
+                    LockScreenLiveActivityCardView(
+                        startedAt: previewStartedAt,
+                        committed: previewCommitted,
+                        partial: previewPartial,
+                        isRecording: true,
+                        isFinalizing: false,
+                        audioLevel: 0.09
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 132)
+                }
+            }
+
+        case .dynamicIslandExpanded:
+            ZStack(alignment: .top) {
+                WhispyTheme.surface
+                    .ignoresSafeArea()
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Thursday")
+                        .font(.system(size: 28, weight: .bold))
+                        .foregroundStyle(WhispyTheme.ink.opacity(0.28))
+                    Text("Running late. Move the design review to ten and ask the team to bring the new icon sketches.")
+                        .font(.system(size: 18))
+                        .lineSpacing(5)
+                        .foregroundStyle(WhispyTheme.ink.opacity(0.22))
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 24)
+                .padding(.top, 232)
+
+                VStack(spacing: 10) {
+                    HStack {
+                        DynamicIslandExpandedLeadingView()
+                        Spacer()
+                        DynamicIslandExpandedTrailingView(startedAt: previewStartedAt)
+                    }
+                    LiveWordTickerView(
+                        committed: previewCommitted,
+                        partial: previewPartial,
+                        isFinalizing: false,
+                        fontSize: 19
+                    )
+                    .padding(.horizontal, 4)
+                    DynamicIslandExpandedBottomView(modelShortName: "TinyASR")
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 16)
+                .background(WhispyTheme.liveBlack)
+                .clipShape(RoundedRectangle(cornerRadius: 36, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 36, style: .continuous)
+                        .strokeBorder(WhispyTheme.liveEmber.opacity(0.32), lineWidth: 1)
+                )
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+            }
+
+        case .dynamicIslandCompact:
+            ZStack(alignment: .top) {
+                WhispyTheme.surface
+                    .ignoresSafeArea()
+
+                VStack(spacing: 28) {
+                    // Compact Dynamic Island pill matching real iPhone 17 Pro geometry
+                    HStack(spacing: 0) {
+                        DynamicIslandCompactLeadingView()
+                            .padding(.leading, 14)
+                        Spacer(minLength: 88)
+                        DynamicIslandCompactTrailingView(startedAt: previewStartedAt)
+                            .padding(.trailing, 14)
+                    }
+                    .frame(height: 37)
+                    .frame(width: 238)
+                    .background(WhispyTheme.liveBlack)
+                    .clipShape(Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(WhispyTheme.liveEmber.opacity(0.32), lineWidth: 0.75)
+                    )
+                    .padding(.top, 2)
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("COMPACT · DYNAMIC ISLAND")
+                            .monoSilkscreen(size: 10, weight: .medium, color: WhispyTheme.inkMuted)
+                        Text("Live Breath + Ember LED leading; auto-ticking mono timer trailing.")
+                            .font(.system(size: 14))
+                            .foregroundStyle(WhispyTheme.inkMuted)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 24)
+
+                    Spacer()
+                }
+            }
+        }
+    }
+}
+#endif
 
 #Preview {
     ContentView()

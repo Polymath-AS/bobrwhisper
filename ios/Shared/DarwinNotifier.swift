@@ -9,6 +9,7 @@ public enum DarwinNotificationName: String, CaseIterable, Sendable {
     case cmdStop = "com.whispy.cmd.stop"
     case cmdCancel = "com.whispy.cmd.cancel"
     case cmdPing = "com.whispy.cmd.ping"
+    case keyboardConsumed = "com.whispy.keyboard.consumed"
 
     // Events: Whispy Host App -> WhispyKeyboard
     case stateChanged = "com.whispy.state.changed"
