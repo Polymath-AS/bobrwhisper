@@ -30,6 +30,8 @@
 		A100000000000024 /* AudioFeedback.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000024 /* AudioFeedback.swift */; };
 		A100000000000025 /* HotKeyProcessorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000025 /* HotKeyProcessorTests.swift */; };
 		A100000000000026 /* PasteAndProfileTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000026 /* PasteAndProfileTests.swift */; };
+		A100000000000027 /* ModelDownloadHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000027 /* ModelDownloadHelper.swift */; };
+		A100000000000028 /* ModelDownloadHelperTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000028 /* ModelDownloadHelperTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -69,6 +71,8 @@
 		A200000000000024 /* AudioFeedback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioFeedback.swift; sourceTree = "<group>"; };
 		A200000000000025 /* HotKeyProcessorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotKeyProcessorTests.swift; sourceTree = "<group>"; };
 		A200000000000026 /* PasteAndProfileTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PasteAndProfileTests.swift; sourceTree = "<group>"; };
+		A200000000000027 /* ModelDownloadHelper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelDownloadHelper.swift; sourceTree = "<group>"; };
+		A200000000000028 /* ModelDownloadHelperTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelDownloadHelperTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -111,6 +115,7 @@
 				A200000000000015 /* DictionaryStore.swift */,
 				A200000000000023 /* HotKeyProcessor.swift */,
 				A200000000000016 /* LaunchAtLoginController.swift */,
+				A200000000000027 /* ModelDownloadHelper.swift */,
 				A200000000000008 /* PermissionsCoordinator.swift */,
 				A400000000000007 /* Theme */,
 				A400000000000005 /* Views */,
@@ -145,6 +150,7 @@
 				A200000000000017 /* DailyDriverTests.swift */,
 				A200000000000025 /* HotKeyProcessorTests.swift */,
 				A200000000000026 /* PasteAndProfileTests.swift */,
+				A200000000000028 /* ModelDownloadHelperTests.swift */,
 			);
 			path = WhispyTests;
 			sourceTree = "<group>";
@@ -270,6 +276,7 @@
 				A100000000000015 /* DictionaryStore.swift in Sources */,
 				A100000000000023 /* HotKeyProcessor.swift in Sources */,
 				A100000000000016 /* LaunchAtLoginController.swift in Sources */,
+				A100000000000027 /* ModelDownloadHelper.swift in Sources */,
 				A100000000000008 /* PermissionsCoordinator.swift in Sources */,
 				A100000000000007 /* MainWindowView.swift in Sources */,
 				A100000000000004 /* MenuBarView.swift in Sources */,
@@ -289,6 +296,7 @@
 				A100000000000017 /* DailyDriverTests.swift in Sources */,
 				A100000000000025 /* HotKeyProcessorTests.swift in Sources */,
 				A100000000000026 /* PasteAndProfileTests.swift in Sources */,
+				A100000000000028 /* ModelDownloadHelperTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -458,6 +466,7 @@
 					Accelerate,
 					"-lc++",
 					"-lsqlite3",
+					"-lz",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.whispy.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -507,6 +516,7 @@
 					Accelerate,
 					"-lc++",
 					"-lsqlite3",
+					"-lz",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.whispy.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";

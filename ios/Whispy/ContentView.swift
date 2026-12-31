@@ -97,23 +97,51 @@ struct ContentView: View {
                     debugShowcaseSurface = .dynamicIslandExpanded
                 } else if args.contains("-preview-dynamic-island-compact") {
                     debugShowcaseSurface = .dynamicIslandCompact
-                } else if args.contains("-preview-onboarding-1") {
+                } else if args.contains("-preview-onboarding-1-downloading") {
+                    debugOnboardingPreview = OnboardingPreviewOverride(
+                        step: .voiceAndMic,
+                        isModelReady: false,
+                        isMicGranted: true,
+                        downloadProgress: 0.42,
+                        downloadModelBadge: "TINYASR"
+                    )
+                } else if args.contains("-preview-onboarding-1-ready") {
                     debugOnboardingPreview = OnboardingPreviewOverride(
                         step: .voiceAndMic,
                         isModelReady: true,
+                        isMicGranted: true
+                    )
+                } else if args.contains("-preview-onboarding-1-failed") {
+                    debugOnboardingPreview = OnboardingPreviewOverride(
+                        step: .voiceAndMic,
+                        isModelReady: false,
+                        modelErrorMessage: "Download failed: The Internet connection appears to be offline.",
+                        isMicGranted: true
+                    )
+                } else if args.contains("-preview-onboarding-1") {
+                    debugOnboardingPreview = OnboardingPreviewOverride(
+                        step: .voiceAndMic,
+                        isModelReady: false,
                         isMicGranted: false
                     )
                 } else if args.contains("-preview-onboarding-2") {
                     debugOnboardingPreview = OnboardingPreviewOverride(
                         step: .keyboardSetup,
-                        downloadProgress: 0.72,
-                        downloadModelBadge: "TINYASR",
+                        isModelReady: true,
                         isKeyboardEnabled: true,
                         isKeyboardFullAccessGranted: false
+                    )
+                } else if args.contains("-preview-onboarding-3-gated") {
+                    debugOnboardingPreview = OnboardingPreviewOverride(
+                        step: .testKeyboard,
+                        isModelReady: false,
+                        downloadProgress: 0.42,
+                        downloadModelBadge: "TINYASR"
                     )
                 } else if args.contains("-preview-onboarding-3") {
                     debugOnboardingPreview = OnboardingPreviewOverride(
                         step: .testKeyboard,
+                        isModelReady: true,
                         downloadProgress: nil,
                         keyboardSwitchedInSandbox: true,
                         sandboxText: "Meeting moved to Thursday at ten — send the slides before lunch.",
@@ -121,7 +149,7 @@ struct ContentView: View {
                         sandboxAudioLevel: 0.0
                     )
                 } else if args.contains("-preview-onboarding-4") {
-                    debugOnboardingPreview = OnboardingPreviewOverride(step: .instantTrigger)
+                    debugOnboardingPreview = OnboardingPreviewOverride(step: .instantTrigger, isModelReady: true)
                 }
                 #endif
             }
@@ -154,6 +182,10 @@ struct ContentView: View {
             GeometryReader { geo in
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 0) {
+                        if let error = appState.errorMessage, !error.isEmpty {
+                            errorStrip(error)
+                                .padding(.bottom, 16)
+                        }
                         if let warning = appState.warningMessage {
                             warningStrip(warning)
                                 .padding(.bottom, 16)
@@ -356,6 +388,12 @@ struct ContentView: View {
 
             if appState.launchedFromKeyboard && (appState.isRecording || appState.isWarmForKeyboard) {
                 keyboardStatusStrip
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 10)
+            }
+
+            if let error = appState.errorMessage, !error.isEmpty {
+                errorStrip(error)
                     .padding(.horizontal, 24)
                     .padding(.bottom, 10)
             }
@@ -703,6 +741,53 @@ struct ContentView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 4, style: .continuous)
                 .strokeBorder(appState.isRecording ? WhispyTheme.accent : WhispyTheme.lineStrong, lineWidth: 1)
+        )
+    }
+
+    private func errorStrip(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                Text("ERROR")
+                    .monoSilkscreen(size: 9.5, weight: .semibold, color: WhispyTheme.danger)
+                Spacer()
+                Button {
+                    appState.dismissError()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(WhispyTheme.inkMuted)
+                        .padding(4)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss error")
+            }
+
+            Text(message)
+                .font(.system(size: 13, weight: .medium))
+                .lineSpacing(2)
+                .foregroundStyle(WhispyTheme.danger)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !appState.isDownloading && !appState.isLoadingModel {
+                Button {
+                    appState.retryModelSetup()
+                } label: {
+                    Text("Retry")
+                        .monoSilkscreen(size: 10, weight: .semibold, color: WhispyTheme.surface)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Rectangle().fill(WhispyTheme.danger))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(WhispyTheme.surfaceMuted)
+        .overlay(
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .strokeBorder(WhispyTheme.danger, lineWidth: 1.5)
         )
     }
 

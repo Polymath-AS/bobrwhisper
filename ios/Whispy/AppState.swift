@@ -60,8 +60,8 @@ final class AppState: ObservableObject {
     }
 
     private var app: whispy_app_t?
-    private var downloadSession: URLSession?
-    private var downloadTask: URLSessionDownloadTask?
+    private var activeDownloadTask: Task<Void, Never>?
+    private var downloadBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var modelsDirCString: UnsafeMutablePointer<CChar>?
     private var configDomainCString: UnsafeMutablePointer<CChar>?
     private var vadModelPathCString: UnsafeMutablePointer<CChar>?
@@ -200,6 +200,8 @@ final class AppState: ObservableObject {
     }
 
     deinit {
+        activeDownloadTask?.cancel()
+        endDownloadBackgroundTask()
         WhispyIntentBridge.registerInProcessHandler(nil)
         stopAudioLevelPolling()
         stopHeartbeat()
@@ -338,6 +340,7 @@ final class AppState: ObservableObject {
     }
 
     func destroyApp() {
+        cancelDownload()
         stopAudioLevelPolling()
         stopHeartbeat()
         deactivateAudioSession()
@@ -872,6 +875,30 @@ final class AppState: ObservableObject {
         publishSharedState(notifyTranscript: false)
     }
 
+    func dismissError() {
+        errorMessage = nil
+        if status == .error {
+            status = .idle
+        }
+        publishSharedState(notifyTranscript: false)
+    }
+
+    func retryModelSetup() {
+        guard !isDownloading, !isLoadingModel else { return }
+        let target = resolveModel(id: selectedModelID) ?? recommendedStarterModel
+        guard let target else {
+            shouldPresentSettings = true
+            return
+        }
+        selectedModelID = target.id
+        errorMessage = nil
+        if isValidModelOnDisk(target) {
+            loadModel()
+        } else {
+            downloadModel(target)
+        }
+    }
+
     #if DEBUG
     func applyLiveRecorderPreviewState(startSystemLiveActivity: Bool = true) {
         let start = Date().addingTimeInterval(-7)
@@ -1008,17 +1035,33 @@ final class AppState: ObservableObject {
         }
     }
 
+    func isValidModelOnDisk(_ model: SpeechModelDescriptor) -> Bool {
+        ModelDownloadHelper.isValidModelOnDisk(
+            localFilename: model.localFilename,
+            isTinyASR: model.runtime == .tinyasr,
+            in: modelsDirectory
+        )
+    }
+
     func modelExists(_ model: SpeechModelDescriptor) -> Bool {
-        guard let app else {
-            let path = modelsDirectory.appendingPathComponent(model.localFilename)
-            return FileManager.default.fileExists(atPath: path.path)
-        }
+        guard isValidModelOnDisk(model) else { return false }
+        guard let app else { return true }
         return model.id.withCString { whispy_model_exists_id(app, $0) }
     }
 
     func loadModel() {
         guard let app else { return }
         guard let model = resolveModel(id: selectedModelID) else { return }
+        guard isValidModelOnDisk(model) else {
+            isLoadingModel = false
+            isModelLoaded = false
+            errorMessage = "\(model.cleanDisplayName) is incomplete or invalid on disk. Tap Retry Download to reinstall."
+            status = .error
+            publishSharedState(notifyTranscript: false)
+            return
+        }
+
+        errorMessage = nil
         isLoadingModel = true
         status = .transcribing
         publishSharedState(notifyTranscript: false)
@@ -1034,7 +1077,7 @@ final class AppState: ObservableObject {
                     self.errorMessage = nil
                     UserDefaults.standard.set(model.id, forKey: "defaultModel")
                 } else {
-                    self.errorMessage = "Failed to load \(model.cleanDisplayName)"
+                    self.errorMessage = "Failed to load \(model.cleanDisplayName). Try downloading the model again."
                     self.isModelLoaded = false
                     self.status = .error
                 }
@@ -1062,91 +1105,120 @@ final class AppState: ObservableObject {
         if selectedModelID == model.id && isModelLoaded {
             unloadModel()
         }
-        let path = modelsDirectory.appendingPathComponent(model.localFilename)
-        try? FileManager.default.removeItem(at: path)
+        let filenames = ModelDownloadHelper.ownedFilenames(
+            localFilename: model.localFilename,
+            isTinyASR: model.runtime == .tinyasr
+        )
+        for filename in filenames {
+            let path = modelsDirectory.appendingPathComponent(filename)
+            try? FileManager.default.removeItem(at: path)
+        }
         objectWillChange.send()
         publishSharedState(notifyTranscript: false)
     }
 
     func downloadModel(_ model: SpeechModelDescriptor) {
         guard !isDownloading else { return }
-        guard let url = model.downloadURL else { return }
+        guard let url = model.downloadURL else {
+            errorMessage = "No download URL available for \(model.cleanDisplayName)."
+            status = .error
+            publishSharedState(notifyTranscript: false)
+            return
+        }
 
+        errorMessage = nil
+        if status == .error {
+            status = .idle
+        }
         isDownloading = true
         downloadingModelID = model.id
         downloadProgress = 0
-        let destinationURL = modelsDirectory.appendingPathComponent(model.localFilename)
-        try? FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
+        publishSharedState(notifyTranscript: false)
 
-        downloadSession = URLSession(
-            configuration: .default,
-            delegate: DownloadDelegate(appState: self),
-            delegateQueue: nil
+        let destinationDir = modelsDirectory
+        let items = ModelDownloadHelper.downloadItems(
+            primaryURL: url,
+            localFilename: model.localFilename,
+            sizeBytes: model.sizeBytes,
+            isTinyASR: model.runtime == .tinyasr
         )
-        downloadTask = downloadSession?.downloadTask(with: url) { [weak self] tempURL, response, error in
-            guard let self else { return }
-            let result = self.saveDownloadedModel(
-                temporaryURL: tempURL,
-                response: response,
-                error: error,
-                destinationURL: destinationURL
-            )
-            DispatchQueue.main.async {
-                self.downloadTask = nil
-                self.downloadSession?.finishTasksAndInvalidate()
-                self.downloadSession = nil
-                self.isDownloading = false
-                self.downloadingModelID = nil
 
-                switch result {
-                case .success:
+        beginDownloadBackgroundTask()
+
+        activeDownloadTask = Task { [weak self] in
+            do {
+                try await ModelDownloadHelper.downloadItems(
+                    items,
+                    to: destinationDir,
+                    onProgress: { [weak self] progress in
+                        DispatchQueue.main.async {
+                            guard let self, self.isDownloading else { return }
+                            self.downloadProgress = progress
+                        }
+                    },
+                    onOptionalWarning: { warning in
+                        NSLog("[Whispy] %@", warning)
+                    }
+                )
+                await MainActor.run {
+                    guard let self else { return }
+                    self.activeDownloadTask = nil
+                    self.isDownloading = false
+                    self.downloadingModelID = nil
                     self.downloadProgress = 1.0
+                    self.endDownloadBackgroundTask()
                     self.selectedModelID = model.id
+                    self.errorMessage = nil
                     self.loadModel()
-                case .failure(let err as URLError) where err.code == .cancelled:
-                    self.downloadProgress = 0
-                case .failure(let err):
-                    self.errorMessage = "Download failed: \(err.localizedDescription)"
-                    self.status = .error
+                }
+            } catch {
+                await MainActor.run {
+                    guard let self else { return }
+                    self.activeDownloadTask = nil
+                    self.isDownloading = false
+                    self.downloadingModelID = nil
+                    self.endDownloadBackgroundTask()
+
+                    if ModelDownloadHelper.isCancellationError(error) {
+                        self.downloadProgress = 0
+                        if self.status == .error {
+                            self.status = .idle
+                        }
+                    } else {
+                        self.downloadProgress = 0
+                        self.errorMessage = "Download failed: \(error.localizedDescription)"
+                        self.status = .error
+                    }
                     self.publishSharedState(notifyTranscript: false)
                 }
             }
         }
-        downloadTask?.resume()
     }
 
     func cancelDownload() {
-        downloadTask?.cancel()
-        downloadTask = nil
-        downloadSession?.invalidateAndCancel()
-        downloadSession = nil
+        activeDownloadTask?.cancel()
+        activeDownloadTask = nil
         isDownloading = false
         downloadingModelID = nil
         downloadProgress = 0
+        endDownloadBackgroundTask()
+        publishSharedState(notifyTranscript: false)
     }
 
-    private func saveDownloadedModel(
-        temporaryURL: URL?,
-        response: URLResponse?,
-        error: Error?,
-        destinationURL: URL
-    ) -> Result<Void, Error> {
-        if let error { return .failure(error) }
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            return .failure(ModelDownloadError.httpStatus(http.statusCode))
-        }
-        guard let temporaryURL else { return .failure(ModelDownloadError.emptyResponse) }
-
-        do {
-            if FileManager.default.fileExists(atPath: destinationURL.path) {
-                _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: temporaryURL)
-            } else {
-                try FileManager.default.moveItem(at: temporaryURL, to: destinationURL)
+    private func beginDownloadBackgroundTask() {
+        endDownloadBackgroundTask()
+        downloadBackgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "WhispyModelDownload") { [weak self] in
+            DispatchQueue.main.async {
+                self?.endDownloadBackgroundTask()
             }
-            return .success(())
-        } catch {
-            return .failure(error)
         }
+    }
+
+    private func endDownloadBackgroundTask() {
+        guard downloadBackgroundTaskID != .invalid else { return }
+        let taskID = downloadBackgroundTaskID
+        downloadBackgroundTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(taskID)
     }
 
     // MARK: - Transcript Log & Clipboard
@@ -1270,7 +1342,7 @@ private struct TranscriptLogStoreEntry: Decodable {
     }
 }
 
-private let defaultMobileSpeechModelID = "whisper-base.en"
+private let defaultMobileSpeechModelID = "tinyasr-en"
 
 func resolveLegacyStoredModelID(_ storedValue: String) -> String {
     switch storedValue {
@@ -1521,62 +1593,6 @@ enum ModelRuntime: String {
         default: self = .whisperCpp
         }
     }
-}
-
-private enum ModelDownloadError: LocalizedError {
-    case emptyResponse
-    case httpStatus(Int)
-
-    var errorDescription: String? {
-        switch self {
-        case .emptyResponse: return "No file was received."
-        case .httpStatus(let code): return "The server returned HTTP \(code)."
-        }
-    }
-}
-
-private class DownloadDelegate: NSObject, URLSessionDownloadDelegate, URLSessionDataDelegate {
-    weak var appState: AppState?
-    private var expectedBytes: Int64 = 0
-
-    init(appState: AppState) {
-        self.appState = appState
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didWriteData bytesWritten: Int64,
-        totalBytesWritten: Int64,
-        totalBytesExpectedToWrite: Int64
-    ) {
-        let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : expectedBytes
-        let progress: Double
-        if expected > 0 {
-            progress = Double(totalBytesWritten) / Double(expected)
-        } else {
-            progress = min(0.99, Double(totalBytesWritten) / Double(100_000_000))
-        }
-        DispatchQueue.main.async {
-            self.appState?.downloadProgress = progress
-        }
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
-    ) {
-        expectedBytes = response.expectedContentLength
-        completionHandler(.allow)
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didFinishDownloadingTo location: URL
-    ) {}
 }
 
 enum Status: Int {

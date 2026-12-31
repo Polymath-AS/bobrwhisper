@@ -81,6 +81,9 @@ struct SettingsView: View {
 
                     ScrollView(showsIndicators: false) {
                         VStack(alignment: .leading, spacing: 22) {
+                            if let error = appState.errorMessage, !error.isEmpty {
+                                settingsErrorBanner(error)
+                            }
                             speechModelsSection
                             dictationSection
                             keyboardSetupSection
@@ -412,6 +415,52 @@ struct SettingsView: View {
 
     // MARK: - Helpers
 
+    private func settingsErrorBanner(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                Text("ERROR")
+                    .monoSilkscreen(size: 9.5, weight: .semibold, color: WhispyTheme.danger)
+                Spacer()
+                Button {
+                    appState.dismissError()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(WhispyTheme.inkMuted)
+                        .padding(2)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss error")
+            }
+
+            Text(message)
+                .font(.system(size: 13, weight: .medium))
+                .lineSpacing(2)
+                .foregroundStyle(WhispyTheme.danger)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !appState.isDownloading && !appState.isLoadingModel {
+                Button {
+                    appState.retryModelSetup()
+                } label: {
+                    Text("Retry")
+                        .monoSilkscreen(size: 10, weight: .semibold, color: WhispyTheme.surface)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Rectangle().fill(WhispyTheme.danger))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(WhispyTheme.surfaceMuted)
+        .overlay(
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .strokeBorder(WhispyTheme.danger, lineWidth: 1.5)
+        )
+    }
+
     private var groupSurface: some View {
         RoundedRectangle(cornerRadius: 4, style: .continuous)
             .fill(WhispyTheme.surfaceMuted)
@@ -615,6 +664,51 @@ private struct AllModelsView: View {
 
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 22) {
+                        if let error = appState.errorMessage, !error.isEmpty {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text("ERROR")
+                                        .monoSilkscreen(size: 9.5, weight: .semibold, color: WhispyTheme.danger)
+                                    Spacer()
+                                    Button {
+                                        appState.dismissError()
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(WhispyTheme.inkMuted)
+                                            .padding(2)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Dismiss error")
+                                }
+
+                                Text(error)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .lineSpacing(2)
+                                    .foregroundStyle(WhispyTheme.danger)
+                                    .fixedSize(horizontal: false, vertical: true)
+
+                                if !appState.isDownloading && !appState.isLoadingModel {
+                                    Button {
+                                        appState.retryModelSetup()
+                                    } label: {
+                                        Text("Retry")
+                                            .monoSilkscreen(size: 10, weight: .semibold, color: WhispyTheme.surface)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 7)
+                                            .background(Rectangle().fill(WhispyTheme.danger))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(WhispyTheme.surfaceMuted)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .strokeBorder(WhispyTheme.danger, lineWidth: 1.5)
+                            )
+                        }
                         if !streamingModels.isEmpty {
                             modelGroup(title: "FAST STREAMING", models: streamingModels)
                         }
