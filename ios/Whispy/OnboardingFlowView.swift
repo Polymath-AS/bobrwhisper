@@ -20,7 +20,7 @@ public enum OnboardingStep: Int, CaseIterable, Equatable, Sendable {
 
     public var silkscreenTitle: String {
         switch self {
-        case .voiceAndMic: return "01 · VOICE & MIC"
+        case .voiceAndMic: return "01 · MODEL & MIC"
         case .keyboardSetup: return "02 · WHISPY KEYBOARD"
         case .testKeyboard: return "03 · TEST YOUR KEYBOARD"
         case .instantTrigger: return "04 · INSTANT TRIGGER"
@@ -110,6 +110,8 @@ public struct OnboardingProgression: Equatable, Sendable {
 #if DEBUG
 struct OnboardingPreviewOverride {
     let step: OnboardingStep
+    var isModelReady: Bool? = nil
+    var isMicGranted: Bool? = nil
     var downloadProgress: Double? = nil
     var downloadModelBadge: String = "TINYASR"
     var isKeyboardEnabled: Bool? = nil
@@ -388,21 +390,32 @@ struct OnboardingFlowView: View {
         )
     }
 
-    // MARK: - Step 01 · VOICE & MIC
+    // MARK: - Step 01 · MODEL & MIC
+
+    private var effectiveMicGranted: Bool {
+        #if DEBUG
+        if let override = previewOverride?.isMicGranted { return override }
+        #endif
+        return micPermissionStatus == .granted
+    }
+
+    private func effectiveModelReady(starter: SpeechModelDescriptor?) -> Bool {
+        #if DEBUG
+        if let override = previewOverride?.isModelReady { return override }
+        #endif
+        return appState.isModelLoaded || (starter.map { appState.modelExists($0) } ?? false)
+    }
 
     private var stepOneVoiceAndMic: some View {
         let starter = appState.recommendedStarterModel
         let modelName = starter?.cleanDisplayName ?? "TinyASR English"
-        let specLine = starter?.specLineText ?? "38 MB · OFFLINE · STREAMING"
-        let speed = starter?.speedPips ?? 5
-        let accuracy = starter?.accuracyPips ?? 4
-        let memory = starter?.memoryPips ?? 5
-        let modelReadyOrActive = appState.isModelLoaded
+        let sizeLabel = starter?.formattedSize ?? "38 MB"
+        let modelReady = effectiveModelReady(starter: starter)
+        let modelReadyOrActive = modelReady
             || appState.isLoadingModel
             || appState.isDownloading
-            || (starter.map { appState.modelExists($0) } ?? false)
-        let micGranted = micPermissionStatus == .granted
-        let micDenied = micPermissionStatus == .denied
+        let micGranted = effectiveMicGranted
+        let micDenied = !micGranted && micPermissionStatus == .denied
 
         return VStack(alignment: .leading, spacing: 0) {
             ScrollView(showsIndicators: false) {
@@ -426,24 +439,23 @@ struct OnboardingFlowView: View {
 
                     // 2 px ink-framed Polymath spec-sheet card
                     VStack(alignment: .leading, spacing: 0) {
-                        HStack {
-                            Text("YOUR FIRST VOICE")
-                                .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
-                            Spacer()
-                            Text(modelReadyOrActive ? "READY" : "RECOMMENDED")
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(modelName)
+                                .font(.system(size: 21, weight: .semibold))
+                                .foregroundStyle(WhispyTheme.ink)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            Spacer(minLength: 8)
+                            Text(stepOneModelStatusLabel(modelReady: modelReady))
                                 .monoSilkscreen(
                                     size: 9.5,
                                     weight: .semibold,
-                                    color: modelReadyOrActive ? WhispyTheme.ink : WhispyTheme.inkMuted
+                                    color: stepOneModelStatusColor(modelReady: modelReady)
                                 )
+                                .monospacedDigit()
                         }
 
-                        Text(modelName)
-                            .font(.system(size: 21, weight: .semibold))
-                            .foregroundStyle(WhispyTheme.ink)
-                            .padding(.top, 10)
-
-                        Text(specLine)
+                        Text(sizeLabel)
                             .monoSilkscreen(size: 10, weight: .medium, color: WhispyTheme.inkMuted)
                             .padding(.top, 4)
 
@@ -452,40 +464,31 @@ struct OnboardingFlowView: View {
                             .frame(height: 1)
                             .padding(.vertical, 16)
 
-                        HStack(alignment: .top, spacing: 0) {
-                            SpecMeterView(label: "SPEED", filledCount: speed)
-                            Spacer(minLength: 10)
-                            SpecMeterView(label: "ACCURACY", filledCount: accuracy)
-                            Spacer(minLength: 10)
-                            SpecMeterView(label: "MEMORY", filledCount: memory)
-                        }
-
-                        Rectangle()
-                            .fill(WhispyTheme.line)
-                            .frame(height: 1)
-                            .padding(.vertical, 16)
-
-                        HStack(spacing: 8) {
-                            SignalLED(
-                                color: micGranted ? WhispyTheme.ready : (micDenied ? WhispyTheme.danger : WhispyTheme.caution),
-                                size: 6.5
-                            )
-                            Text("MICROPHONE")
-                                .monoSilkscreen(size: 9.5, weight: .semibold, color: WhispyTheme.ink)
-                            Spacer()
-                            Text(micGranted ? "GRANTED" : (micDenied ? "DENIED" : "REQUIRED"))
-                                .monoSilkscreen(
-                                    size: 9.5,
-                                    weight: .semibold,
-                                    color: micGranted ? WhispyTheme.inkMuted : (micDenied ? WhispyTheme.danger : WhispyTheme.inkMuted)
-                                )
+                        Group {
+                            if micDenied {
+                                Button {
+                                    openAppSettings()
+                                } label: {
+                                    stepOneMicrophoneRow(micGranted: micGranted)
+                                }
+                                .buttonStyle(.plain)
+                            } else {
+                                stepOneMicrophoneRow(micGranted: micGranted)
+                            }
                         }
 
                         if micDenied {
-                            Text("Enable Microphone access in iOS Settings to dictate.")
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(WhispyTheme.danger)
-                                .padding(.top, 8)
+                            Button {
+                                openAppSettings()
+                            } label: {
+                                Text("Enable Microphone access in iOS Settings to dictate. Open Settings ↗")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(WhispyTheme.danger)
+                                    .multilineTextAlignment(.leading)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.top, 8)
                         }
 
                         Button {
@@ -496,12 +499,10 @@ struct OnboardingFlowView: View {
                                 micDenied: micDenied
                             )
                         } label: {
-                            HStack(spacing: 9) {
+                            HStack(spacing: 8) {
                                 if isRequestingMic {
                                     ProgressView()
                                         .tint(WhispyTheme.surface)
-                                } else {
-                                    SignalLED(color: micGranted ? WhispyTheme.ready : WhispyTheme.accent, size: 7)
                                 }
                                 Text(stepOneButtonTitle(modelReadyOrActive: modelReadyOrActive, micGranted: micGranted, micDenied: micDenied))
                                     .font(.system(size: 15, weight: .semibold))
@@ -521,7 +522,7 @@ struct OnboardingFlowView: View {
                             Button {
                                 appState.shouldPresentSettings = true
                             } label: {
-                                Text("Choose another voice →")
+                                Text("Choose another model →")
                                     .font(.system(size: 13.5, weight: .medium))
                                     .foregroundStyle(WhispyTheme.ink)
                             }
@@ -554,11 +555,45 @@ struct OnboardingFlowView: View {
                     .padding(.top, 26)
                 }
                 .padding(.horizontal, 24)
-                .padding(.bottom, 16)
+                .padding(.bottom, 24)
             }
-
-            quietOnDeviceFooter
         }
+    }
+
+    private func stepOneMicrophoneRow(micGranted: Bool) -> some View {
+        HStack(spacing: 8) {
+            Text("MICROPHONE")
+                .monoSilkscreen(size: 9.5, weight: .semibold, color: WhispyTheme.ink)
+            Spacer()
+            Text(micGranted ? "GRANTED" : "NOT GRANTED")
+                .monoSilkscreen(
+                    size: 9.5,
+                    weight: .semibold,
+                    color: micGranted ? WhispyTheme.ready : WhispyTheme.danger
+                )
+        }
+        .contentShape(Rectangle())
+    }
+
+    private func stepOneModelStatusLabel(modelReady: Bool) -> String {
+        if appState.isDownloading {
+            let percent = Int((min(max(appState.downloadProgress, 0), 1) * 100).rounded())
+            return "\(percent)%"
+        }
+        if appState.isLoadingModel {
+            return "LOADING"
+        }
+        return modelReady ? "READY" : "RECOMMENDED"
+    }
+
+    private func stepOneModelStatusColor(modelReady: Bool) -> Color {
+        if appState.isDownloading {
+            return WhispyTheme.accent
+        }
+        if appState.isLoadingModel {
+            return WhispyTheme.caution
+        }
+        return modelReady ? WhispyTheme.ready : WhispyTheme.inkMuted
     }
 
     private func stepOneButtonTitle(
@@ -639,20 +674,24 @@ struct OnboardingFlowView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 10)
 
-                    Text("Turn on two switches in iOS Settings so Whispy Keyboard appears under the globe key.")
+                    Text("Enable Whispy Keyboard and Allow Full Access in iOS Settings so dictation appears under the globe key.")
                         .font(.system(size: 15, weight: .regular))
                         .lineSpacing(3)
                         .foregroundStyle(WhispyTheme.inkMuted)
                         .padding(.top, 10)
 
-                    // Stark 2-row hardware schematic card
+                    // Read-only keyboard status checklist card
                     VStack(alignment: .leading, spacing: 0) {
                         HStack {
                             Text("IOS SETTINGS → WHISPY → KEYBOARDS")
                                 .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
                             Spacer()
                             Text(bothReady ? "2 / 2" : (kbOn ? "1 / 2" : "0 / 2"))
-                                .monoSilkscreen(size: 9.5, weight: .semibold, color: WhispyTheme.ink)
+                                .monoSilkscreen(
+                                    size: 9.5,
+                                    weight: .semibold,
+                                    color: bothReady ? WhispyTheme.ready : WhispyTheme.ink
+                                )
                                 .monospacedDigit()
                         }
                         .padding(.horizontal, 16)
@@ -663,10 +702,11 @@ struct OnboardingFlowView: View {
                             .fill(WhispyTheme.line)
                             .frame(height: 1)
 
-                        schematicToggleRow(
+                        keyboardStatusRow(
                             index: "01",
-                            title: "Keyboards → Whispy",
-                            isEnabled: kbOn
+                            title: "Whispy Keyboard",
+                            statusText: kbOn ? "ENABLED" : "NOT ADDED",
+                            isReady: kbOn
                         )
 
                         Rectangle()
@@ -674,11 +714,26 @@ struct OnboardingFlowView: View {
                             .frame(height: 1)
                             .padding(.horizontal, 16)
 
-                        schematicToggleRow(
+                        keyboardStatusRow(
                             index: "02",
                             title: "Allow Full Access",
-                            isEnabled: fullAccessOn
+                            statusText: fullAccessOn ? "GRANTED" : "NOT GRANTED",
+                            isReady: fullAccessOn
                         )
+
+                        Rectangle()
+                            .fill(WhispyTheme.line)
+                            .frame(height: 1)
+
+                        Text("Don't see Keyboards under Whispy? Open Settings → General → Keyboard → Keyboards → Add New Keyboard… → Whispy, then tap Whispy → Allow Full Access.")
+                            .font(.system(size: 12.5, weight: .regular))
+                            .lineSpacing(3)
+                            .foregroundStyle(WhispyTheme.inkMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .background(WhispyTheme.surfaceMuted)
 
                         if bothReady || keyboardReadyBeatActive {
                             Rectangle()
@@ -686,9 +741,8 @@ struct OnboardingFlowView: View {
                                 .frame(height: 1)
 
                             HStack(spacing: 8) {
-                                SignalLED(color: WhispyTheme.ready, size: 7)
                                 Text("READY · CONTINUING TO SANDBOX")
-                                    .monoSilkscreen(size: 9.5, weight: .semibold, color: WhispyTheme.ink)
+                                    .monoSilkscreen(size: 9.5, weight: .semibold, color: WhispyTheme.ready)
                                 Spacer()
                             }
                             .padding(.horizontal, 16)
@@ -701,26 +755,22 @@ struct OnboardingFlowView: View {
                         Rectangle()
                             .strokeBorder(bothReady ? WhispyTheme.ready : WhispyTheme.ink, lineWidth: 2)
                     )
-                    .padding(.top, 22)
+                    .padding(.top, 20)
 
                     // Calm privacy truth block defusing Apple's standard Full Access prompt
-                    HStack(alignment: .top, spacing: 10) {
-                        SignalLED(color: WhispyTheme.ready, size: 6)
-                            .padding(.top, 5)
-                        Text("iOS shows a standard warning for all keyboards. Whispy has zero network access — Full Access only lets the keyboard reach Whispy's on-device engine.")
-                            .font(.system(size: 13, weight: .regular))
-                            .lineSpacing(3)
-                            .foregroundStyle(WhispyTheme.inkMuted)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(14)
-                    .background(WhispyTheme.surfaceMuted)
-                    .overlay(
-                        Rectangle()
-                            .strokeBorder(WhispyTheme.line, lineWidth: 1)
-                    )
-                    .padding(.top, 14)
+                    Text("iOS shows a standard warning for all keyboards. Whispy has zero network access — Full Access only lets the keyboard reach Whispy's on-device engine.")
+                        .font(.system(size: 13, weight: .regular))
+                        .lineSpacing(3)
+                        .foregroundStyle(WhispyTheme.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                        .background(WhispyTheme.surfaceMuted)
+                        .overlay(
+                            Rectangle()
+                                .strokeBorder(WhispyTheme.line, lineWidth: 1)
+                        )
+                        .padding(.top, 12)
 
                     // Primary & Secondary CTAs
                     Button {
@@ -730,18 +780,15 @@ struct OnboardingFlowView: View {
                             openAppSettings()
                         }
                     } label: {
-                        HStack(spacing: 9) {
-                            SignalLED(color: bothReady ? WhispyTheme.ready : WhispyTheme.accent, size: 7)
-                            Text(bothReady ? "Continue →" : "Open Whispy Settings ↗")
-                                .font(.system(size: 15, weight: .semibold))
-                        }
-                        .foregroundStyle(WhispyTheme.surface)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 48)
-                        .background(Rectangle().fill(WhispyTheme.ink))
+                        Text(bothReady ? "Continue →" : "Open Whispy Settings ↗")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(WhispyTheme.surface)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 48)
+                            .background(Rectangle().fill(WhispyTheme.ink))
                     }
                     .buttonStyle(.plain)
-                    .padding(.top, 22)
+                    .padding(.top, 18)
 
                     Button {
                         skipStep()
@@ -756,17 +803,16 @@ struct OnboardingFlowView: View {
                     .padding(.top, 4)
                 }
                 .padding(.horizontal, 24)
-                .padding(.bottom, 16)
+                .padding(.bottom, 24)
             }
-
-            quietOnDeviceFooter
         }
     }
 
-    private func schematicToggleRow(
+    private func keyboardStatusRow(
         index: String,
         title: String,
-        isEnabled: Bool
+        statusText: String,
+        isReady: Bool
     ) -> some View {
         HStack(spacing: 12) {
             Text(index)
@@ -780,33 +826,15 @@ struct OnboardingFlowView: View {
 
             Spacer(minLength: 8)
 
-            HStack(spacing: 7) {
-                SignalLED(color: isEnabled ? WhispyTheme.ready : WhispyTheme.lineStrong.opacity(0.6), size: 6)
-                Text(isEnabled ? "ON" : "OFF")
-                    .monoSilkscreen(size: 9.5, weight: .semibold, color: isEnabled ? WhispyTheme.ink : WhispyTheme.inkMuted)
-
-                // Miniature stark hardware toggle schematic
-                ZStack(alignment: isEnabled ? .trailing : .leading) {
-                    Capsule()
-                        .fill(isEnabled ? WhispyTheme.ink : WhispyTheme.surfaceMuted)
-                        .frame(width: 34, height: 18)
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(isEnabled ? WhispyTheme.ink : WhispyTheme.lineStrong, lineWidth: 1)
-                        )
-                    Circle()
-                        .fill(isEnabled ? WhispyTheme.ready : WhispyTheme.surface)
-                        .overlay(
-                            Circle()
-                                .strokeBorder(isEnabled ? Color.clear : WhispyTheme.lineStrong, lineWidth: 0.5)
-                        )
-                        .frame(width: 12, height: 12)
-                        .padding(3)
-                }
-            }
+            Text(statusText)
+                .monoSilkscreen(
+                    size: 9.5,
+                    weight: .semibold,
+                    color: isReady ? WhispyTheme.ready : WhispyTheme.danger
+                )
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 16)
+        .padding(.vertical, 15)
     }
 
     // MARK: - Step 03 · TEST YOUR KEYBOARD
@@ -938,22 +966,19 @@ struct OnboardingFlowView: View {
                         isSandboxFocused = false
                         advanceStep()
                     } label: {
-                        HStack(spacing: 9) {
-                            SignalLED(color: dictatedSentence ? WhispyTheme.ready : WhispyTheme.accent, size: 7)
-                            Text(dictatedSentence ? "Continue →" : "Continue")
-                                .font(.system(size: 15, weight: .semibold))
-                        }
-                        .foregroundStyle(dictatedSentence ? WhispyTheme.surface : WhispyTheme.ink)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 48)
-                        .background(
-                            Rectangle()
-                                .fill(dictatedSentence ? WhispyTheme.ink : WhispyTheme.surfaceMuted)
-                                .overlay(
-                                    Rectangle()
-                                        .strokeBorder(dictatedSentence ? WhispyTheme.ink : WhispyTheme.lineStrong, lineWidth: 1)
-                                )
-                        )
+                        Text(dictatedSentence ? "Continue →" : "Continue")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(dictatedSentence ? WhispyTheme.surface : WhispyTheme.ink)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 48)
+                            .background(
+                                Rectangle()
+                                    .fill(dictatedSentence ? WhispyTheme.ink : WhispyTheme.surfaceMuted)
+                                    .overlay(
+                                        Rectangle()
+                                            .strokeBorder(dictatedSentence ? WhispyTheme.ink : WhispyTheme.lineStrong, lineWidth: 1)
+                                    )
+                            )
                     }
                     .buttonStyle(.plain)
                     .padding(.top, 18)
@@ -973,10 +998,8 @@ struct OnboardingFlowView: View {
                     }
                 }
                 .padding(.horizontal, 24)
-                .padding(.bottom, 16)
+                .padding(.bottom, 24)
             }
-
-            quietOnDeviceFooter
         }
     }
 
@@ -1100,24 +1123,19 @@ struct OnboardingFlowView: View {
                         progression.complete()
                         onComplete()
                     } label: {
-                        HStack(spacing: 9) {
-                            SignalLED(color: WhispyTheme.accent, size: 7)
-                            Text("Start Dictating")
-                                .font(.system(size: 15.5, weight: .semibold))
-                        }
-                        .foregroundStyle(WhispyTheme.surface)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 48)
-                        .background(Rectangle().fill(WhispyTheme.ink))
+                        Text("Start Dictating")
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .foregroundStyle(WhispyTheme.surface)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 48)
+                            .background(Rectangle().fill(WhispyTheme.ink))
                     }
                     .buttonStyle(.plain)
                     .padding(.top, 24)
                 }
                 .padding(.horizontal, 24)
-                .padding(.bottom, 16)
+                .padding(.bottom, 24)
             }
-
-            quietOnDeviceFooter
         }
     }
 
@@ -1151,19 +1169,6 @@ struct OnboardingFlowView: View {
     }
 
     // MARK: - Helpers
-
-    private var quietOnDeviceFooter: some View {
-        HStack(spacing: 8) {
-            SignalLED(color: WhispyTheme.ready, size: 6)
-            Text("ON-DEVICE · NOTHING LEAVES THIS PHONE")
-                .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
-                .lineLimit(1)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 24)
-        .padding(.bottom, 16)
-        .padding(.top, 6)
-    }
 
     private func advanceStep() {
         keyboardAutoAdvanceWorkItem?.cancel()

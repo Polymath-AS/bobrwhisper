@@ -135,7 +135,7 @@ struct SettingsView: View {
                         showingAllModels = true
                     } label: {
                         HStack {
-                            Text("More voices")
+                            Text("More models")
                                 .font(.system(size: 15, weight: .regular))
                                 .foregroundStyle(WhispyTheme.ink)
                             Spacer()
@@ -249,9 +249,8 @@ struct SettingsView: View {
                 keyboardStepRow(
                     number: "01",
                     title: "Add Whispy Keyboard",
-                    statusLabel: keyboardInstalled ? "DONE" : "OPEN ↗",
-                    ledColor: keyboardInstalled ? WhispyTheme.ready : WhispyTheme.caution,
-                    statusTextColor: keyboardInstalled ? WhispyTheme.inkMuted : WhispyTheme.ink,
+                    statusLabel: keyboardInstalled ? "ENABLED" : "NOT ADDED",
+                    statusTextColor: keyboardInstalled ? WhispyTheme.ready : WhispyTheme.danger,
                     destination: settingsURL
                 )
 
@@ -260,9 +259,8 @@ struct SettingsView: View {
                 keyboardStepRow(
                     number: "02",
                     title: "Allow Full Access",
-                    statusLabel: fullAccessGranted ? "DONE" : (keyboardInstalled ? "OPEN ↗" : "PENDING"),
-                    ledColor: fullAccessGranted ? WhispyTheme.ready : (keyboardInstalled ? WhispyTheme.caution : WhispyTheme.lineStrong.opacity(0.55)),
-                    statusTextColor: fullAccessGranted ? WhispyTheme.inkMuted : (keyboardInstalled ? WhispyTheme.ink : WhispyTheme.inkMuted),
+                    statusLabel: fullAccessGranted ? "GRANTED" : "NOT GRANTED",
+                    statusTextColor: fullAccessGranted ? WhispyTheme.ready : WhispyTheme.danger,
                     destination: settingsURL
                 )
 
@@ -284,18 +282,12 @@ struct SettingsView: View {
 
                     Spacer()
 
-                    HStack(spacing: 5) {
-                        SignalLED(
-                            color: keyboardSeen ? WhispyTheme.ready : (keyboardInstalled ? WhispyTheme.caution : WhispyTheme.lineStrong.opacity(0.55)),
-                            size: 6
+                    Text(keyboardSeen ? "DONE" : (keyboardInstalled ? "TRY IT" : "PENDING"))
+                        .monoSilkscreen(
+                            size: 9.5,
+                            weight: .semibold,
+                            color: keyboardSeen ? WhispyTheme.ready : (keyboardInstalled ? WhispyTheme.ink : WhispyTheme.inkMuted)
                         )
-                        Text(keyboardSeen ? "DONE" : (keyboardInstalled ? "TRY IT" : "PENDING"))
-                            .monoSilkscreen(
-                                size: 9.5,
-                                weight: .semibold,
-                                color: keyboardSeen ? WhispyTheme.inkMuted : (keyboardInstalled ? WhispyTheme.ink : WhispyTheme.inkMuted)
-                            )
-                    }
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 13)
@@ -321,6 +313,13 @@ struct SettingsView: View {
                 .buttonStyle(.plain)
             }
             .background(groupSurface)
+
+            Text("Don't see Keyboards under Whispy? Open Settings → General → Keyboard → Keyboards → Add New Keyboard… → Whispy, then tap Whispy → Allow Full Access.")
+                .font(.system(size: 12.5, weight: .regular))
+                .lineSpacing(3)
+                .foregroundStyle(WhispyTheme.inkMuted)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 2)
         }
     }
 
@@ -329,7 +328,6 @@ struct SettingsView: View {
         number: String,
         title: String,
         statusLabel: String,
-        ledColor: Color,
         statusTextColor: Color = WhispyTheme.inkMuted,
         destination: URL?
     ) -> some View {
@@ -345,11 +343,8 @@ struct SettingsView: View {
 
             Spacer()
 
-            HStack(spacing: 5) {
-                SignalLED(color: ledColor, size: 6)
-                Text(statusLabel)
-                    .monoSilkscreen(size: 9.5, weight: .semibold, color: statusTextColor)
-            }
+            Text(statusLabel)
+                .monoSilkscreen(size: 9.5, weight: .semibold, color: statusTextColor)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 13)
@@ -564,7 +559,7 @@ struct PolymathModelRow: View {
     }
 }
 
-// MARK: - Full Voice Catalog
+// MARK: - Full Model Catalog
 
 private struct AllModelsView: View {
     @EnvironmentObject var appState: AppState
@@ -604,7 +599,7 @@ private struct AllModelsView: View {
 
                     Spacer()
 
-                    Text("ALL VOICES")
+                    Text("ALL MODELS")
                         .monoSilkscreen(size: 11, weight: .semibold, color: WhispyTheme.ink)
 
                     Spacer()

@@ -114,7 +114,7 @@ final class KeyboardViewModel: ObservableObject {
 
     var activeModelBadge: String {
         guard snapshot.isModelLoaded, let id = snapshot.selectedModelID else {
-            return "NO VOICE"
+            return "NO MODEL"
         }
         if id.hasPrefix("tinyasr") { return "TINYASR" }
         return id
@@ -128,7 +128,7 @@ final class KeyboardViewModel: ObservableObject {
             return "Allow Full Access in Settings"
         }
         if !snapshot.canRecord {
-            return "Set up a voice in Whispy"
+            return "Set up a model in Whispy"
         }
         switch gestureState {
         case .cancelling:

@@ -8,6 +8,10 @@ final class OnboardingProgressionTests: XCTestCase {
         XCTAssertEqual(OnboardingStep.keyboardSetup.counterLabel, "02 / 04")
         XCTAssertEqual(OnboardingStep.testKeyboard.counterLabel, "03 / 04")
         XCTAssertEqual(OnboardingStep.instantTrigger.counterLabel, "04 / 04")
+        XCTAssertEqual(OnboardingStep.voiceAndMic.silkscreenTitle, "01 · MODEL & MIC")
+        XCTAssertEqual(OnboardingStep.keyboardSetup.silkscreenTitle, "02 · WHISPY KEYBOARD")
+        XCTAssertEqual(OnboardingStep.testKeyboard.silkscreenTitle, "03 · TEST YOUR KEYBOARD")
+        XCTAssertEqual(OnboardingStep.instantTrigger.silkscreenTitle, "04 · INSTANT TRIGGER")
 
         var progression = OnboardingProgression()
         XCTAssertEqual(progression.currentStep, .voiceAndMic)

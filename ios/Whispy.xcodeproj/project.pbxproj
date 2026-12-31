@@ -19,7 +19,7 @@
 		B100000000000023 /* KeyboardViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000021 /* KeyboardViewController.swift */; };
 		B100000000000024 /* KeyboardShared.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000022 /* KeyboardShared.swift */; };
 		B100000000000025 /* KeyboardState.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000023 /* KeyboardState.swift */; };
-		B100000000000026 /* WhispyKeyboard.appex in CopyFiles */ = {isa = PBXBuildFile; fileRef = B200000000000024 /* WhispyKeyboard.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		B100000000000026 /* WhispyKeyboard.appex in CopyFiles */ = {isa = PBXBuildFile; fileRef = B200000000000024 /* WhispyKeyboard.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		B100000000000027 /* DarwinNotifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000028 /* DarwinNotifier.swift */; };
 		B100000000000028 /* DarwinNotifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000028 /* DarwinNotifier.swift */; };
 		B100000000000029 /* KeyboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000029 /* KeyboardView.swift */; };
@@ -33,8 +33,7 @@
 		B100000000000043 /* WhispyIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000043 /* WhispyIntents.swift */; };
 		B100000000000044 /* WhispyTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000040 /* WhispyTheme.swift */; };
 		B100000000000045 /* BrandMarks.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000041 /* BrandMarks.swift */; };
-		B100000000000046 /* WhispyActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000042 /* WhispyActivityAttributes.swift */; };
-		B100000000000050 /* WhispyLiveActivity.appex in CopyFiles */ = {isa = PBXBuildFile; fileRef = B200000000000048 /* WhispyLiveActivity.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		B100000000000050 /* WhispyLiveActivity.appex in CopyFiles */ = {isa = PBXBuildFile; fileRef = B200000000000048 /* WhispyLiveActivity.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		B100000000000051 /* WhispyLiveActivityBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000044 /* WhispyLiveActivityBundle.swift */; };
 		B100000000000052 /* WhispyLiveActivityWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000045 /* WhispyLiveActivityWidget.swift */; };
 		B100000000000053 /* WhispyTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000000000040 /* WhispyTheme.swift */; };
@@ -426,7 +425,6 @@
 				B100000000000025 /* KeyboardState.swift in Sources */,
 				B100000000000044 /* WhispyTheme.swift in Sources */,
 				B100000000000045 /* BrandMarks.swift in Sources */,
-				B100000000000046 /* WhispyActivityAttributes.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -589,7 +587,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Whispy/Whispy.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_TEAM = FCWK5WR45W;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
@@ -638,7 +636,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Whispy/Whispy.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_TEAM = FCWK5WR45W;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
@@ -683,14 +681,19 @@
 		B900000000000005 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = WhispyKeyboard/Resources/WhispyKeyboard.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_TEAM = FCWK5WR45W;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WhispyKeyboard/Resources/Info.plist;
-				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Whispy needs microphone access for voice transcription.";
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
 				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.whispy.ios.keyboard;
 				PRODUCT_BUNDLE_PACKAGE_TYPE = "XPC!";
@@ -706,14 +709,19 @@
 		B900000000000006 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = WhispyKeyboard/Resources/WhispyKeyboard.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_TEAM = FCWK5WR45W;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WhispyKeyboard/Resources/Info.plist;
-				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Whispy needs microphone access for voice transcription.";
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
 				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.whispy.ios.keyboard;
 				PRODUCT_BUNDLE_PACKAGE_TYPE = "XPC!";
@@ -731,7 +739,7 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_TEAM = FCWK5WR45W;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -749,7 +757,7 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_TEAM = FCWK5WR45W;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -768,7 +776,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = WhispyLiveActivity/Resources/WhispyLiveActivity.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_TEAM = FCWK5WR45W;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WhispyLiveActivity/Resources/Info.plist;
@@ -796,7 +804,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = WhispyLiveActivity/Resources/WhispyLiveActivity.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_TEAM = FCWK5WR45W;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WhispyLiveActivity/Resources/Info.plist;

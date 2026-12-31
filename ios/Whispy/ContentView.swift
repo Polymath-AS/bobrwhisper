@@ -98,7 +98,11 @@ struct ContentView: View {
                 } else if args.contains("-preview-dynamic-island-compact") {
                     debugShowcaseSurface = .dynamicIslandCompact
                 } else if args.contains("-preview-onboarding-1") {
-                    debugOnboardingPreview = OnboardingPreviewOverride(step: .voiceAndMic)
+                    debugOnboardingPreview = OnboardingPreviewOverride(
+                        step: .voiceAndMic,
+                        isModelReady: true,
+                        isMicGranted: false
+                    )
                 } else if args.contains("-preview-onboarding-2") {
                     debugOnboardingPreview = OnboardingPreviewOverride(
                         step: .keyboardSetup,
@@ -170,68 +174,43 @@ struct ContentView: View {
                         Spacer(minLength: 28)
 
                         specSheetSetupCard
-                            .padding(.bottom, 14)
+                            .padding(.bottom, 24)
                     }
                     .padding(.horizontal, 24)
                     .frame(minHeight: geo.size.height, alignment: .topLeading)
                 }
             }
-
-            // Quiet hardware footer
-            HStack(spacing: 8) {
-                SignalLED(color: WhispyTheme.ready, size: 6)
-                Text("ON-DEVICE · NOTHING LEAVES THIS PHONE")
-                    .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, 24)
-            .padding(.bottom, 18)
-            .padding(.top, 6)
         }
     }
 
     private var specSheetSetupCard: some View {
         let starter = appState.recommendedStarterModel
         let modelName = starter?.cleanDisplayName ?? "TinyASR English"
-        let specLine = starter?.specLineText ?? "38 MB · OFFLINE · STREAMING"
-        let speed = starter?.speedPips ?? 5
-        let accuracy = starter?.accuracyPips ?? 4
-        let memory = starter?.memoryPips ?? 5
+        let sizeLabel = starter?.formattedSize ?? "38 MB"
+        let modelReady = appState.isModelLoaded || (starter.map { appState.modelExists($0) } ?? false)
         let downloadingName = appState.downloadingModelID
             .flatMap { appState.resolveModel(id: $0)?.cleanDisplayName }
             ?? modelName
 
         return VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("YOUR FIRST VOICE")
-                    .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
-                Spacer()
-                Text("RECOMMENDED")
-                    .monoSilkscreen(size: 9.5, weight: .medium, color: WhispyTheme.inkMuted)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(modelName)
+                    .font(.system(size: 21, weight: .semibold))
+                    .foregroundStyle(WhispyTheme.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Spacer(minLength: 8)
+                Text(modelReady ? "READY" : "RECOMMENDED")
+                    .monoSilkscreen(
+                        size: 9.5,
+                        weight: .semibold,
+                        color: modelReady ? WhispyTheme.ready : WhispyTheme.inkMuted
+                    )
             }
 
-            Text(modelName)
-                .font(.system(size: 21, weight: .semibold))
-                .foregroundStyle(WhispyTheme.ink)
-                .padding(.top, 12)
-
-            Text(specLine)
+            Text(sizeLabel)
                 .monoSilkscreen(size: 10, weight: .medium, color: WhispyTheme.inkMuted)
                 .padding(.top, 4)
-
-            Rectangle()
-                .fill(WhispyTheme.line)
-                .frame(height: 1)
-                .padding(.vertical, 18)
-
-            HStack(alignment: .top, spacing: 0) {
-                SpecMeterView(label: "SPEED", filledCount: speed)
-                Spacer(minLength: 10)
-                SpecMeterView(label: "ACCURACY", filledCount: accuracy)
-                Spacer(minLength: 10)
-                SpecMeterView(label: "MEMORY", filledCount: memory)
-            }
 
             if appState.isDownloading {
                 VStack(alignment: .leading, spacing: 10) {
@@ -269,7 +248,7 @@ struct ContentView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(.top, 22)
+                .padding(.top, 18)
             } else {
                 Button {
                     if starter != nil {
@@ -278,28 +257,25 @@ struct ContentView: View {
                         appState.shouldPresentSettings = true
                     }
                 } label: {
-                    HStack(spacing: 9) {
-                        SignalLED(color: WhispyTheme.accent, size: 7)
-                        Text("Download \(modelName)")
-                            .font(.system(size: 15, weight: .semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.9)
-                    }
-                    .foregroundStyle(WhispyTheme.surface)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 48)
-                    .background(
-                        Rectangle()
-                            .fill(WhispyTheme.ink)
-                    )
+                    Text("Download \(modelName)")
+                        .font(.system(size: 15, weight: .semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.9)
+                        .foregroundStyle(WhispyTheme.surface)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .background(
+                            Rectangle()
+                                .fill(WhispyTheme.ink)
+                        )
                 }
                 .buttonStyle(.plain)
-                .padding(.top, 22)
+                .padding(.top, 18)
 
                 Button {
                     appState.shouldPresentSettings = true
                 } label: {
-                    Text("Choose another voice →")
+                    Text("Choose another model →")
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(WhispyTheme.ink)
                         .frame(maxWidth: .infinity)
