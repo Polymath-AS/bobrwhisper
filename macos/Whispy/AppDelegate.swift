@@ -27,7 +27,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         // Onboarding lives inside the dashboard window now. If permissions
         // need attention on launch, flip the coordinator into onboarding mode
         // and ask SwiftUI to open the dashboard so the user actually sees it.
-        if permissions.shouldAutoShowOnLaunch {
+        #if DEBUG
+        let skipAutoOnboarding = ProcessInfo.processInfo.arguments.contains("--show-dashboard")
+        #else
+        let skipAutoOnboarding = false
+        #endif
+
+        if skipAutoOnboarding {
+            DispatchQueue.main.async { [weak self] in
+                self?.openDashboardWindow()
+            }
+        } else if permissions.shouldAutoShowOnLaunch {
             permissions.beginOnboarding()
             DispatchQueue.main.async { [weak self] in
                 self?.openDashboardWindow()

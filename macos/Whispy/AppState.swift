@@ -22,6 +22,8 @@ class AppState: ObservableObject {
     /// Live hypothesis suffix still being decoded or cleaned.
     @Published private(set) var unstableTranscript: String = ""
     @Published private(set) var lastTranscript: String = ""
+    @Published private(set) var lastTargetAppName: String?
+    @Published private(set) var recordingElapsedSeconds: Int = 0
     @Published private(set) var errorMessage: String?
     /// Non-fatal advisory text (stuck mic, Bluetooth mic, etc.). Cleared
     /// automatically a few seconds after it is set so the UI doesn't have to
@@ -30,8 +32,10 @@ class AppState: ObservableObject {
     @Published private(set) var warningMessage: String?
     private var warningClearWorkItem: DispatchWorkItem?
     @Published private(set) var isDownloading: Bool = false
+    @Published private(set) var downloadingModelID: String?
     @Published var downloadProgress: Double = 0
     @Published private(set) var isDownloadingCleanupModel: Bool = false
+    @Published private(set) var downloadingCleanupModelID: String?
     @Published var cleanupModelDownloadProgress: Double = 0
     @Published private(set) var installedCleanupModelIDs: Set<String> = []
     @Published private(set) var selectedCleanupModelID: String =
@@ -40,9 +44,9 @@ class AppState: ObservableObject {
 
     @Published private(set) var availableModels: [SpeechModelDescriptor] = []
     @Published var selectedModelID: String = defaultSpeechModelID
-    @Published var dictationMode: DictationMode = DictationMode(
-        rawValue: UserDefaults.standard.string(forKey: AppState.dictationModeKey) ?? ""
-    ) ?? .general {
+    @Published var dictationMode: DictationMode = DictationMode.fromStoredValue(
+        UserDefaults.standard.string(forKey: AppState.dictationModeKey)
+    ) {
         didSet {
             UserDefaults.standard.set(dictationMode.rawValue, forKey: AppState.dictationModeKey)
             persistSettings()
@@ -89,6 +93,7 @@ class AppState: ObservableObject {
 
     private var app: whispy_app_t?
     private var audioLevelTimer: Timer?
+    private var recordingStartDate: Date?
     private var modelsDirCString: UnsafeMutablePointer<CChar>?
     private var configDomainCString: UnsafeMutablePointer<CChar>?
     private var vadModelPathCString: UnsafeMutablePointer<CChar>?
@@ -131,14 +136,14 @@ class AppState: ObservableObject {
 
     var statusText: String {
         if isLoadingModel {
-            return "Loading model..."
+            return "Loading model…"
         }
         switch status {
         case .idle: return "Ready"
-        case .recording: return "Recording..."
-        case .transcribing: return "Transcribing..."
-        case .formatting: return "Formatting..."
-        case .ready: return "Done"
+        case .recording: return "Recording…"
+        case .transcribing: return "Transcribing…"
+        case .formatting: return "Formatting…"
+        case .ready: return "Ready"
         case .error: return errorMessage ?? "Error"
         }
     }
@@ -463,6 +468,14 @@ class AppState: ObservableObject {
             activeSessionID = sessionID
             latestSessionRevision = 0
             focusedFieldSession = fieldSession
+            let frontApp = NSWorkspace.shared.frontmostApplication
+            if frontApp?.bundleIdentifier != Bundle.main.bundleIdentifier {
+                lastTargetAppName = frontApp?.localizedName
+            } else {
+                lastTargetAppName = nil
+            }
+            recordingStartDate = Date()
+            recordingElapsedSeconds = 0
             isRecording = true
             stableTranscript = ""
             unstableTranscript = ""
@@ -501,6 +514,12 @@ class AppState: ObservableObject {
         audioLevelTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
             guard let self = self, let app = self.app else { return }
             self.audioLevel = whispy_get_audio_level(app)
+            if let start = self.recordingStartDate {
+                let elapsed = max(0, Int(Date().timeIntervalSince(start)))
+                if elapsed != self.recordingElapsedSeconds {
+                    self.recordingElapsedSeconds = elapsed
+                }
+            }
         }
     }
 
@@ -632,6 +651,7 @@ class AppState: ObservableObject {
         guard !isDownloadingCleanupModel else { return }
 
         isDownloadingCleanupModel = true
+        downloadingCleanupModelID = model.id
         cleanupModelDownloadProgress = 0
         let destinationURL = cleanupModelPath(model)
         try? FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
@@ -654,6 +674,7 @@ class AppState: ObservableObject {
                 self.cleanupDownloadSession?.finishTasksAndInvalidate()
                 self.cleanupDownloadSession = nil
                 self.isDownloadingCleanupModel = false
+                self.downloadingCleanupModelID = nil
 
                 switch result {
                 case .success:
@@ -677,7 +698,28 @@ class AppState: ObservableObject {
         cleanupDownloadSession?.invalidateAndCancel()
         cleanupDownloadSession = nil
         isDownloadingCleanupModel = false
+        downloadingCleanupModelID = nil
         cleanupModelDownloadProgress = 0
+    }
+
+    func deleteSpeechModel(_ model: SpeechModelDescriptor) {
+        guard !isRecording else {
+            presentWarning("Stop recording before removing a model.")
+            return
+        }
+        guard !(selectedModelID == model.id && isModelLoaded) else {
+            presentWarning("Switch to another speech model before removing \(model.cleanDisplayName).")
+            return
+        }
+        let path = modelsDirectory.appendingPathComponent(model.localFilename)
+        do {
+            if FileManager.default.fileExists(atPath: path.path) {
+                try FileManager.default.removeItem(at: path)
+            }
+            objectWillChange.send()
+        } catch {
+            presentWarning("Could not remove \(model.cleanDisplayName): \(error.localizedDescription)")
+        }
     }
 
     func downloadModel(_ model: SpeechModelDescriptor) {
@@ -685,6 +727,7 @@ class AppState: ObservableObject {
         guard let url = model.downloadURL else { return }
 
         isDownloading = true
+        downloadingModelID = model.id
         downloadProgress = 0
 
         let destinationURL = modelsDirectory.appendingPathComponent(model.localFilename)
@@ -710,6 +753,7 @@ class AppState: ObservableObject {
                 self.downloadSession?.finishTasksAndInvalidate()
                 self.downloadSession = nil
                 self.isDownloading = false
+                self.downloadingModelID = nil
 
                 switch result {
                 case .success:
@@ -733,6 +777,7 @@ class AppState: ObservableObject {
         downloadSession?.invalidateAndCancel()
         downloadSession = nil
         isDownloading = false
+        downloadingModelID = nil
         downloadProgress = 0
     }
 
@@ -775,6 +820,35 @@ class AppState: ObservableObject {
             _ = whispy_log_clear(app)
         }
         transcriptLog.removeAll()
+    }
+
+    func removeTranscriptEntry(id: UUID) {
+        transcriptLog.removeAll { $0.id == id }
+    }
+
+    var installedModelsDiskUsageLabel: String? {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: modelsDirectory,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+        let modelExtensions: Set<String> = ["bin", "gguf", "tzf", "onnx", "tpar"]
+        var totalBytes: UInt64 = 0
+        for file in files where modelExtensions.contains(file.pathExtension.lowercased()) {
+            if let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 {
+                totalBytes += UInt64(size)
+            }
+        }
+        guard totalBytes > 0 else { return nil }
+        let gb = Double(totalBytes) / (1024.0 * 1024.0 * 1024.0)
+        if gb >= 0.95 {
+            return String(format: "%.1f GB USED", gb)
+        }
+        let mb = Double(totalBytes) / (1024.0 * 1024.0)
+        return String(format: "%.0f MB USED", max(1, mb))
     }
 
     private func appendTranscriptLogEntry(_ transcript: String, persistToStore: Bool) {
@@ -857,41 +931,50 @@ struct RecordingParameters: Equatable {
 }
 
 enum DictationMode: String, CaseIterable, Identifiable {
-    case general = "general"
-    case prompting = "prompting"
+    case standard = "standard"
+    case code = "code"
     case literal = "literal"
 
     var id: String { rawValue }
 
-    var displayName: String {
-        switch self {
-        case .general: return "General / Jarvis"
-        case .prompting: return "Prompting / Code"
-        case .literal: return "Literal"
+    static func fromStoredValue(_ storedValue: String?) -> DictationMode {
+        switch storedValue {
+        case "standard", "general":
+            return .standard
+        case "code", "prompting":
+            return .code
+        case "literal", "raw":
+            return .literal
+        default:
+            return .standard
         }
     }
 
-    var shortBadge: String {
+    var displayName: String {
         switch self {
-        case .general: return "Jarvis"
-        case .prompting: return "Code"
-        case .literal: return "Literal"
+        case .standard: return "Standard"
+        case .code: return "Code"
+        case .literal: return "Raw"
         }
+    }
+
+    var shortName: String {
+        displayName
     }
 
     var icon: String {
         switch self {
-        case .general: return "waveform"
-        case .prompting: return "chevron.left.forwardslash.chevron.right"
+        case .standard: return "text.alignleft"
+        case .code: return "chevron.left.forwardslash.chevron.right"
         case .literal: return "text.quote"
         }
     }
 
     var subtitle: String {
         switch self {
-        case .general: return "Fast voice commands & everyday dictation"
-        case .prompting: return "Technical prompts, code identifiers & polish"
-        case .literal: return "Raw transcript with no AI rewriting"
+        case .standard: return "Natural punctuation and formatting"
+        case .code: return "Preserves identifiers, paths, and CLI flags"
+        case .literal: return "Exact transcript without cleanup"
         }
     }
 
@@ -912,7 +995,7 @@ enum DictationMode: String, CaseIterable, Identifiable {
                 useLLMFormatting: false,
                 whisperMode: whisperMode
             )
-        case .general:
+        case .standard:
             let mode: whispy_postprocess_mode_e
             if !useLLMFormatting {
                 mode = WHISPY_POSTPROCESS_LITERAL
@@ -929,7 +1012,7 @@ enum DictationMode: String, CaseIterable, Identifiable {
                 useLLMFormatting: llmAllowed,
                 whisperMode: whisperMode
             )
-        case .prompting:
+        case .code:
             let mode: whispy_postprocess_mode_e
             if !useLLMFormatting {
                 mode = WHISPY_POSTPROCESS_LITERAL
@@ -1027,29 +1110,121 @@ struct SpeechModelDescriptor: Identifiable, Equatable {
         family.lowercased() == "whisper"
     }
 
+    var isEnglishOnly: Bool {
+        id.hasSuffix(".en")
+    }
+
     var supportsStreaming: Bool {
         (capabilities & Self.streamPartialCapabilityBit) != 0
     }
 
-    var runtimeBadge: String {
-        runtime.rawValue
-    }
-
-    var ramBadge: String? {
-        switch runtime {
-        case .tinyasr:
-            return "~110 MB RAM"
-        case .whisperCpp:
-            guard sizeBytes > 0 else { return nil }
-            let ramBytes = Double(sizeBytes) * 1.25
-            return "~\(Self.formatBytes(ramBytes)) RAM"
-        case .coreml, .onnx, .server:
-            return nil
+    var cleanDisplayName: String {
+        switch id {
+        case "tinyasr-en":
+            return "TinyASR English"
+        case "whisper-tiny", "whisper-tiny.en":
+            return "Whisper Tiny"
+        case "whisper-base", "whisper-base.en":
+            return "Whisper Base"
+        case "whisper-small", "whisper-small.en":
+            return "Whisper Small"
+        case "whisper-medium", "whisper-medium.en":
+            return "Whisper Medium"
+        case "whisper-large-v3":
+            return "Whisper Large v3"
+        case "whisper-large-v3-turbo":
+            return "Whisper Large v3 Turbo"
+        default:
+            if let parenIndex = displayName.firstIndex(of: "(") {
+                return displayName[..<parenIndex].trimmingCharacters(in: .whitespaces)
+            }
+            return displayName
         }
     }
 
-    var detailsText: String {
-        "\(family.capitalized) • \(formattedSize)"
+    var displaySizeLabel: String {
+        switch id {
+        case "tinyasr-en":
+            return "38 MB"
+        case "whisper-tiny", "whisper-tiny.en":
+            return "75 MB"
+        case "whisper-base", "whisper-base.en":
+            return "142 MB"
+        case "whisper-small", "whisper-small.en":
+            return "466 MB"
+        case "whisper-medium", "whisper-medium.en":
+            return "1.5 GB"
+        case "whisper-large-v3":
+            return "3.1 GB"
+        case "whisper-large-v3-turbo":
+            return "1.5 GB"
+        default:
+            return formattedSize
+        }
+    }
+
+    var summaryDescription: String {
+        switch id {
+        case "tinyasr-en":
+            return "Fast streaming, low memory"
+        case "whisper-tiny", "whisper-tiny.en":
+            return "Fastest, basic accuracy"
+        case "whisper-base", "whisper-base.en":
+            return "Fast, everyday accuracy"
+        case "whisper-small", "whisper-small.en":
+            return "Balanced speed and accuracy"
+        case "whisper-medium", "whisper-medium.en":
+            return "High accuracy"
+        case "whisper-large-v3":
+            return "Maximum accuracy"
+        case "whisper-large-v3-turbo":
+            return "Highest accuracy"
+        default:
+            return supportsStreaming ? "Streaming recognition" : "Offline recognition"
+        }
+    }
+
+    var subtitleText: String {
+        "\(displaySizeLabel) · \(summaryDescription)"
+    }
+
+    var specSubtitle: String {
+        let tag: String
+        switch id {
+        case "tinyasr-en":
+            tag = "STREAMING"
+        case "whisper-large-v3", "whisper-large-v3-turbo":
+            tag = "MULTILINGUAL"
+        default:
+            tag = isEnglishOnly ? "ENGLISH" : "MULTILINGUAL"
+        }
+        return "\(displaySizeLabel.uppercased()) · \(tag)"
+    }
+
+    var speedRating: Int {
+        switch id {
+        case "tinyasr-en": return 5
+        case "whisper-tiny", "whisper-tiny.en": return 5
+        case "whisper-base", "whisper-base.en": return 4
+        case "whisper-small", "whisper-small.en": return 4
+        case "whisper-large-v3-turbo": return 3
+        case "whisper-medium", "whisper-medium.en": return 2
+        case "whisper-large-v3": return 1
+        default: return 3
+        }
+    }
+
+    var accuracyRating: Int {
+        switch id {
+        case "tinyasr-en": return 3
+        case "whisper-tiny", "whisper-tiny.en": return 2
+        case "whisper-base", "whisper-base.en": return 3
+        case "whisper-small", "whisper-small.en": return 4
+        case "whisper-medium", "whisper-medium.en": return 4
+        case "whisper-large-v3-turbo": return 5
+        case "whisper-large-v3": return 5
+        default: return 3
+        }
     }
 
     var formattedSize: String {
@@ -1076,6 +1251,41 @@ struct CleanupModelDescriptor: Identifiable, Equatable {
     let isRecommended: Bool
     let isLegacy: Bool
 
+    var subtitleText: String {
+        "\(sizeLabel) · \(detail)"
+    }
+
+    var specSubtitle: String {
+        switch id {
+        case "qwen3.5-0.8b": return "\(sizeLabel.uppercased()) · RECOMMENDED"
+        case "gemma3-1b": return sizeLabel.uppercased()
+        case "qwen3.5-2b": return "\(sizeLabel.uppercased()) · HIGHER QUALITY"
+        default: return "\(sizeLabel.uppercased()) · INSTALLED"
+        }
+    }
+
+    var speedRating: Int {
+        switch id {
+        case "qwen3.5-0.8b": return 5
+        case "gemma3-1b": return 4
+        case "qwen3.5-2b": return 3
+        case "qwen2.5-0.5b": return 5
+        case "llama3.2-1b": return 4
+        default: return 3
+        }
+    }
+
+    var accuracyRating: Int {
+        switch id {
+        case "qwen3.5-0.8b": return 4
+        case "gemma3-1b": return 4
+        case "qwen3.5-2b": return 5
+        case "qwen2.5-0.5b": return 3
+        case "llama3.2-1b": return 3
+        default: return 3
+        }
+    }
+
     static let defaultID = "qwen3.5-0.8b"
 
     static let all: [CleanupModelDescriptor] = [
@@ -1084,8 +1294,8 @@ struct CleanupModelDescriptor: Identifiable, Equatable {
             displayName: "Qwen 3.5 0.8B",
             localFilename: "Qwen3.5-0.8B-Q4_K_M.gguf",
             downloadURL: URL(string: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf")!,
-            sizeLabel: "~508 MB",
-            detail: "Recommended • Fast & low RAM",
+            sizeLabel: "508 MB",
+            detail: "Recommended, fast",
             isRecommended: true,
             isLegacy: false
         ),
@@ -1094,8 +1304,8 @@ struct CleanupModelDescriptor: Identifiable, Equatable {
             displayName: "Gemma 3 1B IT",
             localFilename: "gemma-3-1b-it-Q4_K_M.gguf",
             downloadURL: URL(string: "https://huggingface.co/ggml-org/gemma-3-1b-it-GGUF/resolve/main/gemma-3-1b-it-Q4_K_M.gguf")!,
-            sizeLabel: "~769 MB",
-            detail: "Fast • Non-reasoning instruct",
+            sizeLabel: "769 MB",
+            detail: "Fast",
             isRecommended: false,
             isLegacy: false
         ),
@@ -1104,8 +1314,8 @@ struct CleanupModelDescriptor: Identifiable, Equatable {
             displayName: "Qwen 3.5 2B",
             localFilename: "Qwen3.5-2B-Q4_K_M.gguf",
             downloadURL: URL(string: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf")!,
-            sizeLabel: "~1.22 GB",
-            detail: "High quality • Complex prompts",
+            sizeLabel: "1.2 GB",
+            detail: "Higher quality",
             isRecommended: false,
             isLegacy: false
         ),
@@ -1114,8 +1324,8 @@ struct CleanupModelDescriptor: Identifiable, Equatable {
             displayName: "Qwen 2.5 0.5B",
             localFilename: "qwen2.5-0.5b-instruct-q4_k_m.gguf",
             downloadURL: URL(string: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf")!,
-            sizeLabel: "~469 MB",
-            detail: "Legacy compatible",
+            sizeLabel: "469 MB",
+            detail: "Older model",
             isRecommended: false,
             isLegacy: true
         ),
@@ -1124,8 +1334,8 @@ struct CleanupModelDescriptor: Identifiable, Equatable {
             displayName: "Llama 3.2 1B",
             localFilename: "llama-3.2-1b-q4_k_m.gguf",
             downloadURL: URL(string: "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf")!,
-            sizeLabel: "~770 MB",
-            detail: "Legacy compatible",
+            sizeLabel: "770 MB",
+            detail: "Older model",
             isRecommended: false,
             isLegacy: true
         ),

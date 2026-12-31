@@ -5,209 +5,294 @@ struct MenuBarView: View {
     @EnvironmentObject var permissions: PermissionsCoordinator
     @Environment(\.openSettings) private var openSettings
     @Environment(\.openWindow) private var openWindow
-    private static let logTimestampFormatter: DateFormatter = {
+    @AppStorage("hotkeyCombo") private var hotkeyCombo: String = "option+space"
+
+    @State private var copiedID: UUID?
+
+    private static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
-        formatter.dateStyle = .none
-        formatter.timeStyle = .short
+        formatter.dateFormat = "HH:mm"
         return formatter
     }()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            // Status
-            HStack {
-                Image(systemName: appState.statusIcon)
-                    .foregroundColor(statusColor)
-                Text(appState.statusText)
-                    .font(.headline)
-
-                Spacer()
-
-                Text(appState.dictationMode.shortBadge)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.secondary.opacity(0.14))
-                    .clipShape(Capsule())
-            }
-            .padding(.horizontal)
-            .padding(.top, 8)
-
-            // Non-fatal advisories (stuck mic, Bluetooth mic, ...). Auto-clears
-            // via AppState; tapping dismisses immediately.
-            if let warning = appState.warningMessage {
-                HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.yellow)
-                        .font(.caption)
-                    Text(warning)
-                        .font(.caption)
-                        .foregroundStyle(.primary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: 0) {
+            // Header: whispy. + LED + active model subtitle
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .center) {
+                    WhispyWordmark(size: 16)
+                    Spacer()
+                    HStack(spacing: 5) {
+                        SignalLED(state: ledState, size: 6)
+                        Text(statusBadge)
+                            .silkscreen(size: 9.5, weight: .semibold)
+                            .foregroundStyle(appState.isRecording ? WhispyPalette.accent : WhispyPalette.inkMuted)
+                    }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color.yellow.opacity(0.12))
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .padding(.horizontal, 8)
+
+                Text(modelSubtitle)
+                    .silkscreen(size: 9, weight: .regular)
+                    .foregroundStyle(WhispyPalette.inkMuted)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+
+            if let warning = appState.warningMessage {
+                WhispyDivider()
+                HStack(spacing: 6) {
+                    SignalLED(state: .caution, size: 6)
+                    Text(warning)
+                        .font(WhispyFont.ui(11.5))
+                        .foregroundStyle(WhispyPalette.ink)
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(WhispyPalette.caution.opacity(0.1))
+                .contentShape(Rectangle())
                 .onTapGesture { appState.dismissWarning() }
             }
 
-            Divider()
+            WhispyDivider()
 
-            // Activity log
-            if !appState.transcriptLog.isEmpty {
-                HStack {
-                    Text("Activity Log")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-
-                    Spacer()
-
-                    Button("Clear") {
-                        appState.clearTranscriptLog()
+            // Primary controls
+            VStack(spacing: 0) {
+                popoverActionRow(
+                    title: appState.isRecording ? "Stop Dictation" : "Start Dictation",
+                    isDisabled: appState.status == .transcribing || appState.status == .formatting || appState.isLoadingModel
+                ) {
+                    if appState.isRecording {
+                        appState.stopRecording()
+                    } else {
+                        appState.startRecording()
                     }
-                    .buttonStyle(.plain)
-                    .font(.caption)
-                }
-                .padding(.horizontal)
-
-                ScrollView {
-                    VStack(spacing: 0) {
-                        ForEach(appState.transcriptLog.prefix(15)) { entry in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(Self.logTimestampFormatter.string(from: entry.createdAt))
-                                    .font(.system(size: 11, weight: .regular, design: .monospaced))
-                                    .foregroundColor(.secondary)
-
-                                Text(entry.text)
-                                    .font(.caption)
-                                    .foregroundColor(.primary)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .padding(.horizontal)
-                            .padding(.vertical, 8)
-
-                            if entry.id != appState.transcriptLog.prefix(15).last?.id {
-                                Divider()
-                            }
+                } trailing: {
+                    HStack(spacing: 3) {
+                        ForEach(HotkeyKeycaps.tokens(for: hotkeyCombo), id: \.self) { token in
+                            KeycapView(label: token, fontSize: 9.5)
                         }
                     }
                 }
-                .frame(maxHeight: 180)
 
-                Button("Copy to Clipboard") {
-                    appState.copyToClipboard()
+                // Style submenu row
+                HStack {
+                    Text("Style")
+                        .font(WhispyFont.ui(12.5))
+                        .foregroundStyle(WhispyPalette.ink)
+                    Spacer()
+                    Menu {
+                        Picker("Style", selection: $appState.dictationMode) {
+                            ForEach(DictationMode.allCases) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.inline)
+                    } label: {
+                        Text(appState.dictationMode.displayName)
+                            .font(WhispyFont.ui(12))
+                            .foregroundStyle(WhispyPalette.inkMuted)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
                 }
-                .padding(.horizontal)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
 
-                Divider()
-            }
-
-            // Quick settings
-            Picker("Mode", selection: $appState.dictationMode) {
-                ForEach(DictationMode.allCases) { mode in
-                    Text(mode.displayName).tag(mode)
+                // Microphone selector row
+                HStack {
+                    Text("Microphone")
+                        .font(WhispyFont.ui(12.5))
+                        .foregroundStyle(WhispyPalette.ink)
+                    Spacer()
+                    Menu {
+                        Picker("Microphone", selection: $appState.selectedInputDeviceID) {
+                            Text("System Default").tag("")
+                            ForEach(appState.inputDevices) { device in
+                                Text(device.name).tag(device.id)
+                            }
+                        }
+                        .pickerStyle(.inline)
+                    } label: {
+                        Text(selectedMicrophoneName)
+                            .font(WhispyFont.ui(12))
+                            .foregroundStyle(WhispyPalette.inkMuted)
+                            .lineLimit(1)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .disabled(appState.isRecording)
+                    .fixedSize()
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
             }
-            .pickerStyle(.menu)
-            .padding(.horizontal)
+            .padding(.vertical, 4)
 
-            if appState.dictationMode == .general {
-                Picker("Tone", selection: $appState.tone) {
-                    ForEach(Tone.allCases) { tone in
-                        Text(tone.rawValue).tag(tone)
+            // Recent entries in New York serif
+            if !appState.transcriptLog.isEmpty {
+                WhispyDivider()
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("RECENT")
+                        .silkscreen(size: 9, weight: .semibold)
+                        .foregroundStyle(WhispyPalette.inkMuted)
+                        .padding(.horizontal, 14)
+                        .padding(.top, 9)
+                        .padding(.bottom, 4)
+
+                    ForEach(appState.transcriptLog.prefix(3)) { entry in
+                        Button {
+                            appState.copyTranscript(entry.text)
+                            copiedID = entry.id
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                                if copiedID == entry.id { copiedID = nil }
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(entry.text)
+                                    .font(WhispyFont.transcript(12.5))
+                                    .foregroundStyle(WhispyPalette.ink)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                                if copiedID == entry.id {
+                                    Text("COPIED")
+                                        .silkscreen(size: 9, weight: .medium)
+                                        .foregroundStyle(WhispyPalette.ready)
+                                } else {
+                                    Text(Self.timeFormatter.string(from: entry.createdAt))
+                                        .font(WhispyFont.mono(10))
+                                        .monospacedDigit()
+                                        .foregroundStyle(WhispyPalette.inkMuted)
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .pickerStyle(.menu)
-                .padding(.horizontal)
+                .padding(.bottom, 6)
             }
 
-            Toggle("Quiet / Whisper Mode", isOn: $appState.whisperMode)
-                .padding(.horizontal)
+            WhispyDivider()
 
-            if appState.hasInstalledCleanupModel {
-                Toggle("AI Cleanup", isOn: $appState.useLLMFormatting)
-                    .disabled(appState.dictationMode == .literal)
-                    .padding(.horizontal)
+            // Navigation & Quit with physical keycaps
+            VStack(spacing: 0) {
+                popoverActionRow(title: "Open Logbook") {
+                    openWindow(id: "dashboard")
+                    NSApp.activate(ignoringOtherApps: true)
+                } trailing: {
+                    HStack(spacing: 3) {
+                        KeycapView(label: "⌘", fontSize: 9.5)
+                        KeycapView(label: "L", fontSize: 9.5)
+                    }
+                }
+
+                popoverActionRow(title: "Settings…") {
+                    openSettings()
+                    NSApp.activate(ignoringOtherApps: true)
+                } trailing: {
+                    HStack(spacing: 3) {
+                        KeycapView(label: "⌘", fontSize: 9.5)
+                        KeycapView(label: ",", fontSize: 9.5)
+                    }
+                }
+
+                if !permissions.micGranted || !permissions.accessibilityGranted {
+                    popoverActionRow(title: "Check Permissions…") {
+                        (NSApp.delegate as? AppDelegate)?.relaunchOnboarding()
+                    } trailing: {
+                        SignalLED(state: .caution, size: 6)
+                    }
+                }
+
+                popoverActionRow(title: "Quit Whispy") {
+                    NSApplication.shared.terminate(nil)
+                } trailing: {
+                    HStack(spacing: 3) {
+                        KeycapView(label: "⌘", fontSize: 9.5)
+                        KeycapView(label: "Q", fontSize: 9.5)
+                    }
+                }
             }
+            .padding(.vertical, 4)
 
-            Divider()
+            WhispyDivider()
 
-            // Actions
-            Button("Open Dashboard") {
-                openWindow(id: "dashboard")
-                NSApp.activate(ignoringOtherApps: true)
+            // Maker mark footer
+            HStack {
+                PolymathMakerMark()
+                Spacer()
+                Text("V0.1")
+                    .silkscreen(size: 9, weight: .regular)
+                    .foregroundStyle(WhispyPalette.inkMuted)
             }
-            .padding(.horizontal)
-
-            Button("Settings...") {
-                openSettings()
-                NSApp.activate(ignoringOtherApps: true)
-            }
-            .keyboardShortcut(",", modifiers: .command)
-            .padding(.horizontal)
-
-            // Permission warning + re-run hook. Yellow strip mirrors the
-            // warning-banner pattern established for non-fatal advisories.
-            if !permissions.micGranted || !permissions.accessibilityGranted {
-                permissionStatusRow
-            }
-
-            Button("Re-run Onboarding...") {
-                (NSApp.delegate as? AppDelegate)?.relaunchOnboarding()
-            }
-            .padding(.horizontal)
-
-            Button("Quit Whispy") {
-                NSApplication.shared.terminate(nil)
-            }
-            .keyboardShortcut("q", modifiers: .command)
-            .padding(.horizontal)
-            .padding(.bottom, 8)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
         }
-        .frame(width: 320)
+        .frame(width: 292)
+        .background(WhispyPalette.surface)
+        .onAppear {
+            appState.refreshInputDevices()
+        }
     }
 
-    private var statusColor: Color {
-        switch appState.status {
-        case .idle: return .secondary
-        case .recording: return .red
-        case .transcribing, .formatting: return .blue
-        case .ready: return .green
-        case .error: return .orange
+    private func popoverActionRow<Trailing: View>(
+        title: String,
+        isDisabled: Bool = false,
+        action: @escaping () -> Void,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        Button(action: action) {
+            HStack {
+                Text(title)
+                    .font(WhispyFont.ui(12.5))
+                    .foregroundStyle(WhispyPalette.ink)
+                Spacer()
+                trailing()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.45 : 1)
     }
 
-    private var permissionStatusRow: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if !permissions.micGranted {
-                permissionLine(name: "Microphone", missing: true, mandatory: true)
-            }
-            if !permissions.accessibilityGranted {
-                permissionLine(name: "Accessibility", missing: true, mandatory: false)
-            }
+    private var ledState: SignalLED.State {
+        if appState.isRecording { return .live }
+        if appState.isLoadingModel || appState.status == .transcribing || appState.status == .formatting {
+            return .caution
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.yellow.opacity(0.12))
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .padding(.horizontal, 8)
+        if appState.status == .error { return .fault }
+        return appState.isModelLoaded ? .ready : .muted
     }
 
-    private func permissionLine(name: String, missing: Bool, mandatory: Bool) -> some View {
-        HStack(alignment: .top, spacing: 6) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.yellow)
-                .font(.caption)
-            Text("\(name) permission \(mandatory ? "required" : "not granted")")
-                .font(.caption)
-                .foregroundStyle(.primary)
-                .frame(maxWidth: .infinity, alignment: .leading)
+    private var statusBadge: String {
+        if appState.isRecording { return "LIVE" }
+        if appState.isLoadingModel { return "LOADING" }
+        if appState.status == .transcribing || appState.status == .formatting { return "SETTLING" }
+        if appState.status == .error { return "ERROR" }
+        return appState.isModelLoaded ? "READY" : "IDLE"
+    }
+
+    private var modelSubtitle: String {
+        if let speech = appState.loadedSpeechModel {
+            return "\(speech.cleanDisplayName) · LOCAL"
         }
+        return "NO MODEL LOADED · LOCAL"
+    }
+
+    private var selectedMicrophoneName: String {
+        if appState.selectedInputDeviceID.isEmpty {
+            return "System Default"
+        }
+        return appState.inputDevices.first(where: { $0.id == appState.selectedInputDeviceID })?.name ?? "System Default"
     }
 }
 

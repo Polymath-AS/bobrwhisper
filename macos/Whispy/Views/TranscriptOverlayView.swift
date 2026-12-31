@@ -2,39 +2,59 @@ import AppKit
 import Combine
 import SwiftUI
 
-// Notch Overlay View
+// MARK: - The Capsule (Notch Overlay)
 
 struct NotchOverlayView: View {
     @ObservedObject var appState: AppState
     var onStopRecording: () -> Void
     var onDismiss: () -> Void
 
-    @State private var elapsedSeconds: Int = 0
-    @State private var audioDetected = false
-    @State private var showTranscript = false
+    private var isSettling: Bool {
+        appState.status == .transcribing || appState.status == .formatting
+    }
 
-    private let durationTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    private var isPasted: Bool {
+        appState.status == .ready && !appState.lastTranscript.isEmpty
+    }
 
-    private var isExpanded: Bool {
-        !appState.lastTranscript.isEmpty && appState.status != .ready
+    private var hasLiveTranscript: Bool {
+        appState.isRecording && !appState.lastTranscript.isEmpty
     }
 
     private var hasWarning: Bool {
         appState.warningMessage != nil
     }
 
+    private var capsuleWidth: CGFloat {
+        if isPasted || hasLiveTranscript || hasWarning {
+            return 336
+        }
+        return 252
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            warningBanner
-            compactBar
-            separator
-            transcriptText
+            if let warning = appState.warningMessage {
+                warningBanner(warning)
+            }
+
+            if isPasted {
+                pastedContent
+            } else {
+                activeCapsuleContent
+            }
         }
-        .frame(width: isExpanded ? 340 : (hasWarning ? 280 : 210), alignment: .leading)
-        .background(pillBackground)
-        .overlay(pillBorder)
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .frame(width: capsuleWidth, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(WhispyPalette.capsuleBlack)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(WhispyPalette.capsuleBorder, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .onTapGesture {
             if hasWarning {
                 appState.dismissWarning()
@@ -42,357 +62,161 @@ struct NotchOverlayView: View {
             }
             if appState.isRecording {
                 onStopRecording()
-            } else if appState.status == .ready {
+            } else if appState.status == .ready || appState.status == .error {
                 onDismiss()
             }
         }
-        .onReceive(durationTimer) { _ in
-            if appState.isRecording {
-                elapsedSeconds += 1
-            }
-        }
-        .onChange(of: appState.isRecording) { recording in
-            if recording { elapsedSeconds = 0; audioDetected = false }
-        }
-        .onChange(of: isExpanded) { expanded in
-            if expanded {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                    withAnimation(.timingCurve(0.65, 0, 0.35, 1, duration: 0.35)) {
-                        showTranscript = true
-                        audioDetected = true
-                    }
-                }
-            } else {
-                withAnimation(.timingCurve(0.65, 0, 0.35, 1, duration: 0.25)) {
-                    showTranscript = false
-                }
-            }
-        }
-        .onChange(of: appState.status) { status in
-            if status == .ready {
-                withAnimation(.timingCurve(0.65, 0, 0.35, 1, duration: 0.22)) {
-                    showTranscript = false
-                    audioDetected = false
-                }
-            }
-        }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .animation(.timingCurve(0.65, 0, 0.35, 1, duration: 0.35), value: isExpanded)
-        .animation(.timingCurve(0.65, 0, 0.35, 1, duration: 0.35), value: showTranscript)
-        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: hasWarning)
+        .animation(.easeOut(duration: 0.16), value: appState.status)
+        .animation(.easeOut(duration: 0.16), value: hasLiveTranscript)
+        .animation(.easeOut(duration: 0.16), value: hasWarning)
     }
 
-    // MARK: - Warning Banner
+    // MARK: - Warning Strip
 
-    @ViewBuilder
-    private var warningBanner: some View {
-        if let message = appState.warningMessage {
-            HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.yellow)
+    private func warningBanner(_ message: String) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(WhispyPalette.caution)
+                .frame(width: 6, height: 6)
 
-                Text(message)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.yellow.opacity(0.18))
-            .transition(.move(edge: .top).combined(with: .opacity))
-        }
-    }
-
-    // MARK: - Compact Bar
-
-    private var compactBar: some View {
-        HStack(spacing: 8) {
-            statusDot
-
-            ZStack(alignment: .leading) {
-                Text(statusLabel)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.75))
-                    .opacity(audioDetected ? 0 : 1)
-                    .blur(radius: audioDetected ? 4 : 0)
-
-                if appState.status == .recording {
-                    AudioVisualizerBars(audioLevel: appState.audioLevel)
-                        .opacity(audioDetected ? 0.8 : 0)
-                        .blur(radius: audioDetected ? 0 : 4)
-                }
-            }
+            Text(message)
+                .font(WhispyFont.ui(11, weight: .medium))
+                .foregroundStyle(WhispyPalette.bone)
+                .lineLimit(2)
 
             Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(WhispyPalette.caution.opacity(0.14))
+    }
 
-            modeBadge
+    // MARK: - Live & Settling States (Continuous Breath Curve — Never Bars)
 
-            if appState.status == .recording {
-                Text(formatDuration(elapsedSeconds))
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.7))
+    private var activeCapsuleContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(activeDotColor)
+                    .frame(width: 6, height: 6)
+
+                Text(activeStateLabel)
+                    .silkscreen(size: 9.5, weight: .semibold)
+                    .foregroundStyle(WhispyPalette.bone.opacity(isSettling ? 0.6 : 0.9))
+
+                Spacer(minLength: 0)
+
+                Text(formatDuration(appState.recordingElapsedSeconds))
+                    .font(WhispyFont.mono(10.5, weight: .regular))
+                    .monospacedDigit()
+                    .foregroundStyle(WhispyPalette.bone.opacity(0.65))
+            }
+
+            LiveBreathWaveView(
+                audioLevel: appState.audioLevel,
+                isLive: appState.isRecording,
+                isSettling: isSettling,
+                strokeColor: WhispyPalette.bone,
+                dotColor: WhispyPalette.emberDark,
+                lineWidth: 1.6
+            )
+            .frame(height: 22)
+
+            if hasLiveTranscript {
+                Rectangle()
+                    .fill(WhispyPalette.capsuleBorder)
+                    .frame(height: 1)
+
+                (Text(appState.stableTranscript)
+                    .foregroundColor(WhispyPalette.bone)
+                + Text(appState.unstableTranscript)
+                    .foregroundColor(WhispyPalette.bone.opacity(0.45))
+                + Text("|")
+                    .foregroundColor(WhispyPalette.emberDark))
+                .font(WhispyFont.transcript(13))
+                .lineSpacing(3)
+                .lineLimit(3)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 
-    private var modeBadge: some View {
-        Text(appState.dictationMode.shortBadge)
-            .font(.system(size: 9, weight: .semibold))
-            .foregroundStyle(.white.opacity(0.78))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(.white.opacity(0.12))
-            .clipShape(Capsule())
+    // MARK: - Pasted Confirmation State
+
+    private var pastedContent: some View {
+        let words = appState.lastTranscript.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
+        let autoPasteEnabled = (UserDefaults.standard.object(forKey: "autoPaste") as? Bool) ?? true
+
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(WhispyPalette.ready)
+                    .frame(width: 6, height: 6)
+
+                Text(autoPasteEnabled ? "PASTED" : "COPIED")
+                    .silkscreen(size: 9.5, weight: .semibold)
+                    .foregroundStyle(WhispyPalette.ready)
+
+                Spacer(minLength: 0)
+
+                Text("\(words) W")
+                    .silkscreen(size: 9.5, weight: .regular)
+                    .monospacedDigit()
+                    .foregroundStyle(WhispyPalette.bone.opacity(0.55))
+            }
+
+            Text(appState.lastTranscript)
+                .font(WhispyFont.transcript(13.5))
+                .lineSpacing(3)
+                .foregroundStyle(WhispyPalette.bone)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack {
+                if autoPasteEnabled, let target = appState.lastTargetAppName {
+                    Text("↵ Pasted · \(target)")
+                } else if autoPasteEnabled {
+                    Text("↵ Pasted")
+                } else {
+                    Text("Copied to clipboard")
+                }
+
+                Spacer(minLength: 0)
+
+                if autoPasteEnabled {
+                    Text("⌘Z to undo")
+                }
+            }
+            .font(WhispyFont.mono(9.5, weight: .regular))
+            .foregroundStyle(WhispyPalette.bone.opacity(0.55))
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 
-    private var statusDot: some View {
-        let recording = appState.status == .recording
-        return Circle()
-            .fill(dotColor)
-            .frame(width: 8, height: 8)
-            .shadow(color: recording ? .red.opacity(0.9) : .clear, radius: recording ? 4 : 0)
-    }
-
-    private var dotColor: Color {
+    private var activeDotColor: Color {
         switch appState.status {
-        case .recording: return .red
-        case .transcribing, .formatting: return .cyan
-        case .ready: return .green
-        case .error: return .orange
-        case .idle: return .gray
+        case .recording: return WhispyPalette.emberDark
+        case .transcribing, .formatting: return WhispyPalette.bone.opacity(0.5)
+        case .error: return WhispyPalette.danger
+        default: return WhispyPalette.ready
         }
     }
 
-    private var statusLabel: String {
+    private var activeStateLabel: String {
         switch appState.status {
-        case .idle: return "Ready"
-        case .recording: return "Listening"
-        case .transcribing: return "Transcribing…"
-        case .formatting: return "Formatting…"
-        case .ready: return "Transcript saved"
-        case .error: return "Error"
+        case .recording: return "LIVE"
+        case .transcribing, .formatting: return "SETTLING"
+        case .error: return "ERROR"
+        default: return "READY"
         }
-    }
-
-    // MARK: - Expanded Content
-
-    private var separator: some View {
-        RoundedRectangle(cornerRadius: 1.5)
-            .fill(.white.opacity(0.1))
-            .frame(width: isExpanded ? nil : 0, height: isExpanded ? 1 : 0)
-            .padding(.horizontal, isExpanded ? 10 : 0)
-    }
-
-    private var transcriptText: some View {
-        AnimatedTranscriptView(
-            stableText: appState.stableTranscript,
-            unstableText: appState.unstableTranscript
-        )
-        .padding(.horizontal, 14)
-        .padding(.bottom, showTranscript ? 6 : 0)
-        .frame(maxWidth: .infinity, maxHeight: showTranscript ? .none : 0, alignment: .top)
-        .clipped()
-        .opacity(showTranscript ? 1 : 0)
-    }
-
-    // MARK: - Pill Shape
-
-    private var cornerRadius: CGFloat {
-        isExpanded ? 18 : 22
-    }
-
-    private var pillBackground: some View {
-        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            .fill(.black.opacity(0.9))
-    }
-
-    private var pillBorder: some View {
-        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            .strokeBorder(.white.opacity(0.08), lineWidth: 0.5)
     }
 
     private func formatDuration(_ totalSeconds: Int) -> String {
-        String(format: "%d:%02d", totalSeconds / 60, totalSeconds % 60)
-    }
-}
-
-// MARK: - Animated Transcript View
-
-struct AnimatedTranscriptView: View {
-    let stableText: String
-    let unstableText: String
-    @State private var words: [Word] = []
-    @State private var contentHeight: CGFloat = 0
-
-    private let maxDisplayHeight: CGFloat = 72
-    private let overflowThreshold: CGFloat = 80
-    private var clampedHeight: CGFloat { min(contentHeight + 10, maxDisplayHeight) }
-    private var isOverflowing: Bool { contentHeight + 10 > overflowThreshold }
-
-    private var combinedKey: String {
-        "\(stableText)\u{001F}\(unstableText)"
-    }
-
-    var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.vertical, showsIndicators: false) {
-                FlowLayout(spacing: 4) {
-                    ForEach(words) { word in
-                        WordView(word: word)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 10)
-                .background(GeometryReader { geo in
-                    Color.clear.preference(key: HeightKey.self, value: geo.size.height)
-                })
-                Color.clear.frame(height: 1).id("bottom")
-            }
-            .frame(maxWidth: .infinity, maxHeight: clampedHeight, alignment: .topLeading)
-            .mask(
-                LinearGradient(
-                    colors: [isOverflowing ? .clear : .black, .black],
-                    startPoint: .top,
-                    endPoint: .center
-                )
-                .animation(.easeInOut(duration: 0.3), value: isOverflowing)
-            )
-            .onPreferenceChange(HeightKey.self) { newHeight in
-                contentHeight = newHeight
-            }
-            .onChange(of: combinedKey) { _ in
-                updateWords(stable: stableText, unstable: unstableText)
-                withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo("bottom", anchor: .bottom) }
-            }
-            .onAppear {
-                updateWords(stable: stableText, unstable: unstableText)
-            }
-        }
-    }
-
-    private func updateWords(stable: String, unstable: String) {
-        let stableTokens = stable.split(separator: " ", omittingEmptySubsequences: true).map { (String($0), false) }
-        let unstableTokens = unstable.split(separator: " ", omittingEmptySubsequences: true).map { (String($0), true) }
-        let incoming = stableTokens + unstableTokens
-        let old = words
-        words = incoming.enumerated().map { i, item in
-            let (text, isUnstable) = item
-            if i < old.count, old[i].text == text {
-                return Word(id: old[i].id, text: text, isNew: false, isUnstable: isUnstable)
-            }
-            return Word(id: UUID(), text: text, isNew: i >= old.count, isUnstable: isUnstable)
-        }
-    }
-
-    private struct WordView: View {
-        let word: Word
-        @State private var appeared = false
-
-        private var targetOpacity: Double {
-            word.isUnstable ? 0.65 : 1.0
-        }
-
-        var body: some View {
-            Text(word.text)
-                .font(.system(size: 12))
-                .foregroundStyle(.white.opacity(appeared ? targetOpacity : 0))
-                .blur(radius: appeared ? 0 : (word.isNew ? 3 : 0))
-                .offset(y: appeared ? 0 : (word.isNew ? 2 : 0))
-                .animation(.easeInOut(duration: 0.18), value: word.isUnstable)
-                .onAppear {
-                    guard !appeared else { return }
-                    withAnimation(word.isNew
-                        ? .timingCurve(0.25, 0.1, 0.25, 1.0, duration: 0.45)
-                        : .easeIn(duration: 0.2)
-                    ) { appeared = true }
-                }
-        }
-    }
-
-    private struct Word: Identifiable {
-        let id: UUID
-        let text: String
-        let isNew: Bool
-        let isUnstable: Bool
-    }
-
-    private struct HeightKey: PreferenceKey {
-        static var defaultValue: CGFloat = 0
-        static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
-    }
-}
-
-private struct FlowLayout: Layout {
-    var spacing: CGFloat
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        layout(in: proposal.width ?? .infinity, subviews: subviews).size
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        for (i, offset) in layout(in: bounds.width, subviews: subviews).offsets.enumerated() {
-            subviews[i].place(at: CGPoint(x: bounds.minX + offset.x, y: bounds.minY + offset.y), proposal: .unspecified)
-        }
-    }
-
-    private func layout(in maxWidth: CGFloat, subviews: Subviews) -> (size: CGSize, offsets: [CGPoint]) {
-        var offsets: [CGPoint] = []
-        var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0
-        for sub in subviews {
-            let s = sub.sizeThatFits(.unspecified)
-            if x + s.width > maxWidth, x > 0 {
-                y += rowHeight + spacing
-                x = 0; rowHeight = 0
-            }
-            offsets.append(CGPoint(x: x, y: y))
-            x += s.width + spacing
-            rowHeight = max(rowHeight, s.height)
-        }
-        return (CGSize(width: maxWidth, height: y + rowHeight), offsets)
-    }
-}
-
-// MARK: - Audio Visualizer Bars
-
-struct AudioVisualizerBars: View {
-    let audioLevel: Float
-    private let barCount = 5
-    private let centerScales: [CGFloat] = [0.45, 0.75, 1.0, 0.75, 0.45]
-    private let phaseOffsets: [Double] = [0.05, 0.18, 0.09, 0.25, 0.13]
-
-    var body: some View {
-        HStack(spacing: 2) {
-            ForEach(0..<barCount, id: \.self) { index in
-                AudioBar(level: audioLevel, scale: centerScales[index], phaseOffset: phaseOffsets[index])
-            }
-        }
-        .frame(height: 14)
-    }
-}
-
-private struct AudioBar: View {
-    let level: Float
-    let scale: CGFloat
-    let phaseOffset: Double
-
-    private var height: CGFloat {
-        let normalised = CGFloat(min(level / 0.1, 1.0))
-        return max(2, normalised * 14 * scale)
-    }
-
-    var body: some View {
-        RoundedRectangle(cornerRadius: 1.5)
-            .fill(.white.opacity(1.0))
-            .frame(width: 2, height: height)
-            .animation(.interpolatingSpring(stiffness: 280, damping: 16).delay(phaseOffset * 0.3), value: level)
+        String(format: "%02d:%02d", totalSeconds / 60, totalSeconds % 60)
     }
 }
 
@@ -424,7 +248,7 @@ class OverlayPanelController {
         panel?.orderFront(nil)
 
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.25
+            ctx.duration = 0.16
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
             self.panel?.animator().alphaValue = 1
         }
@@ -438,7 +262,7 @@ class OverlayPanelController {
         guard let panel = panel else { return }
 
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.3
+            ctx.duration = 0.2
             ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
             panel.animator().alphaValue = 0
         }) { [weak self] in
@@ -451,7 +275,7 @@ class OverlayPanelController {
         dismissWorkItem?.cancel()
 
         let wordCount = max(1, appState.lastTranscript.split(separator: " ").count)
-        let delayMs = min(5000, max(1500, wordCount * 400))
+        let delayMs = min(4500, max(1600, wordCount * 350))
 
         let work = DispatchWorkItem { [weak self] in
             self?.hide()
@@ -486,7 +310,7 @@ class OverlayPanelController {
         panel.level = .floating
         panel.backgroundColor = .clear
         panel.isOpaque = false
-        panel.hasShadow = true
+        panel.hasShadow = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.contentView = hosting
         panel.isMovableByWindowBackground = false
@@ -494,7 +318,6 @@ class OverlayPanelController {
         self.panel = panel
         positionPanel()
 
-        // Only re-frame when structural overlay state changes (not 30 Hz audioLevel ticks).
         layoutObserver = Publishers.CombineLatest3(
             appState.$lastTranscript.map(\.isEmpty).removeDuplicates(),
             appState.$warningMessage.map { $0 != nil }.removeDuplicates(),
@@ -506,8 +329,8 @@ class OverlayPanelController {
         }
     }
 
-    private static let panelWidth: CGFloat = 340
-    private static let panelHeight: CGFloat = 148
+    private static let panelWidth: CGFloat = 352
+    private static let panelHeight: CGFloat = 160
 
     private func updatePanelFrame() {
         guard let panel = panel, let screen = NSScreen.main else { return }

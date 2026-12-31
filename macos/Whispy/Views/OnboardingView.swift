@@ -1,16 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// First-run onboarding pane. Rendered inline inside the dashboard window —
-/// the user sees this BEFORE the transcript table on first launch (or any
-/// later launch where mandatory permissions regressed). Walks through
-/// Microphone (mandatory) and Accessibility (auto-paste only), with a
-/// "skip accessibility" path that completes onboarding with auto-paste
-/// disabled.
-///
-/// Visual style mirrors `MainWindowView`: top header with status pill,
-/// rounded-rect cards on `controlBackgroundColor`, same yellow/green/orange
-/// semantic palette established for warnings.
+/// First-run onboarding pane styled in the Polymath × Whispy Nordic Instrument language.
 struct OnboardingView: View {
     @EnvironmentObject var permissions: PermissionsCoordinator
     @AppStorage("autoPaste") private var autoPaste: Bool = true
@@ -19,24 +10,46 @@ struct OnboardingView: View {
         VStack(spacing: 0) {
             header
 
-            Divider()
+            WhispyDivider()
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    micCard
-                    accessibilityCard
-                    note
-                }
-                .padding(20)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .background(Color(nsColor: .textBackgroundColor))
+                    permissionCard(
+                        index: "01",
+                        title: "Microphone",
+                        subtitle: "Required for voice capture. Audio stays on this Mac and is never uploaded.",
+                        state: permissions.microphone,
+                        mandatory: true,
+                        actionTitle: micActionLabel,
+                        action: micPrimaryAction
+                    )
 
-            Divider()
+                    permissionCard(
+                        index: "02",
+                        title: "Accessibility",
+                        subtitle: "Optional — enables direct auto-paste at your cursor. Without it, transcripts still appear in the Capsule and Logbook.",
+                        state: permissions.accessibility,
+                        mandatory: false,
+                        actionTitle: "Open Accessibility Settings",
+                        action: { permissions.openAccessibilitySettings() }
+                    )
+
+                    Text("AFTER GRANTING ACCESS IN SYSTEM SETTINGS, STATUS UPDATES AUTOMATICALLY.")
+                        .silkscreen(size: 9.5, weight: .regular)
+                        .foregroundStyle(WhispyPalette.inkMuted)
+                        .padding(.top, 4)
+                }
+                .padding(24)
+                .frame(maxWidth: 640, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .center)
+            }
+            .background(WhispyPalette.surface)
+
+            WhispyDivider()
 
             footer
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(WhispyPalette.surface)
         .onAppear { permissions.refresh() }
     }
 
@@ -44,72 +57,58 @@ struct OnboardingView: View {
 
     private var header: some View {
         HStack(alignment: .center, spacing: 14) {
-            Image(systemName: "waveform.circle.fill")
-                .font(.system(size: 32))
-                .foregroundStyle(.tint)
+            // Clearance for hiddenTitleBar traffic lights
+            Color.clear.frame(width: 78, height: 1)
+
+            WhispyAppIconMark(size: 38)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("Welcome to Whispy")
-                    .font(.system(size: 18, weight: .semibold))
-                Text("Grant the permissions below to enable voice transcription.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                WhispyWordmark(size: 18)
+                Text("A Polymath product")
+                    .font(WhispyFont.ui(11.5))
+                    .foregroundStyle(WhispyPalette.inkMuted)
             }
 
             Spacer()
 
-            overallStatusPill
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 16)
-        .background(Color(nsColor: .windowBackgroundColor))
-    }
-
-    private var overallStatusPill: some View {
-        let (text, color, icon): (String, Color, String) = {
-            if !permissions.micGranted {
-                return ("Setup required", .yellow, "exclamationmark.triangle.fill")
+            HStack(spacing: 6) {
+                SignalLED(state: overallLEDState, size: 6)
+                Text(overallStatusLabel)
+                    .silkscreen(size: 10, weight: .semibold)
+                    .foregroundStyle(WhispyPalette.inkMuted)
             }
-            if !permissions.accessibilityGranted {
-                return ("Mic ready", .green, "checkmark.circle.fill")
-            }
-            return ("All set", .green, "checkmark.seal.fill")
-        }()
-
-        return HStack(spacing: 6) {
-            Image(systemName: icon)
-            Text(text)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(WhispyPalette.surfaceMuted)
+            .overlay(
+                RoundedRectangle(cornerRadius: WhispyMetric.radiusSharp)
+                    .strokeBorder(WhispyPalette.line, lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: WhispyMetric.radiusSharp))
         }
-        .font(.system(size: 11, weight: .semibold))
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(color.opacity(0.14))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(color.opacity(0.35), lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .foregroundStyle(color)
+        .padding(.trailing, 20)
+        .padding(.vertical, 14)
+        .background(WhispyPalette.surface)
     }
 
-    // MARK: - Permission cards
-
-    private var micCard: some View {
-        permissionCard(
-            title: "Microphone",
-            subtitle: "Required for voice recording. Whispy cannot capture audio without this permission.",
-            icon: "mic.fill",
-            state: permissions.microphone,
-            mandatory: true,
-            primaryLabel: micPrimaryLabel,
-            primaryAction: micPrimaryAction
-        )
+    private var overallLEDState: SignalLED.State {
+        if !permissions.micGranted { return .live }
+        if !permissions.accessibilityGranted { return .caution }
+        return .ready
     }
 
-    private var micPrimaryLabel: String {
+    private var overallStatusLabel: String {
+        if !permissions.micGranted { return "SETUP REQUIRED" }
+        if !permissions.accessibilityGranted { return "MIC READY" }
+        return "ALL SET"
+    }
+
+    // MARK: - Permission Cards
+
+    private var micActionLabel: String {
         switch permissions.microphone {
-        case .granted: return "Granted"
-        case .notDetermined: return "Grant Microphone"
+        case .granted: return "Allowed"
+        case .notDetermined: return "Allow Microphone"
         case .denied: return "Open Microphone Settings"
         }
     }
@@ -125,134 +124,101 @@ struct OnboardingView: View {
         }
     }
 
-    private var accessibilityCard: some View {
-        permissionCard(
-            title: "Accessibility",
-            subtitle: "Required only for auto-paste after transcription. Without it, transcripts still appear in the overlay and log — you just have to paste them yourself.",
-            icon: "hand.tap.fill",
-            state: permissions.accessibility,
-            mandatory: false,
-            primaryLabel: permissions.accessibilityGranted ? "Granted" : "Open Accessibility Settings",
-            primaryAction: { permissions.openAccessibilitySettings() }
-        )
-    }
-
-    private var note: some View {
-        Text("After flipping a toggle in System Settings, return here — the status updates automatically.")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .padding(.top, 4)
-    }
-
     @ViewBuilder
     private func permissionCard(
+        index: String,
         title: String,
         subtitle: String,
-        icon: String,
         state: PermissionState,
         mandatory: Bool,
-        primaryLabel: String,
-        primaryAction: @escaping () -> Void
+        actionTitle: String,
+        action: @escaping () -> Void
     ) -> some View {
-        let accent = accentColor(for: state, mandatory: mandatory)
+        let isGranted = state == .granted
 
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: icon)
-                    .font(.system(size: 22))
-                    .foregroundStyle(.tint)
-                    .frame(width: 28)
+        HStack(alignment: .top, spacing: 14) {
+            Text(index)
+                .font(WhispyFont.mono(11, weight: .semibold))
+                .foregroundStyle(WhispyPalette.inkMuted)
+                .padding(.top, 2)
 
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        Text(title)
-                            .font(.system(size: 14, weight: .semibold))
-                        statePill(for: state, mandatory: mandatory)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    Text(title)
+                        .font(WhispyFont.ui(13.5, weight: .semibold))
+                        .foregroundStyle(WhispyPalette.ink)
+
+                    HStack(spacing: 5) {
+                        SignalLED(
+                            state: isGranted ? .ready : (mandatory ? .live : .caution),
+                            size: 6
+                        )
+                        Text(isGranted ? "ALLOWED" : (mandatory ? "REQUIRED" : "OPTIONAL"))
+                            .silkscreen(size: 9.5, weight: .medium)
+                            .foregroundStyle(
+                                isGranted
+                                    ? WhispyPalette.inkMuted
+                                    : (mandatory ? WhispyPalette.accent : WhispyPalette.caution)
+                            )
                     }
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
 
-                Spacer()
+                Text(subtitle)
+                    .font(WhispyFont.ui(12))
+                    .foregroundStyle(WhispyPalette.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
-            HStack {
-                Spacer()
-                if state == .granted {
-                    Label("Granted", systemImage: "checkmark.circle.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.green)
-                } else {
-                    Button(primaryLabel, action: primaryAction)
-                        .buttonStyle(.borderedProminent)
-                }
+            Spacer(minLength: 12)
+
+            if !isGranted {
+                Button(actionTitle, action: action)
+                    .buttonStyle(InstrumentButtonStyle(mandatory ? .accent : .secondary, compact: true))
             }
         }
-        .padding(14)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(16)
+        .background(WhispyPalette.surfaceMuted)
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(accent.opacity(0.35), lineWidth: 1)
+            RoundedRectangle(cornerRadius: WhispyMetric.radiusSharp)
+                .strokeBorder(
+                    !isGranted && mandatory ? WhispyPalette.ink : WhispyPalette.line,
+                    lineWidth: !isGranted && mandatory ? WhispyMetric.frame : WhispyMetric.hairline
+                )
         )
-    }
-
-    private func statePill(for state: PermissionState, mandatory: Bool) -> some View {
-        let (label, color): (String, Color) = {
-            switch state {
-            case .granted: return ("Granted", .green)
-            case .denied: return (mandatory ? "Required" : "Optional", mandatory ? .orange : .yellow)
-            case .notDetermined: return ("Not requested", .yellow)
-            }
-        }()
-
-        return Text(label)
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(color)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(color.opacity(0.14))
-            .overlay(Capsule().stroke(color.opacity(0.35), lineWidth: 0.5))
-            .clipShape(Capsule())
-    }
-
-    private func accentColor(for state: PermissionState, mandatory: Bool) -> Color {
-        switch state {
-        case .granted: return .green
-        case .denied: return mandatory ? .orange : .yellow
-        case .notDetermined: return .yellow
-        }
+        .clipShape(RoundedRectangle(cornerRadius: WhispyMetric.radiusSharp))
     }
 
     // MARK: - Footer
 
     private var footer: some View {
-        HStack(spacing: 8) {
-            // Skip path disables auto-paste so the user isn't surprised by a
-            // silent no-op every time they finish a recording.
-            Button("Skip Accessibility") {
-                autoPaste = false
-                permissions.finishOnboarding()
-            }
-            .disabled(!permissions.micGranted || permissions.accessibilityGranted)
+        HStack(spacing: 10) {
+            PolymathMakerMark()
 
             Spacer()
+
+            if permissions.micGranted && !permissions.accessibilityGranted {
+                Button("Skip Accessibility") {
+                    autoPaste = false
+                    permissions.finishOnboarding()
+                }
+                .buttonStyle(InstrumentButtonStyle(.secondary, compact: true))
+            }
 
             Button("Quit") {
                 NSApplication.shared.terminate(nil)
             }
+            .buttonStyle(InstrumentButtonStyle(.secondary, compact: true))
 
             Button("Continue") {
                 permissions.finishOnboarding()
             }
+            .buttonStyle(InstrumentButtonStyle(.accent, compact: true))
             .keyboardShortcut(.defaultAction)
             .disabled(!permissions.micGranted)
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, 14)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .padding(.vertical, 12)
+        .background(WhispyPalette.surface)
     }
 }
 

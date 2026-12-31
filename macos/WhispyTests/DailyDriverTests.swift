@@ -95,8 +95,22 @@ final class DailyDriverTests: XCTestCase {
 
     // MARK: - DictationMode Mapping
 
-    func testDictationModeGeneralJarvisMapping() {
-        let neutralWithLLM = DictationMode.general.recordingParameters(
+    func testDictationModeStandardMapping() {
+        XCTAssertEqual(DictationMode.standard.displayName, "Standard")
+        XCTAssertEqual(DictationMode.standard.shortName, "Standard")
+        XCTAssertEqual(DictationMode.code.displayName, "Code")
+        XCTAssertEqual(DictationMode.literal.displayName, "Raw")
+
+        // Backwards-compatible migration from legacy stored raw values.
+        XCTAssertEqual(DictationMode.fromStoredValue("general"), .standard)
+        XCTAssertEqual(DictationMode.fromStoredValue("standard"), .standard)
+        XCTAssertEqual(DictationMode.fromStoredValue("prompting"), .code)
+        XCTAssertEqual(DictationMode.fromStoredValue("code"), .code)
+        XCTAssertEqual(DictationMode.fromStoredValue("literal"), .literal)
+        XCTAssertEqual(DictationMode.fromStoredValue("raw"), .literal)
+        XCTAssertEqual(DictationMode.fromStoredValue(nil), .standard)
+
+        let neutralWithLLM = DictationMode.standard.recordingParameters(
             tone: .neutral,
             useLLMFormatting: true,
             hasInstalledCleanupModel: true,
@@ -108,7 +122,7 @@ final class DailyDriverTests: XCTestCase {
         XCTAssertTrue(neutralWithLLM.removeFillerWords)
         XCTAssertFalse(neutralWithLLM.whisperMode)
 
-        let formalWithLLM = DictationMode.general.recordingParameters(
+        let formalWithLLM = DictationMode.standard.recordingParameters(
             tone: .formal,
             useLLMFormatting: true,
             hasInstalledCleanupModel: true,
@@ -119,17 +133,17 @@ final class DailyDriverTests: XCTestCase {
         XCTAssertTrue(formalWithLLM.useLLMFormatting)
         XCTAssertTrue(formalWithLLM.whisperMode)
 
-        let generalLLMDisabled = DictationMode.general.recordingParameters(
+        let standardLLMDisabled = DictationMode.standard.recordingParameters(
             tone: .formal,
             useLLMFormatting: false,
             hasInstalledCleanupModel: true,
             whisperMode: false
         )
-        XCTAssertEqual(generalLLMDisabled.postprocessMode, WHISPY_POSTPROCESS_LITERAL)
-        XCTAssertEqual(generalLLMDisabled.tone, WHISPY_TONE_FORMAL)
-        XCTAssertFalse(generalLLMDisabled.useLLMFormatting)
+        XCTAssertEqual(standardLLMDisabled.postprocessMode, WHISPY_POSTPROCESS_LITERAL)
+        XCTAssertEqual(standardLLMDisabled.tone, WHISPY_TONE_FORMAL)
+        XCTAssertFalse(standardLLMDisabled.useLLMFormatting)
 
-        let noModelInstalled = DictationMode.general.recordingParameters(
+        let noModelInstalled = DictationMode.standard.recordingParameters(
             tone: .formal,
             useLLMFormatting: true,
             hasInstalledCleanupModel: false,
@@ -139,38 +153,38 @@ final class DailyDriverTests: XCTestCase {
         XCTAssertFalse(noModelInstalled.useLLMFormatting)
     }
 
-    func testDictationModePromptingCodeAndLiteralMapping() {
-        let promptingWithLLM = DictationMode.prompting.recordingParameters(
+    func testDictationModeCodeAndRawMapping() {
+        let codeWithLLM = DictationMode.code.recordingParameters(
             tone: .casual,
             useLLMFormatting: true,
             hasInstalledCleanupModel: true,
             whisperMode: false
         )
-        XCTAssertEqual(promptingWithLLM.postprocessMode, WHISPY_POSTPROCESS_POLISH)
-        XCTAssertEqual(promptingWithLLM.tone, WHISPY_TONE_CODE)
-        XCTAssertTrue(promptingWithLLM.useLLMFormatting)
+        XCTAssertEqual(codeWithLLM.postprocessMode, WHISPY_POSTPROCESS_POLISH)
+        XCTAssertEqual(codeWithLLM.tone, WHISPY_TONE_CODE)
+        XCTAssertTrue(codeWithLLM.useLLMFormatting)
 
-        let promptingLLMDisabled = DictationMode.prompting.recordingParameters(
+        let codeLLMDisabled = DictationMode.code.recordingParameters(
             tone: .neutral,
             useLLMFormatting: false,
             hasInstalledCleanupModel: true,
             whisperMode: true
         )
-        XCTAssertEqual(promptingLLMDisabled.postprocessMode, WHISPY_POSTPROCESS_LITERAL)
-        XCTAssertEqual(promptingLLMDisabled.tone, WHISPY_TONE_CODE)
-        XCTAssertFalse(promptingLLMDisabled.useLLMFormatting)
-        XCTAssertTrue(promptingLLMDisabled.whisperMode)
+        XCTAssertEqual(codeLLMDisabled.postprocessMode, WHISPY_POSTPROCESS_LITERAL)
+        XCTAssertEqual(codeLLMDisabled.tone, WHISPY_TONE_CODE)
+        XCTAssertFalse(codeLLMDisabled.useLLMFormatting)
+        XCTAssertTrue(codeLLMDisabled.whisperMode)
 
-        let literal = DictationMode.literal.recordingParameters(
+        let raw = DictationMode.literal.recordingParameters(
             tone: .formal,
             useLLMFormatting: true,
             hasInstalledCleanupModel: true,
             whisperMode: false
         )
-        XCTAssertEqual(literal.postprocessMode, WHISPY_POSTPROCESS_LITERAL)
-        XCTAssertEqual(literal.tone, WHISPY_TONE_NEUTRAL)
-        XCTAssertFalse(literal.removeFillerWords)
-        XCTAssertFalse(literal.useLLMFormatting)
+        XCTAssertEqual(raw.postprocessMode, WHISPY_POSTPROCESS_LITERAL)
+        XCTAssertEqual(raw.tone, WHISPY_TONE_NEUTRAL)
+        XCTAssertFalse(raw.removeFillerWords)
+        XCTAssertFalse(raw.useLLMFormatting)
     }
 
     func testFreshUserUseLLMFormattingDefaultsOnWithoutPersistingFalse() throws {
@@ -224,20 +238,35 @@ final class DailyDriverTests: XCTestCase {
         XCTAssertEqual(runtime, .tinyasr)
 
         let descriptor = SpeechModelDescriptor(
-            id: "tinyasr-en-ru-uk",
-            displayName: "TinyASR English/Multilingual",
+            id: "tinyasr-en",
+            displayName: "TinyASR English (INT4 Zipformer, ~38 MB)",
             family: "tinyasr",
             runtime: runtime,
             localFilename: "en-ru-uk.tzf",
             downloadURL: nil,
-            sizeBytes: 36 * 1024 * 1024,
+            sizeBytes: 38_257_705,
             capabilities: SpeechModelDescriptor.streamPartialCapabilityBit | 1,
             availableOnThisDevice: true
         )
         XCTAssertFalse(descriptor.isWhisperFamily)
         XCTAssertTrue(descriptor.supportsStreaming)
-        XCTAssertEqual(descriptor.runtimeBadge, "TinyASR")
-        XCTAssertEqual(descriptor.ramBadge, "~110 MB RAM")
+        XCTAssertEqual(descriptor.cleanDisplayName, "TinyASR English")
+        XCTAssertEqual(descriptor.subtitleText, "38 MB · Fast streaming, low memory")
+
+        let turbo = SpeechModelDescriptor(
+            id: "whisper-large-v3-turbo",
+            displayName: "Whisper Large Turbo (~809 MB)",
+            family: "whisper",
+            runtime: .whisperCpp,
+            localFilename: "ggml-large-v3-turbo.bin",
+            downloadURL: nil,
+            sizeBytes: 809 * 1024 * 1024,
+            capabilities: SpeechModelDescriptor.streamPartialCapabilityBit | 1,
+            availableOnThisDevice: true
+        )
+        XCTAssertEqual(turbo.cleanDisplayName, "Whisper Large v3 Turbo")
+        XCTAssertEqual(turbo.displaySizeLabel, "1.5 GB")
+        XCTAssertEqual(turbo.subtitleText, "1.5 GB · Highest accuracy")
     }
 
     // MARK: - LaunchAtLoginController

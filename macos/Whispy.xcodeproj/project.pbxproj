@@ -24,6 +24,8 @@
 		A100000000000015 /* DictionaryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000015 /* DictionaryStore.swift */; };
 		A100000000000016 /* LaunchAtLoginController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000016 /* LaunchAtLoginController.swift */; };
 		A100000000000017 /* DailyDriverTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000017 /* DailyDriverTests.swift */; };
+		A100000000000018 /* WhispyTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000018 /* WhispyTheme.swift */; };
+		A100000000000019 /* BrandMarks.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000019 /* BrandMarks.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -54,6 +56,8 @@
 		A200000000000015 /* DictionaryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictionaryStore.swift; sourceTree = "<group>"; };
 		A200000000000016 /* LaunchAtLoginController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LaunchAtLoginController.swift; sourceTree = "<group>"; };
 		A200000000000017 /* DailyDriverTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DailyDriverTests.swift; sourceTree = "<group>"; };
+		A200000000000018 /* WhispyTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhispyTheme.swift; sourceTree = "<group>"; };
+		A200000000000019 /* BrandMarks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrandMarks.swift; sourceTree = "<group>"; };
 		A200000000000020 /* Whispy.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Whispy.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A200000000000022 /* WhispyTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = WhispyTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A200000000000021 /* Whispy.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Whispy.entitlements; sourceTree = "<group>"; };
@@ -98,6 +102,7 @@
 				A200000000000015 /* DictionaryStore.swift */,
 				A200000000000016 /* LaunchAtLoginController.swift */,
 				A200000000000008 /* PermissionsCoordinator.swift */,
+				A400000000000007 /* Theme */,
 				A400000000000005 /* Views */,
 				A200000000000011 /* Assets.xcassets */,
 				A200000000000021 /* Whispy.entitlements */,
@@ -142,6 +147,15 @@
 				A200000000000006 /* TranscriptOverlayView.swift */,
 			);
 			path = Views;
+			sourceTree = "<group>";
+		};
+		A400000000000007 /* Theme */ = {
+			isa = PBXGroup;
+			children = (
+				A200000000000018 /* WhispyTheme.swift */,
+				A200000000000019 /* BrandMarks.swift */,
+			);
+			path = Theme;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -248,6 +262,8 @@
 				A100000000000009 /* OnboardingView.swift in Sources */,
 				A100000000000005 /* SettingsView.swift in Sources */,
 				A100000000000006 /* TranscriptOverlayView.swift in Sources */,
+				A100000000000018 /* WhispyTheme.swift in Sources */,
+				A100000000000019 /* BrandMarks.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
