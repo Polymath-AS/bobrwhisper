@@ -41,6 +41,34 @@ allocator: std.mem.Allocator,
 phrases: std.ArrayListUnmanaged([]u8) = .empty,
 starred_count: usize = 0,
 
+pub const FileStamp = struct {
+    exists: bool = false,
+    size: u64 = 0,
+    mtime_ns: i96 = 0,
+
+    pub fn eql(a: FileStamp, b: FileStamp) bool {
+        return a.exists == b.exists and a.size == b.size and a.mtime_ns == b.mtime_ns;
+    }
+};
+
+/// Cheap stat check for `<models_dir>/dictionary.txt` so callers can avoid
+/// re-reading and re-parsing the file on every recording start when nothing
+/// changed on disk.
+pub fn statInModelsDir(allocator: std.mem.Allocator, models_dir: []const u8) FileStamp {
+    const path = std.fmt.allocPrint(allocator, "{s}/dictionary.txt", .{models_dir}) catch return .{};
+    defer allocator.free(path);
+
+    const file = std.Io.Dir.cwd().openFile(compat.io(), path, .{}) catch return .{};
+    defer file.close(compat.io());
+
+    const st = file.stat(compat.io()) catch return .{};
+    return .{
+        .exists = true,
+        .size = st.size,
+        .mtime_ns = st.mtime.nanoseconds,
+    };
+}
+
 /// Load `<models_dir>/dictionary.txt`. Missing/unreadable files return an
 /// empty store rather than erroring — dictation should not break because the
 /// user hasn't created a dictionary yet.
