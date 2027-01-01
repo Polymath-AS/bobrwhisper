@@ -78,6 +78,16 @@ pub const RuntimeAdapter = union(enum) {
         }
     }
 
+    /// Replace exact hotword biasing phrases (used by TinyASR's BPE context
+    /// graph via `tinyasr_*_set_context_phrases`). No-op for Whisper, which
+    /// uses `setInitialPrompt`.
+    pub fn setContextPhrases(self: *RuntimeAdapter, phrases: []const []const u8, score: f32) !void {
+        switch (self.*) {
+            .tinyasr => |*adapter| try adapter.setContextPhrases(phrases, score),
+            .whisper_cpp => {},
+        }
+    }
+
     /// Override VAD parameters at runtime. Used to apply device-specific
     /// tunings (e.g. relaxed thresholds for Bluetooth mics) at recording
     /// start without reloading the model.

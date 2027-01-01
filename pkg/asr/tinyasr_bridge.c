@@ -125,6 +125,15 @@ void whispy_tinyasr_session_set_context(
     tinyasr_session_set_context(s, title, description, caption, score);
 }
 
+void whispy_tinyasr_session_set_context_phrases(
+    tinyasr_session * s,
+    const char * const * phrases,
+    size_t phrase_count,
+    float score
+) {
+    tinyasr_session_set_context_phrases(s, phrases, phrase_count, score);
+}
+
 void whispy_tinyasr_session_set_vad(tinyasr_session * s, float vad_on, float vad_off) {
     tinyasr_session_set_vad(s, vad_on, vad_off);
 }
@@ -163,6 +172,15 @@ void whispy_tinyasr_file_set_context(
     float score
 ) {
     tinyasr_file_set_context(f, title, description, caption, score);
+}
+
+void whispy_tinyasr_file_set_context_phrases(
+    tinyasr_file * f,
+    const char * const * phrases,
+    size_t phrase_count,
+    float score
+) {
+    tinyasr_file_set_context_phrases(f, phrases, phrase_count, score);
 }
 
 void whispy_tinyasr_file_set_vad(tinyasr_file * f, float vad_on, float vad_off) {

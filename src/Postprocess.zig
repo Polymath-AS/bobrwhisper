@@ -56,8 +56,34 @@ pub fn evaluateLlm(elapsed_ms: i128, revision_is_current: bool, output_is_valid:
     return .accepted;
 }
 
+/// High-precision built-in deterministic normalizations for unambiguous ASR
+/// word splits observed in real dictation. Applied only when `mode != .literal`
+/// and strictly at lower priority than user dictionary rules so user rules
+/// always win. Protected inside backticks, URLs, file paths, emails, CLI flags,
+/// and dotted/compound identifiers.
+pub const default_tech_vocabulary_rules = [_]ReplacementRule{
+    .{ .source = "tiny asr", .target = "TinyASR" },
+    .{ .source = "tiny acer", .target = "TinyASR" },
+    .{ .source = "test flight", .target = "TestFlight" },
+    .{ .source = "18n", .target = "i18n" },
+    .{ .source = "swift ui", .target = "SwiftUI" },
+    .{ .source = "xc framework", .target = "XCFramework" },
+    .{ .source = "core ml", .target = "CoreML" },
+    .{ .source = "git hub", .target = "GitHub" },
+    .{ .source = "mac os", .target = "macOS" },
+    .{ .source = "open ai", .target = "OpenAI" },
+    .{ .source = "chat gpt", .target = "ChatGPT" },
+};
+
 pub fn deterministic(allocator: std.mem.Allocator, input: []const u8, mode: Mode) ![]u8 {
     return (try deterministicDetailed(allocator, input, mode)).text;
+}
+
+/// Core deterministic cleanup (guillemets, fillers, explicit corrections,
+/// spoken lists) without built-in tech vocabulary normalization. Used by
+/// `TranscriptSession` so context casing runs before user/default replacements.
+pub fn deterministicCore(allocator: std.mem.Allocator, input: []const u8, mode: Mode) ![]u8 {
+    return (try deterministicDetailedCore(allocator, input, mode)).text;
 }
 
 pub fn deterministicWithReplacements(
@@ -75,10 +101,10 @@ pub fn deterministicDetailedWithReplacements(
     mode: Mode,
     rules: []const ReplacementRule,
 ) !DeterministicResult {
-    const base = try deterministicDetailed(allocator, input, mode);
-    if (rules.len == 0) return base;
+    const base = try deterministicDetailedCore(allocator, input, mode);
+    if (rules.len == 0 and mode == .literal) return base;
     defer allocator.free(base.text);
-    const replaced = try applyReplacements(allocator, base.text, rules);
+    const replaced = try applyReplacementsForMode(allocator, base.text, rules, mode);
     return .{
         .text = replaced,
         .resolved_correction = base.resolved_correction,
@@ -86,6 +112,19 @@ pub fn deterministicDetailedWithReplacements(
         .formatted_list = base.formatted_list,
         .normalized_guillemets = base.normalized_guillemets,
     };
+}
+
+/// Apply user replacement rules (highest priority) plus built-in tech
+/// vocabulary normalizations (when `mode != .literal`) in a single
+/// non-overlapping pass so user rules always win.
+pub fn applyReplacementsForMode(
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    rules: []const ReplacementRule,
+    mode: Mode,
+) ![]u8 {
+    const defaults: []const ReplacementRule = if (mode != .literal) &default_tech_vocabulary_rules else &.{};
+    return applyReplacementsWithDefaults(allocator, input, rules, defaults);
 }
 
 /// Apply deterministic post-ASR word replacements and voice snippets in a
@@ -101,7 +140,51 @@ pub fn applyReplacements(
     input: []const u8,
     rules: []const ReplacementRule,
 ) ![]u8 {
-    if (input.len == 0 or rules.len == 0) return allocator.dupe(u8, input);
+    return applyReplacementsWithDefaults(allocator, input, rules, &.{});
+}
+
+fn findBestReplacementAt(
+    input: []const u8,
+    pos: usize,
+    rules: []const ReplacementRule,
+) ?struct { rule: ReplacementRule, end: usize } {
+    var best_rule: ?ReplacementRule = null;
+    var best_end: usize = pos;
+    var best_source_len: usize = 0;
+
+    const first_lower = std.ascii.toLower(input[pos]);
+    for (rules) |rule| {
+        if (rule.source.len == 0) continue;
+        if (std.ascii.toLower(rule.source[0]) != first_lower) continue;
+        if (matchReplacementAt(input, pos, rule.source)) |end_pos| {
+            const span = end_pos - pos;
+            const best_span = best_end - pos;
+            if (best_rule == null or
+                span > best_span or
+                (span == best_span and rule.source.len > best_source_len))
+            {
+                best_rule = rule;
+                best_end = end_pos;
+                best_source_len = rule.source.len;
+            }
+        }
+    }
+
+    if (best_rule) |rule| {
+        return .{ .rule = rule, .end = best_end };
+    }
+    return null;
+}
+
+fn applyReplacementsWithDefaults(
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    primary_rules: []const ReplacementRule,
+    fallback_rules: []const ReplacementRule,
+) ![]u8 {
+    if (input.len == 0 or (primary_rules.len == 0 and fallback_rules.len == 0)) {
+        return allocator.dupe(u8, input);
+    }
 
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -128,31 +211,11 @@ pub fn applyReplacements(
         }
 
         if (isReplacementLeftBoundary(input, pos)) {
-            var best_rule: ?ReplacementRule = null;
-            var best_end: usize = pos;
-            var best_source_len: usize = 0;
-
-            const first_lower = std.ascii.toLower(input[pos]);
-            for (rules) |rule| {
-                if (rule.source.len == 0) continue;
-                if (std.ascii.toLower(rule.source[0]) != first_lower) continue;
-                if (matchReplacementAt(input, pos, rule.source)) |end_pos| {
-                    const span = end_pos - pos;
-                    const best_span = best_end - pos;
-                    if (best_rule == null or
-                        span > best_span or
-                        (span == best_span and rule.source.len > best_source_len))
-                    {
-                        best_rule = rule;
-                        best_end = end_pos;
-                        best_source_len = rule.source.len;
-                    }
-                }
-            }
-
-            if (best_rule) |matched| {
-                try out.appendSlice(allocator, matched.target);
-                pos = best_end;
+            const matched = findBestReplacementAt(input, pos, primary_rules) orelse
+                findBestReplacementAt(input, pos, fallback_rules);
+            if (matched) |hit| {
+                try out.appendSlice(allocator, hit.rule.target);
+                pos = hit.end;
                 continue;
             }
         }
@@ -284,6 +347,10 @@ fn countExactTargetOccurrences(text: []const u8, target: []const u8) usize {
 }
 
 pub fn deterministicDetailed(allocator: std.mem.Allocator, input: []const u8, mode: Mode) !DeterministicResult {
+    return deterministicDetailedWithReplacements(allocator, input, mode, &.{});
+}
+
+fn deterministicDetailedCore(allocator: std.mem.Allocator, input: []const u8, mode: Mode) !DeterministicResult {
     if (mode == .literal) return .{
         .text = try allocator.dupe(u8, std.mem.trim(u8, input, " \t\r\n")),
         .resolved_correction = false,
@@ -3289,4 +3356,61 @@ test "splitIntoChunks splits long monologues into <= 80-word chunks preserving b
         try std.testing.expect(wc > 0 and wc <= 80);
     }
     try std.testing.expect(std.mem.endsWith(u8, run_on_chunks[0].text, "clause,"));
+}
+
+test "default tech vocabulary normalizes unambiguous ASR splits outside literal mode and yields to user rules" {
+    const allocator = std.testing.allocator;
+
+    // 1. Conservative & polish modes normalize unambiguous ASR splits case-insensitively.
+    const input =
+        "Ship tiny asr and Tiny Acer on test flight with 18n, swift ui, xc framework, " ++
+        "core ml, git hub, mac os, open ai, and chat gpt.";
+    const expected =
+        "Ship TinyASR and TinyASR on TestFlight with i18n, SwiftUI, XCFramework, " ++
+        "CoreML, GitHub, macOS, OpenAI, and ChatGPT.";
+
+    for ([_]Mode{ .conservative, .polish }) |mode| {
+        const cleaned = try deterministic(allocator, input, mode);
+        defer allocator.free(cleaned);
+        try std.testing.expectEqualStrings(expected, cleaned);
+
+        // Must be idempotent on repeated runs.
+        const twice = try deterministic(allocator, cleaned, mode);
+        defer allocator.free(twice);
+        try std.testing.expectEqualStrings(cleaned, twice);
+    }
+
+    // 2. Literal mode NEVER applies default tech vocabulary normalizations.
+    const literal = try deterministic(allocator, "tiny asr on test flight with 18n and swift ui", .literal);
+    defer allocator.free(literal);
+    try std.testing.expectEqualStrings("tiny asr on test flight with 18n and swift ui", literal);
+
+    // 3. Protected spans (backticks, URLs, paths, emails, flags, dotted/compound tokens) stay verbatim.
+    const protected =
+        "Keep `tiny asr`, `18n`, https://example.com/18n, src/18n/main.zig, " ++
+        "user@18n.io, --18n, foo.18n, 18n.json, 18n_key, and a18n untouched, but fix 18n.";
+    const protected_expected =
+        "Keep `tiny asr`, `18n`, https://example.com/18n, src/18n/main.zig, " ++
+        "user@18n.io, --18n, foo.18n, 18n.json, 18n_key, and a18n untouched, but fix i18n.";
+    const protected_out = try deterministic(allocator, protected, .conservative);
+    defer allocator.free(protected_out);
+    try std.testing.expectEqualStrings(protected_expected, protected_out);
+
+    // 4. User dictionary rules ALWAYS take priority over built-in defaults, even
+    //    when a user rule's target matches a default trigger's lowercase spelling.
+    const user_rules = [_]ReplacementRule{
+        .{ .source = "tiny asr", .target = "MyCustomASR" },
+        .{ .source = "swift ui", .target = "Swift UI" },
+    };
+    const overridden = try deterministicWithReplacements(
+        allocator,
+        "Compare tiny asr with swift ui and test flight for 18n.",
+        .conservative,
+        &user_rules,
+    );
+    defer allocator.free(overridden);
+    try std.testing.expectEqualStrings(
+        "Compare MyCustomASR with Swift UI and TestFlight for i18n.",
+        overridden,
+    );
 }

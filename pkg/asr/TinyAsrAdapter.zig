@@ -58,6 +58,9 @@ pub const SessionOptions = struct {
     context_title: ?[]const u8 = null,
     context_description: ?[]const u8 = null,
     context_caption: ?[]const u8 = null,
+    /// Optional explicit hotword phrases (e.g. from `DictionaryStore`). Takes
+    /// priority over raw-text `context_title` when non-empty.
+    context_phrases: ?[]const []const u8 = null,
     context_score: f32 = 0.0,
     /// Optional per-session Silero VAD threshold overrides (0 = inherit adapter).
     vad_on: f32 = 0.0,
@@ -102,6 +105,9 @@ n_threads: u32,
 beam: u32,
 low_cpu: bool,
 initial_prompt: ?[:0]u8 = null,
+/// Owned exact hotword phrases for `tinyasr_*_set_context_phrases`.
+context_phrases: std.ArrayListUnmanaged([:0]u8) = .empty,
+context_score: f32 = 0.0,
 vad_on: f32 = 0.0,
 vad_off: f32 = 0.0,
 models: ?*bridge.Models = null,
@@ -215,6 +221,30 @@ pub fn deinit(self: *TinyAsrAdapter) void {
     if (self.para_model_path) |p| self.allocator.free(p);
     self.allocator.free(self.language);
     if (self.initial_prompt) |p| self.allocator.free(p);
+    self.clearContextPhrases();
+    self.context_phrases.deinit(self.allocator);
+}
+
+fn clearContextPhrases(self: *TinyAsrAdapter) void {
+    for (self.context_phrases.items) |p| {
+        self.allocator.free(p);
+    }
+    self.context_phrases.clearRetainingCapacity();
+}
+
+/// Replace the explicit hotword phrase list fed into TinyASR's exact
+/// `tinyasr_*_set_context_phrases` shallow-fusion biasing API. Passing an
+/// empty slice clears phrase biasing. `score <= 0` uses TinyASR's default (1.3).
+pub fn setContextPhrases(self: *TinyAsrAdapter, phrases: []const []const u8, score: f32) !void {
+    self.clearContextPhrases();
+    self.context_score = if (std.math.isFinite(score) and score > 0.0) score else 0.0;
+    for (phrases) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        try self.context_phrases.ensureUnusedCapacity(self.allocator, 1);
+        const duped = try self.allocator.dupeZ(u8, trimmed);
+        self.context_phrases.appendAssumeCapacity(duped);
+    }
 }
 
 pub fn setInitialPrompt(self: *TinyAsrAdapter, prompt: ?[]const u8) !void {
@@ -344,7 +374,14 @@ pub fn transcribeDetailedShared(
     };
     defer bridge.whispy_tinyasr_file_free(file);
 
-    if (self.initial_prompt) |prompt_z| {
+    if (self.context_phrases.items.len > 0) {
+        const ptrs = try gpa.alloc(?[*:0]const u8, self.context_phrases.items.len);
+        defer gpa.free(ptrs);
+        for (self.context_phrases.items, 0..) |p, idx| {
+            ptrs[idx] = p.ptr;
+        }
+        bridge.whispy_tinyasr_file_set_context_phrases(file, ptrs.ptr, ptrs.len, self.context_score);
+    } else if (self.initial_prompt) |prompt_z| {
         bridge.whispy_tinyasr_file_set_context(file, prompt_z.ptr, null, null, 0.0);
     }
     if (self.vad_on > 0.0) {
@@ -420,14 +457,23 @@ pub fn openSession(
     };
     errdefer session.deinit();
 
-    const title = options.context_title orelse if (self.initial_prompt) |p| std.mem.sliceTo(p, 0) else null;
-    if (title != null or options.context_description != null or options.context_caption != null) {
-        try session.setContext(
-            title,
-            options.context_description,
-            options.context_caption,
-            options.context_score,
-        );
+    const eff_score = if (options.context_score > 0.0) options.context_score else self.context_score;
+    if (options.context_phrases) |explicit_phrases| {
+        if (explicit_phrases.len > 0) {
+            try session.setContextPhrases(explicit_phrases, eff_score);
+        }
+    } else if (self.context_phrases.items.len > 0) {
+        try session.setContextPhrasesZ(self.context_phrases.items, eff_score);
+    } else {
+        const title = options.context_title orelse if (self.initial_prompt) |p| std.mem.sliceTo(p, 0) else null;
+        if (title != null or options.context_description != null or options.context_caption != null) {
+            try session.setContext(
+                title,
+                options.context_description,
+                options.context_caption,
+                eff_score,
+            );
+        }
     }
 
     const eff_vad = if (options.vad_on > 0.0)
@@ -492,6 +538,50 @@ pub const StreamingSession = struct {
             if (c_z) |z| z.ptr else null,
             score,
         );
+    }
+
+    pub fn setContextPhrases(
+        self: *StreamingSession,
+        phrases: []const []const u8,
+        score: f32,
+    ) !void {
+        if (!asr_options.enable_tinyasr) return error.UnsupportedRuntime;
+        const h = self.handle orelse return error.NoContext;
+        if (phrases.len == 0) {
+            bridge.whispy_tinyasr_session_set_context_phrases(h, null, 0, score);
+            return;
+        }
+        var owned: std.ArrayListUnmanaged([:0]u8) = .empty;
+        defer {
+            for (owned.items) |p| self.allocator.free(p);
+            owned.deinit(self.allocator);
+        }
+        for (phrases) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            try owned.ensureUnusedCapacity(self.allocator, 1);
+            owned.appendAssumeCapacity(try self.allocator.dupeZ(u8, trimmed));
+        }
+        try self.setContextPhrasesZ(owned.items, score);
+    }
+
+    fn setContextPhrasesZ(
+        self: *StreamingSession,
+        phrases_z: []const [:0]u8,
+        score: f32,
+    ) !void {
+        if (!asr_options.enable_tinyasr) return error.UnsupportedRuntime;
+        const h = self.handle orelse return error.NoContext;
+        if (phrases_z.len == 0) {
+            bridge.whispy_tinyasr_session_set_context_phrases(h, null, 0, score);
+            return;
+        }
+        const ptrs = try self.allocator.alloc(?[*:0]const u8, phrases_z.len);
+        defer self.allocator.free(ptrs);
+        for (phrases_z, 0..) |p, idx| {
+            ptrs[idx] = p.ptr;
+        }
+        bridge.whispy_tinyasr_session_set_context_phrases(h, ptrs.ptr, ptrs.len, score);
     }
 
     pub fn setVadThresholds(self: *StreamingSession, vad_on: f32, vad_off: f32) void {
@@ -908,4 +998,31 @@ test "normalizeVadThresholds maps default, whisper/BT, and clamped values" {
     const clamped = normalizeVadThresholds(0.15, 0.80);
     try std.testing.expectApproxEqAbs(@as(f32, 0.15), clamped.on, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 0.15), clamped.off, 1e-6);
+}
+
+test "setContextPhrases trims, replaces, and clears exact hotword phrases" {
+    var adapter: TinyAsrAdapter = .{
+        .allocator = std.testing.allocator,
+        .model_path = try std.testing.allocator.dupe(u8, "en-ru-uk.tzf"),
+        .vad_model_path = try std.testing.allocator.dupe(u8, "silero_vad.onnx"),
+        .para_model_path = null,
+        .language = try std.testing.allocator.dupe(u8, "en"),
+        .n_threads = 1,
+        .beam = 0,
+        .low_cpu = false,
+        .models = null,
+    };
+    defer adapter.deinit();
+
+    const terms = [_][]const u8{ " Whispy ", "   ", "TinyASR", "LlamaClient" };
+    try adapter.setContextPhrases(&terms, 1.5);
+    try std.testing.expectEqual(@as(usize, 3), adapter.context_phrases.items.len);
+    try std.testing.expectEqualStrings("Whispy", adapter.context_phrases.items[0]);
+    try std.testing.expectEqualStrings("TinyASR", adapter.context_phrases.items[1]);
+    try std.testing.expectEqualStrings("LlamaClient", adapter.context_phrases.items[2]);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5), adapter.context_score, 1e-6);
+
+    try adapter.setContextPhrases(&.{}, 0.0);
+    try std.testing.expectEqual(@as(usize, 0), adapter.context_phrases.items.len);
+    try std.testing.expectEqual(@as(f32, 0.0), adapter.context_score);
 }

@@ -43,8 +43,11 @@ pub const peakNormalizeWithMaxGain = level.peakNormalizeWithMaxGain;
 pub const normalizeAdaptive = level.normalizeAdaptive;
 pub const normalizeAdaptiveWithMaxGain = level.normalizeAdaptiveWithMaxGain;
 pub const default_max_gain = level.default_max_gain;
+pub const StreamingAgc = level.StreamingAgc;
 pub const measureLevel = level.measure;
 pub const Level = level.Level;
+pub const Biquad = filter.Biquad;
+pub const hpf_80hz_16k = filter.hpf_80hz_16k;
 pub const highPass80Hz = filter.highPass80Hz;
 pub const removeDcAndRumble = filter.removeDcAndRumble;
 pub const denoiseInPlace = denoise.suppressInPlace;
@@ -73,7 +76,13 @@ pub fn prepareForAsr(samples: []f32, options: PrepareOptions) Prepared {
         false;
 
     const stats = computeFrameStats(samples);
-    const trim_res: vad.AdaptiveTrimResult = if (options.adaptive_trim)
+    const trim_res: vad.AdaptiveTrimResult = if (!options.trim)
+        .{
+            .bounds = .{ .start = 0, .end = samples.len },
+            .threshold = trimThresholdFromNoiseFloor(stats.noise_floor_rms, options.noise_multiplier, options.min_threshold),
+            .skipped_low_snr = false,
+        }
+    else if (options.adaptive_trim)
         trimBoundsAdaptive(samples, stats, options.noise_multiplier, options.min_threshold)
     else blk: {
         const thresh = trimThresholdFromNoiseFloor(stats.noise_floor_rms, options.noise_multiplier, options.min_threshold);
@@ -112,6 +121,10 @@ pub const PrepareOptions = struct {
     /// spectral suppression for non-ASR playback or extreme babble can opt in.
     denoise: bool = false,
     denoise_options: DenoiseOptions = .{},
+    /// Trim leading/trailing silence before decoding. Set to `false` for
+    /// neural-VAD streaming transducers (TinyASR) whose internal Silero VAD
+    /// LSTM needs leading ambient context rather than energy-based head trim.
+    trim: bool = true,
     /// Use SNR/noise-floor-aware trimming that avoids over-trimming low-SNR audio.
     adaptive_trim: bool = true,
     /// Multiplier on the squared noise floor. 9 is 3x in amplitude terms.
@@ -164,6 +177,16 @@ test "prepareForAsr can skip normalization" {
     @memset(samples[8000..8400], 0.05);
     const prepared = prepareForAsr(&samples, .{ .normalize = false });
     try std.testing.expectEqual(@as(f32, 1.0), prepared.gain);
+}
+
+test "prepareForAsr can skip silence trimming for transducer engines" {
+    var samples = [_]f32{0.0} ** 32000;
+    @memset(samples[16000..16800], 0.05);
+    const prepared = prepareForAsr(&samples, .{ .trim = false });
+    try std.testing.expect(prepared.gain > 1.0);
+    try std.testing.expectEqual(@as(usize, 0), prepared.bounds.start);
+    try std.testing.expectEqual(samples.len, prepared.bounds.end);
+    try std.testing.expectEqual(samples.len, prepared.samples.len);
 }
 
 test "prepareForAsr on silence yields a usable empty-ish range" {

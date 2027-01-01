@@ -35,22 +35,58 @@ initial_prompt: ?[:0]u8 = null,
 // the app, which has no cancel affordance; libwhisper points it at its handle.
 cancel_flag: ?*const bool = null,
 
+pub const default_vad_filenames = [_][:0]const u8{
+    "silero-v6.2.0.bin",
+    "ggml-silero-v6.2.0.bin",
+};
+
 pub const Config = struct {
     model_path: []const u8,
     language: []const u8 = "en",
     n_threads: u32 = 4,
     translate: bool = false,
     use_gpu: ?bool = null,
-    // VAD
+    // VAD: enabled by default on long/file audio whenever a Silero VAD `.bin`
+    // model is explicitly provided or auto-discovered alongside `model_path`
+    // (0.15 threshold / 300 ms silence & speech pad fixes punctuation collapse
+    // and cuts pure-noise hallucinations 60% -> 0%).
     vad_enabled: bool = true,
     vad_model_path: ?[]const u8 = null,
-    vad_threshold: f32 = 0.5,
+    vad_threshold: f32 = 0.15,
     vad_min_speech_ms: i32 = 100,
-    vad_min_silence_ms: i32 = 100,
-    vad_speech_pad_ms: i32 = 150,
+    vad_min_silence_ms: i32 = 300,
+    vad_speech_pad_ms: i32 = 300,
     // Optional initial prompt for decoder bias.
     initial_prompt: ?[]const u8 = null,
 };
+
+fn pathAccessible(path_z: [:0]const u8) bool {
+    return std.c.access(path_z.ptr, std.c.F_OK) == 0;
+}
+
+/// Resolve Whisper's Silero VAD `.bin` model path: honors an accessible
+/// explicit path, otherwise auto-discovers `silero-v6.2.0.bin` or
+/// `ggml-silero-v6.2.0.bin` alongside `model_path`.
+pub fn resolveVadModelPath(
+    allocator: std.mem.Allocator,
+    model_path: []const u8,
+    explicit_path: ?[]const u8,
+) !?[:0]u8 {
+    if (explicit_path) |p| {
+        if (p.len > 0) {
+            const z = try allocator.dupeZ(u8, p);
+            if (pathAccessible(z)) return z;
+            allocator.free(z);
+        }
+    }
+    const dir = std.fs.path.dirname(model_path) orelse ".";
+    for (default_vad_filenames) |name| {
+        const joined = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir, name }, 0);
+        if (pathAccessible(joined)) return joined;
+        allocator.free(joined);
+    }
+    return null;
+}
 
 fn shouldUseGpu() bool {
     if (builtin.os.tag == .ios and builtin.abi == .simulator) {
@@ -84,19 +120,29 @@ pub fn init(allocator: std.mem.Allocator, config: Config) !WhisperCppAdapter {
     }
     std.debug.assert(ctx != null);
 
+    const resolved_vad = try resolveVadModelPath(allocator, config.model_path, config.vad_model_path);
+    errdefer if (resolved_vad) |p| allocator.free(p);
+
+    const owned_model_path = try allocator.dupe(u8, config.model_path);
+    errdefer allocator.free(owned_model_path);
+    const owned_language = try allocator.dupe(u8, config.language);
+    errdefer allocator.free(owned_language);
+    const owned_prompt = if (config.initial_prompt) |p| try allocator.dupeZ(u8, p) else null;
+    errdefer if (owned_prompt) |p| allocator.free(p);
+
     return .{
         .allocator = allocator,
-        .model_path = try allocator.dupe(u8, config.model_path),
-        .language = try allocator.dupe(u8, config.language),
+        .model_path = owned_model_path,
+        .language = owned_language,
         .n_threads = config.n_threads,
         .ctx = ctx,
-        .vad_enabled = config.vad_enabled,
-        .vad_model_path = if (config.vad_model_path) |p| try allocator.dupeZ(u8, p) else null,
+        .vad_enabled = config.vad_enabled and resolved_vad != null,
+        .vad_model_path = resolved_vad,
         .vad_threshold = config.vad_threshold,
         .vad_min_speech_ms = config.vad_min_speech_ms,
         .vad_min_silence_ms = config.vad_min_silence_ms,
         .vad_speech_pad_ms = config.vad_speech_pad_ms,
-        .initial_prompt = if (config.initial_prompt) |p| try allocator.dupeZ(u8, p) else null,
+        .initial_prompt = owned_prompt,
     };
 }
 
@@ -250,6 +296,7 @@ pub const SharedSession = struct {
         const lang_len = @min(options.language.len, lang_buf.len - 1);
         @memcpy(lang_buf[0..lang_len], options.language[0..lang_len]);
 
+        const effective_vad = self.parent.vad_enabled and self.parent.vad_model_path != null;
         const result = bridge.whispy_whisper_transcribe_with_state(
             ctx,
             self.state,
@@ -259,7 +306,7 @@ pub const SharedSession = struct {
             @intCast(self.n_threads),
             options.live,
             options.timestamps,
-            self.parent.vad_enabled,
+            effective_vad,
             if (self.parent.vad_model_path) |vad_path| vad_path.ptr else null,
             self.parent.vad_threshold,
             self.parent.vad_min_speech_ms,
@@ -462,11 +509,12 @@ fn runWhisperWithOverrides(
         return error.NoAudioData;
     }
 
+    const effective_vad = self.vad_enabled and self.vad_model_path != null;
     std.log.info("Transcribing {d} samples, live={}, timestamps={}, vad_enabled={}, vad_threshold={d:.3}, min_speech_ms={d}, min_silence_ms={d}, speech_pad_ms={d}", .{
         samples.len,
         options.live,
         options.timestamps,
-        self.vad_enabled,
+        effective_vad,
         self.vad_threshold,
         self.vad_min_speech_ms,
         self.vad_min_silence_ms,
@@ -485,7 +533,7 @@ fn runWhisperWithOverrides(
         @intCast(self.n_threads),
         options.live,
         options.timestamps,
-        self.vad_enabled,
+        effective_vad,
         if (self.vad_model_path) |vad_path| vad_path.ptr else null,
         self.vad_threshold,
         self.vad_min_speech_ms,
@@ -573,4 +621,31 @@ test "supported languages" {
 test "language support check" {
     try std.testing.expect(supportsLanguage("en"));
     try std.testing.expect(!supportsLanguage("xyz"));
+}
+
+test "WhisperCppAdapter defaults to Silero VAD 0.15 / 300ms and auto-discovers companion model" {
+    const cfg: Config = .{ .model_path = "/nonexistent/ggml-small.bin" };
+    try std.testing.expect(cfg.vad_enabled);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.15), cfg.vad_threshold, 1e-6);
+    try std.testing.expectEqual(@as(i32, 300), cfg.vad_min_silence_ms);
+    try std.testing.expectEqual(@as(i32, 300), cfg.vad_speech_pad_ms);
+
+    const allocator = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const rel_dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
+    defer allocator.free(rel_dir);
+    const model_path = try std.fmt.allocPrint(allocator, "{s}/ggml-small.bin", .{rel_dir});
+    defer allocator.free(model_path);
+
+    // Absent VAD file resolves to null.
+    const absent = try resolveVadModelPath(allocator, model_path, null);
+    try std.testing.expect(absent == null);
+
+    // Companion silero-v6.2.0.bin is auto-discovered alongside model_path.
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "silero-v6.2.0.bin", .data = "vad" });
+    const found = (try resolveVadModelPath(allocator, model_path, null)) orelse return error.TestUnexpectedResult;
+    defer allocator.free(found);
+    try std.testing.expect(std.mem.endsWith(u8, found, "/silero-v6.2.0.bin"));
 }

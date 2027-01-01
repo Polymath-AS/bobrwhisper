@@ -36,6 +36,12 @@ pub extern fn whispy_tinyasr_session_set_context(
     caption: ?[*:0]const u8,
     score: f32,
 ) void;
+pub extern fn whispy_tinyasr_session_set_context_phrases(
+    s: *Session,
+    phrases: ?[*]const ?[*:0]const u8,
+    phrase_count: usize,
+    score: f32,
+) void;
 pub extern fn whispy_tinyasr_session_set_vad(s: *Session, vad_on: f32, vad_off: f32) void;
 pub extern fn whispy_tinyasr_session_push(s: *Session, pcm: [*]const f32, n: usize) ?[*:0]const u8;
 pub extern fn whispy_tinyasr_session_finish(s: *Session) ?[*:0]const u8;
@@ -54,6 +60,12 @@ pub extern fn whispy_tinyasr_file_set_context(
     title: ?[*:0]const u8,
     description: ?[*:0]const u8,
     caption: ?[*:0]const u8,
+    score: f32,
+) void;
+pub extern fn whispy_tinyasr_file_set_context_phrases(
+    f: *File,
+    phrases: ?[*]const ?[*:0]const u8,
+    phrase_count: usize,
     score: f32,
 ) void;
 pub extern fn whispy_tinyasr_file_set_vad(f: *File, vad_on: f32, vad_off: f32) void;

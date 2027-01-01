@@ -111,6 +111,8 @@ static struct whisper_full_params whispy_whisper_make_params(
     params.print_timestamps = false;
     params.print_special = false;
     params.translate = false;
+    params.suppress_nst = true;
+    params.carry_initial_prompt = true;
     // Timestamp tokens change where whisper.cpp splits segments, and therefore
     // the concatenated transcript text. Off unless asked for, so the plain text
     // path costs and returns exactly what it did before.
@@ -125,7 +127,7 @@ static struct whisper_full_params whispy_whisper_make_params(
         params.max_tokens = 128;
     }
 
-    params.vad = vad_enabled;
+    params.vad = vad_enabled && vad_model_path != NULL && vad_model_path[0] != '\0';
     params.vad_model_path = vad_model_path;
     params.vad_params.threshold = vad_threshold;
     params.vad_params.min_speech_duration_ms = vad_min_speech_ms;

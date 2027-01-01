@@ -58,11 +58,11 @@ pub fn updateHypothesisWithReplacements(
     rules: []const Postprocess.ReplacementRule,
 ) !?Snapshot {
     if (self.lifecycle != .capturing) return null;
-    const deterministic = try Postprocess.deterministic(self.allocator, hypothesis, self.mode);
+    const deterministic = try Postprocess.deterministicCore(self.allocator, hypothesis, self.mode);
     defer self.allocator.free(deterministic);
     const context_cased = try self.context.applyContextCasing(self.allocator, deterministic);
     defer self.allocator.free(context_cased);
-    const cleaned = try Postprocess.applyReplacements(self.allocator, context_cased, rules);
+    const cleaned = try Postprocess.applyReplacementsForMode(self.allocator, context_cased, rules, self.mode);
     defer self.allocator.free(cleaned);
 
     const old_stable_len = self.stable.items.len;
@@ -103,11 +103,11 @@ pub fn updateCleaningWithReplacements(
     rules: []const Postprocess.ReplacementRule,
 ) !?Snapshot {
     if (self.lifecycle != .draining and self.lifecycle != .finalizing) return null;
-    const deterministic = try Postprocess.deterministic(self.allocator, text, self.mode);
+    const deterministic = try Postprocess.deterministicCore(self.allocator, text, self.mode);
     defer self.allocator.free(deterministic);
     const context_cased = try self.context.applyContextCasing(self.allocator, deterministic);
     defer self.allocator.free(context_cased);
-    const cleaned = try Postprocess.applyReplacements(self.allocator, context_cased, rules);
+    const cleaned = try Postprocess.applyReplacementsForMode(self.allocator, context_cased, rules, self.mode);
     defer self.allocator.free(cleaned);
     if (!std.mem.startsWith(u8, cleaned, self.stable.items)) return null;
     self.unstable.clearRetainingCapacity();
@@ -133,7 +133,7 @@ pub fn updateCleaningAtRevisionWithReplacements(
     if (self.revision != input_revision) return null;
     const context_cased = try self.context.applyContextCasing(self.allocator, text);
     defer self.allocator.free(context_cased);
-    const cleaned = try Postprocess.applyReplacements(self.allocator, context_cased, rules);
+    const cleaned = try Postprocess.applyReplacementsForMode(self.allocator, context_cased, rules, self.mode);
     defer self.allocator.free(cleaned);
     if (!std.mem.startsWith(u8, cleaned, self.stable.items)) return null;
 
@@ -155,11 +155,11 @@ pub fn finalWithReplacements(
     rules: []const Postprocess.ReplacementRule,
 ) !?Snapshot {
     if (!self.isActive() or self.final_emitted) return null;
-    const deterministic = try Postprocess.deterministic(self.allocator, text, self.mode);
+    const deterministic = try Postprocess.deterministicCore(self.allocator, text, self.mode);
     defer self.allocator.free(deterministic);
     const context_cased = try self.context.applyContextCasing(self.allocator, deterministic);
     defer self.allocator.free(context_cased);
-    const cleaned = try Postprocess.applyReplacements(self.allocator, context_cased, rules);
+    const cleaned = try Postprocess.applyReplacementsForMode(self.allocator, context_cased, rules, self.mode);
     defer self.allocator.free(cleaned);
     if (!std.mem.startsWith(u8, cleaned, self.stable.items)) return error.StablePrefixConflict;
     try self.stable.appendSlice(self.allocator, cleaned[self.stable.items.len..]);

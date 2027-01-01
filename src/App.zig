@@ -44,6 +44,16 @@ const default_vad_tuning: VadTuning = .{
     .speech_pad_ms = 150,
 };
 
+/// Default Silero VAD tuning for Whisper long/file & dictation audio when a
+/// Silero VAD `.bin` model is available: 0.15 threshold with 300 ms silence &
+/// padding fixes punctuation collapse and cuts pure-noise leaks 60% -> 0%.
+const whisper_default_vad_tuning: VadTuning = .{
+    .threshold = 0.15,
+    .min_speech_ms = 100,
+    .min_silence_ms = 300,
+    .speech_pad_ms = 300,
+};
+
 const whisper_vad_tuning: VadTuning = .{
     .threshold = 0.15,
     .min_speech_ms = 100,
@@ -236,6 +246,10 @@ const max_final_llm_bytes: usize = 2048;
 /// Default idle timeout before unloading the local LLM to reclaim 620-813 MiB RAM.
 const default_llm_idle_unload_secs: u64 = 300;
 
+/// Default idle timeout before unloading heavy Whisper models (~1.5 GiB RAM).
+/// TinyASR (~38 MiB) is never idle-evicted.
+const default_asr_idle_unload_secs: u64 = 300;
+
 /// Mean-square energy gate (RMS ~0.005) for skipping redundant Whisper live
 /// decodes during prolonged silence pauses while preserving whispered speech.
 const live_silence_energy_threshold: f32 = 0.000025;
@@ -246,6 +260,14 @@ status: std.atomic.Value(c_api.Status),
 
 transcriber: ?RuntimeAdapter,
 live_transcriber: ?RuntimeAdapter,
+asr_mutex: BlockingMutex = .{},
+asr_last_used_ns: std.atomic.Value(i64) = .init(0),
+asr_idle_timeout_ns: i64 = default_asr_idle_unload_secs * std.time.ns_per_s,
+asr_idle_thread: ?std.Thread = null,
+asr_idle_stop: std.atomic.Value(bool) = .init(false),
+asr_idle_wake: WakeEvent = .{},
+asr_evicted_model_id: ?[:0]u8 = null,
+asr_in_use: std.atomic.Value(bool) = .init(false),
 audio: ?AudioCapture,
 llama: if (has_llm) ?LlamaClient else void,
 llama_mutex: BlockingMutex = .{},
@@ -304,14 +326,22 @@ bluetooth_mic_warned: bool = false,
 /// 5 s at 16 kHz.
 const stuck_mic_threshold_samples: usize = 16000 * 5;
 
-fn resolveLlmIdleTimeoutNs() i64 {
-    const raw = compat.getenv("WHISPY_LLM_IDLE_UNLOAD_SECS") orelse
-        return @intCast(default_llm_idle_unload_secs * std.time.ns_per_s);
+fn resolveIdleTimeoutNs(env_name: [:0]const u8, default_secs: u64) i64 {
+    const raw = compat.getenv(env_name) orelse
+        return @intCast(default_secs * std.time.ns_per_s);
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    const secs = std.fmt.parseInt(u64, trimmed, 10) catch return @intCast(default_llm_idle_unload_secs * std.time.ns_per_s);
+    const secs = std.fmt.parseInt(u64, trimmed, 10) catch return @intCast(default_secs * std.time.ns_per_s);
     if (secs == 0) return 0;
     const capped: u64 = @min(secs, @as(u64, 24 * 60 * 60));
     return @intCast(capped * std.time.ns_per_s);
+}
+
+fn resolveLlmIdleTimeoutNs() i64 {
+    return resolveIdleTimeoutNs("WHISPY_LLM_IDLE_UNLOAD_SECS", default_llm_idle_unload_secs);
+}
+
+fn resolveAsrIdleTimeoutNs() i64 {
+    return resolveIdleTimeoutNs("WHISPY_ASR_IDLE_UNLOAD_SECS", default_asr_idle_unload_secs);
 }
 
 pub fn init(allocator: std.mem.Allocator, config: c_api.RuntimeConfig) !App {
@@ -327,6 +357,7 @@ pub fn init(allocator: std.mem.Allocator, config: c_api.RuntimeConfig) !App {
         .status = std.atomic.Value(c_api.Status).init(.idle),
         .transcriber = null,
         .live_transcriber = null,
+        .asr_idle_timeout_ns = resolveAsrIdleTimeoutNs(),
         .audio = null,
         .llama = if (has_llm) null else {},
         .llm_idle_timeout_ns = resolveLlmIdleTimeoutNs(),
@@ -343,6 +374,19 @@ fn deinitTinyAsrStream(self: *App) void {
     }
     self.tinyasr_stream_offset = 0;
     self.tinyasr_stream_active = false;
+}
+
+/// Caller must hold `self.asr_mutex`. Safe under lock because
+/// `asrIdleWatchdog` only ever uses non-blocking `self.asr_mutex.tryLock()`.
+fn stopAsrIdleWatchdogLocked(self: *App) void {
+    if (self.asr_idle_thread) |thread| {
+        self.asr_idle_stop.store(true, .release);
+        self.asr_idle_wake.signal();
+        thread.join();
+        self.asr_idle_thread = null;
+    }
+    self.asr_idle_stop.store(false, .release);
+    self.asr_idle_wake.reset();
 }
 
 /// Caller must hold `self.llama_mutex`. Safe under lock because
@@ -367,6 +411,11 @@ pub fn deinit(self: *App) void {
         defer self.llama_mutex.unlock();
         self.stopLlmIdleWatchdogLocked();
     }
+    {
+        self.asr_mutex.lock();
+        defer self.asr_mutex.unlock();
+        self.stopAsrIdleWatchdogLocked();
+    }
     self.frozen_transcript.deinit(self.allocator);
     self.last_live_hypothesis.deinit(self.allocator);
     self.last_clause_cleanup_input.deinit(self.allocator);
@@ -380,6 +429,7 @@ pub fn deinit(self: *App) void {
     if (self.session_language) |language| self.allocator.free(language);
     if (self.transcriber) |*t| t.deinit();
     if (self.live_transcriber) |*t| t.deinit();
+    if (self.asr_evicted_model_id) |id| self.allocator.free(id);
     if (self.audio) |*a| a.deinit();
     if (self.selected_input_device) |device_id| self.allocator.free(device_id);
     if (has_llm) {
@@ -392,9 +442,11 @@ pub fn deinit(self: *App) void {
     self.log_store.deinit();
     self.live_wake.deinit();
     self.llm_idle_wake.deinit();
+    self.asr_idle_wake.deinit();
     self.clause_cleanup_mutex.deinit();
     self.session_mutex.deinit();
     self.llama_mutex.deinit();
+    self.asr_mutex.deinit();
 }
 
 fn resolveModelDescriptorByID(model_id: []const u8) !asr.ModelDescriptor {
@@ -424,6 +476,18 @@ fn vadTuningForWhisperMode(enabled: bool) VadTuning {
     return if (enabled) whisper_vad_tuning else default_vad_tuning;
 }
 
+fn resolveVadModelPath(self: *const App, buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
+    if (self.config.getVadModelPath()) |explicit| {
+        if (explicit.len > 0 and pathExists(explicit)) return explicit;
+    }
+    const models_dir = self.config.getModelsDir();
+    for (asr.WhisperCppAdapter.default_vad_filenames) |name| {
+        const candidate = std.fmt.bufPrintZ(buf, "{s}/{s}", .{ models_dir, name }) catch continue;
+        if (pathExists(candidate)) return candidate;
+    }
+    return null;
+}
+
 fn makeLoadConfig(model_path: []const u8, n_threads: u32, vad_path: ?[]const u8, tuning: VadTuning) RuntimeLoadConfig {
     return .{
         .model_path = model_path,
@@ -439,11 +503,20 @@ fn makeLoadConfig(model_path: []const u8, n_threads: u32, vad_path: ?[]const u8,
 }
 
 fn prepareSegment(samples: []f32) PreparedSegment {
+    return prepareSegmentForEngine(samples, .whisper);
+}
+
+fn prepareSegmentForEngine(samples: []f32, engine: Sensibility.EngineKind) PreparedSegment {
     std.debug.assert(samples.len > 0);
-    // Unified noise-robust front-end: 80 Hz HPF, impulse-resilient adaptive
-    // normalization (capped at `default_max_gain` w/ soft-knee limiter), and
-    // SNR-aware silence trimming (STFT denoiser stays opt-in).
-    const prepared = AudioCapture.prepareForAsr(samples, .{ .min_threshold = 0.0005 });
+    // Unified noise-robust front-end: 80 Hz HPF and impulse-resilient adaptive
+    // normalization (capped at `default_max_gain` w/ soft-knee limiter).
+    // Skip aggressive energy-based silence trimming for streaming transducers
+    // (TinyASR) so their internal Silero VAD LSTM retains leading ambient
+    // context and whispered onsets are never starved.
+    const prepared = AudioCapture.prepareForAsr(samples, .{
+        .min_threshold = 0.0005,
+        .trim = engine != .transducer,
+    });
     return .{
         .samples = if (prepared.samples.len > 0) prepared.samples else samples,
         .gain = prepared.gain,
@@ -663,6 +736,15 @@ fn unloadLlmIfIdleInternal(self: *App, now_ns: i64, idle_ns: i64, try_only: bool
     return true;
 }
 
+fn computeLlmIdleWaitMs(remaining_ns: i64) u64 {
+    const clamped_ns = @max(@as(i64, 50 * std.time.ns_per_ms), remaining_ns);
+    const full_ms: u64 = @intCast(@divTrunc(clamped_ns, std.time.ns_per_ms) + 1);
+    // On POSIX, `WakeEvent` uses `pthread_cond_timedwait` and wakes instantly
+    // on teardown signal, so sleep the full remaining idle duration (0 idle
+    // wakeups until eviction). On Windows (sleep-poll fallback), stay responsive.
+    return if (builtin.os.tag == .windows) @min(full_ms, 500) else full_ms;
+}
+
 fn llmIdleWatchdog(self: *App) void {
     const timeout_ns = self.llm_idle_timeout_ns;
     if (timeout_ns <= 0) return;
@@ -679,11 +761,8 @@ fn llmIdleWatchdog(self: *App) void {
                 return; // Zero background thread once LLM is unloaded.
             }
         }
-        const remaining_ns = @max(
-            @as(i64, 50 * std.time.ns_per_ms),
-            timeout_ns - @max(@as(i64, 0), elapsed_ns),
-        );
-        const wait_ms: u64 = @intCast(@min(@divTrunc(remaining_ns, std.time.ns_per_ms) + 1, 5000));
+        const remaining_ns = timeout_ns - @max(@as(i64, 0), elapsed_ns);
+        const wait_ms = computeLlmIdleWaitMs(remaining_ns);
         _ = self.llm_idle_wake.waitTimeoutMs(wait_ms);
     }
 }
@@ -727,6 +806,109 @@ fn shouldLoadDualLiveModel() bool {
     return std.mem.eql(u8, val, "1") or std.ascii.eqlIgnoreCase(val, "true");
 }
 
+fn touchAsrUsed(self: *App) void {
+    self.asr_last_used_ns.store(@intCast(compat.nanoTimestamp()), .release);
+}
+
+fn isAsrBusyForEviction(self: *const App) bool {
+    const st = self.status.load(.acquire);
+    if (st != .idle and st != .ready) return true;
+    if (self.asr_in_use.load(.acquire)) return true;
+    return false;
+}
+
+/// Unload heavy Whisper ASR models if idle for at least `idle_ns`.
+/// TinyASR (~38 MiB) is never evicted. Returns `true` when the Whisper model
+/// is now unloaded (or no ASR model is loaded).
+pub fn unloadAsrIfIdle(self: *App, now_ns: i64, idle_ns: i64) bool {
+    return self.unloadAsrIfIdleInternal(now_ns, idle_ns, false);
+}
+
+fn unloadAsrIfIdleInternal(self: *App, now_ns: i64, idle_ns: i64, try_only: bool) bool {
+    if (idle_ns <= 0) return false;
+    if (try_only) {
+        if (!self.asr_mutex.tryLock()) return false;
+    } else {
+        self.asr_mutex.lock();
+    }
+    defer self.asr_mutex.unlock();
+
+    if (self.transcriber == null) return true;
+    // Only evict heavy Whisper models; keep compact TinyASR (~38 MiB) hot.
+    const is_whisper = switch (self.transcriber.?) {
+        .whisper_cpp => true,
+        .tinyasr => false,
+    };
+    if (!is_whisper) return false;
+    if (self.isAsrBusyForEviction()) return false;
+
+    const last_ns = self.asr_last_used_ns.load(.acquire);
+    if (now_ns - last_ns < idle_ns) return false;
+
+    const model_id = self.loaded_model_id orelse return false;
+    const evicted_copy = self.allocator.dupeZ(u8, model_id) catch return false;
+    if (self.asr_evicted_model_id) |old| self.allocator.free(old);
+    self.asr_evicted_model_id = evicted_copy;
+
+    if (self.live_transcriber) |*t| {
+        t.deinit();
+        self.live_transcriber = null;
+    }
+    if (self.transcriber) |*t| {
+        t.deinit();
+        self.transcriber = null;
+    }
+    std.log.info(
+        "Whisper model ({s}) unloaded after {d}s idle timeout (will reload on next use)",
+        .{ evicted_copy, @divTrunc(idle_ns, std.time.ns_per_s) },
+    );
+    return true;
+}
+
+fn asrIdleWatchdog(self: *App) void {
+    const timeout_ns = self.asr_idle_timeout_ns;
+    if (timeout_ns <= 0) return;
+
+    while (!self.asr_idle_stop.load(.acquire)) {
+        const now_ns: i64 = @intCast(compat.nanoTimestamp());
+        const last_ns = self.asr_last_used_ns.load(.acquire);
+        const elapsed_ns = now_ns - last_ns;
+        if (elapsed_ns >= timeout_ns) {
+            if (self.isAsrBusyForEviction()) {
+                self.touchAsrUsed();
+                _ = self.asr_idle_wake.waitTimeoutMs(computeLlmIdleWaitMs(timeout_ns));
+                continue;
+            }
+            if (self.unloadAsrIfIdleInternal(now_ns, timeout_ns, true)) {
+                return; // Zero background thread once Whisper is unloaded.
+            }
+        }
+        const remaining_ns = timeout_ns - @max(@as(i64, 0), elapsed_ns);
+        const wait_ms = computeLlmIdleWaitMs(remaining_ns);
+        _ = self.asr_idle_wake.waitTimeoutMs(wait_ms);
+    }
+}
+
+/// Transparently reload an idle-evicted Whisper model before recording or
+/// transcription, and refresh the last-used timestamp if already loaded.
+pub fn ensureAsrLoadedForUse(self: *App) !void {
+    const reload_id: ?[:0]u8 = blk: {
+        self.asr_mutex.lock();
+        defer self.asr_mutex.unlock();
+        if (self.transcriber != null) {
+            self.touchAsrUsed();
+            return;
+        }
+        const evicted = self.asr_evicted_model_id orelse return;
+        break :blk try self.allocator.dupeZ(u8, evicted);
+    };
+    if (reload_id) |id| {
+        defer self.allocator.free(id);
+        std.log.info("Reloading idle-evicted Whisper model: {s}", .{id});
+        try self.loadModelByID(id);
+    }
+}
+
 pub fn loadModelByID(self: *App, model_id: []const u8) !void {
     const descriptor = try resolveModelDescriptorByID(model_id);
 
@@ -744,37 +926,40 @@ pub fn loadModelByID(self: *App, model_id: []const u8) !void {
 
     self.unloadModel();
 
-    const vad_path = self.config.getVadModelPath();
+    var vad_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const vad_path = self.resolveVadModelPath(&vad_path_buf);
     const cpu_count = std.Thread.getCpuCount() catch 4;
     // Cap decoder threads at 4: benchmarks show >4 threads hits memory
     // bandwidth saturation while hurting concurrency and power efficiency.
     const half_cpus: u32 = @intCast(@max(@as(usize, 2), cpu_count / 2));
     const n_threads: u32 = @min(@as(u32, 4), half_cpus);
+    const initial_vad_tuning = if (descriptor.runtime == .whisper_cpp and !self.config.whisper_mode)
+        whisper_default_vad_tuning
+    else
+        vadTuningForWhisperMode(self.config.whisper_mode);
     const load_config = makeLoadConfig(
         model_path,
         n_threads,
         vad_path,
-        vadTuningForWhisperMode(self.config.whisper_mode),
+        initial_vad_tuning,
     );
 
-    self.transcriber = RuntimeAdapter.init(self.allocator, descriptor, load_config) catch |err| {
+    const loaded_main = RuntimeAdapter.init(self.allocator, descriptor, load_config) catch |err| {
         std.log.err("Failed to load model: {}", .{err});
         self.notifyError("Failed to load model");
         self.setStatus(.@"error");
         return err;
     };
 
-    if (self.loaded_model_id) |old_id| self.allocator.free(old_id);
-    self.loaded_model_id = self.allocator.dupeZ(u8, descriptor.id) catch null;
-
     // Avoid loading a second Whisper model into RAM (150–300 MB extra) unless
     // explicitly requested via WHISPY_DUAL_LIVE_MODEL=1.
+    var loaded_live: ?RuntimeAdapter = null;
     if (shouldLoadDualLiveModel()) {
         if (asr.ModelRegistry.preferredLiveModel(descriptor)) |live_descriptor| {
             var live_path_buf: [std.fs.max_path_bytes]u8 = undefined;
             if (self.getModelPathForDescriptor(live_descriptor, &live_path_buf)) |live_model_path| {
                 if (compat.accessAbsolute(live_model_path)) |_| {
-                    self.live_transcriber = RuntimeAdapter.init(self.allocator, live_descriptor, makeLoadConfig(
+                    loaded_live = RuntimeAdapter.init(self.allocator, live_descriptor, makeLoadConfig(
                         live_model_path,
                         n_threads,
                         vad_path,
@@ -788,6 +973,26 @@ pub fn loadModelByID(self: *App, model_id: []const u8) !void {
         }
     }
 
+    {
+        self.asr_mutex.lock();
+        defer self.asr_mutex.unlock();
+        self.stopAsrIdleWatchdogLocked();
+        self.transcriber = loaded_main;
+        self.live_transcriber = loaded_live;
+        if (self.loaded_model_id) |old_id| self.allocator.free(old_id);
+        self.loaded_model_id = self.allocator.dupeZ(u8, descriptor.id) catch null;
+        if (self.asr_evicted_model_id) |old_evicted| {
+            self.allocator.free(old_evicted);
+            self.asr_evicted_model_id = null;
+        }
+        self.touchAsrUsed();
+        if (descriptor.runtime == .whisper_cpp and self.asr_idle_timeout_ns > 0 and self.asr_idle_thread == null) {
+            self.asr_idle_stop.store(false, .release);
+            self.asr_idle_wake.reset();
+            self.asr_idle_thread = std.Thread.spawn(.{}, asrIdleWatchdog, .{self}) catch null;
+        }
+    }
+
     std.log.info("Model loaded successfully (threads={d})", .{n_threads});
     self.setStatus(.idle);
 }
@@ -798,6 +1003,10 @@ pub fn loadModel(self: *App, size: c_api.ModelSize) !void {
 
 pub fn unloadModel(self: *App) void {
     self.deinitTinyAsrStream();
+    self.asr_in_use.store(false, .release);
+    self.asr_mutex.lock();
+    defer self.asr_mutex.unlock();
+    self.stopAsrIdleWatchdogLocked();
     if (self.live_transcriber) |*t| {
         t.deinit();
         self.live_transcriber = null;
@@ -809,6 +1018,10 @@ pub fn unloadModel(self: *App) void {
     if (self.loaded_model_id) |id| {
         self.allocator.free(id);
         self.loaded_model_id = null;
+    }
+    if (self.asr_evicted_model_id) |id| {
+        self.allocator.free(id);
+        self.asr_evicted_model_id = null;
     }
 }
 
@@ -952,6 +1165,10 @@ pub fn setInputDevice(self: *App, device_id: []const u8) !void {
 }
 
 pub fn startRecording(self: *App) !void {
+    try self.ensureAsrLoadedForUse();
+    self.asr_in_use.store(true, .release);
+    errdefer self.asr_in_use.store(false, .release);
+
     if (self.audio == null) {
         self.audio = try AudioCapture.initWithConfig(self.allocator, .{
             .device_uid = self.selected_input_device,
@@ -969,6 +1186,7 @@ pub fn startRecording(self: *App) !void {
     try self.audio.?.start();
     self.reportInputFallback();
     self.setStatus(.recording);
+    self.touchAsrUsed();
 }
 
 pub fn startRecordingSession(self: *App, options: c_api.RecordingOptions) !u64 {
@@ -1032,10 +1250,13 @@ pub fn startRecordingSession(self: *App, options: c_api.RecordingOptions) !u64 {
 pub fn startRecordingWithLiveTranscription(self: *App, language: []const u8) !void {
     if (self.live_thread != null) return error.RecordingInProgress;
     if (self.audio) |*audio| if (audio.isRecording()) return error.RecordingInProgress;
+    try self.ensureAsrLoadedForUse();
     if (self.transcriber == null) {
         self.notifyError("No model loaded");
         return error.ModelNotLoaded;
     }
+    self.asr_in_use.store(true, .release);
+    errdefer self.asr_in_use.store(false, .release);
 
     if (self.audio == null) {
         self.audio = try AudioCapture.initWithConfig(self.allocator, .{
@@ -1620,6 +1841,9 @@ fn liveTinyAsrStreamingLoop(
 ) void {
     const interval_ms: u64 = 160;
     const min_push_samples: usize = 2560; // 160 ms at 16 kHz (half of TinyASR's 320 ms chunk)
+    var hpf: AudioCapture.Biquad = AudioCapture.hpf_80hz_16k;
+    var hpf_primed = false;
+    var agc: AudioCapture.StreamingAgc = .{};
 
     while (!self.live_stop.load(.seq_cst)) {
         _ = self.live_wake.waitTimeoutMs(interval_ms);
@@ -1641,6 +1865,18 @@ fn liveTinyAsrStreamingLoop(
             live_pcm_scratch,
         ) catch continue;
         if (copied.samples.len == 0) continue;
+
+        // Lightweight zero-alloc causal front-end for live streaming partials:
+        // strip DC/sub-80 Hz rumble and apply gentle slow syllabic AGC (unity
+        // pass-through for normal speech >= 0.035 RMS, smooth lift for quiet
+        // whispered/AirPods audio with tanh soft-knee above 0.85, never
+        // amplifies pure ambient noise floor).
+        if (!hpf_primed) {
+            hpf.primeDc(copied.samples[0]);
+            hpf_primed = true;
+        }
+        hpf.processInPlace(copied.samples);
+        agc.processInPlace(copied.samples);
 
         const stream = if (self.tinyasr_stream) |*s| s else break;
         const upd = stream.pushPcm(copied.samples) catch |err| {
@@ -1691,6 +1927,8 @@ pub fn stopRecording(self: *App) void {
     if (self.audio) |*a| {
         a.stop();
     }
+    self.asr_in_use.store(false, .release);
+    self.touchAsrUsed();
     self.setStatus(.idle);
 }
 
@@ -1782,66 +2020,90 @@ pub fn cancelRecordingSession(self: *App, session_id: u64) void {
         if (self.session_language) |language| self.allocator.free(language);
         self.session_language = null;
     }
+    self.asr_in_use.store(false, .release);
+    self.touchAsrUsed();
     self.setStatus(.idle);
 }
 
-/// Finalize a live TinyASR `StreamingSession` directly by pushing only the
-/// trailing unpushed samples and calling `finish()`, eliminating full-utterance
-/// re-decoding on key release.
+/// Finalize a TinyASR recording by decoupling responsive live streaming preview
+/// from the final transcript: runs a normalized full-context `TinyASR File`
+/// pass (HPF + adaptive normalization, skipping aggressive silence trimming so
+/// TinyASR's internal Silero VAD LSTM keeps leading context) on the captured
+/// audio buffer (~30-130 ms @ ~85x RT), falling back to the streaming session's
+/// text if the full-context pass returns empty.
 fn finishTinyAsrStream(self: *App, options: c_api.TranscribeOptions) !void {
-    defer self.deinitTinyAsrStream();
+    defer {
+        self.deinitTinyAsrStream();
+        self.asr_in_use.store(false, .release);
+        self.touchAsrUsed();
+    }
 
     const audio: *AudioCapture = if (self.audio) |*a| a else {
         self.notifyError("No audio recorded");
         return error.NoAudioData;
     };
-    const stream = if (self.tinyasr_stream) |*s| s else {
-        return self.transcribe(options);
-    };
 
     self.setStatus(.transcribing);
+    self.checkInputDevice(options.whisper_mode);
 
-    const samples = audio.getSamples();
-    if (samples.len == 0) {
+    const samples_mut = audio.getSamplesMut();
+    if (samples_mut.len == 0) {
         self.setStatus(.@"error");
         self.notifyError("No audio data recorded");
         return error.NoAudioData;
     }
 
-    if (self.tinyasr_stream_offset < samples.len) {
-        _ = try stream.pushPcm(samples[self.tinyasr_stream_offset..]);
-        self.tinyasr_stream_offset = samples.len;
-    }
-    const fin = try stream.finish();
+    // Gently normalize full captured audio without aggressive silence trimming
+    // so TinyASR's internal Silero VAD LSTM sees natural ambient lead-in.
+    const segment = prepareSegmentForEngine(samples_mut, .transducer);
+    std.log.info("TinyASR full-context pass: samples={d}, gain={d:.2}x", .{ segment.samples.len, segment.gain });
 
     var final_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer final_buf.deinit(self.allocator);
-    try assembleTinyAsrText(&final_buf, self.allocator, fin);
 
-    // If raw un-normalized streaming produced empty text on quiet/whispered
-    // audio, rescue with a single HPF + adaptive-normalized batch pass (~25 ms).
+    if (self.transcriber) |*loaded| {
+        if (loaded.transcribeDetailed(segment.samples, .{
+            .language = options.getLanguage(),
+        })) |rec_val| {
+            var rec = rec_val;
+            defer rec.deinit();
+            const trimmed = std.mem.trim(u8, rec.text, " \t\r\n");
+            if (trimmed.len > 0) {
+                try final_buf.appendSlice(self.allocator, trimmed);
+            }
+        } else |err| {
+            std.log.warn("TinyASR full-context File pass failed, falling back to streaming text: {}", .{err});
+        }
+    }
+
+    // Fall back to the live streaming session's text if File returned empty.
     if (final_buf.items.len == 0) {
-        self.checkInputDevice(options.whisper_mode);
-        const samples_mut = audio.getSamplesMut();
-        AudioCapture.highPass80Hz(samples_mut);
-        const applied_gain = AudioCapture.normalizeAdaptive(samples_mut, 0.95);
-        if (applied_gain > 1.5) {
-            if (self.transcriber) |*loaded| {
-                var rec = try loaded.transcribeDetailed(samples_mut, .{
-                    .language = options.getLanguage(),
-                });
-                defer rec.deinit();
-                try final_buf.appendSlice(self.allocator, std.mem.trim(u8, rec.text, " \t\r\n"));
+        if (self.tinyasr_stream) |*stream| {
+            if (self.tinyasr_stream_offset < samples_mut.len) {
+                _ = stream.pushPcm(samples_mut[self.tinyasr_stream_offset..]) catch {};
+                self.tinyasr_stream_offset = samples_mut.len;
+            }
+            if (stream.finish()) |fin| {
+                try assembleTinyAsrText(&final_buf, self.allocator, fin);
+            } else |err| {
+                std.log.warn("TinyASR streaming fallback finish failed: {}", .{err});
             }
         }
     }
 
-    std.log.info("TinyASR streaming finalize complete, text length: {d}", .{final_buf.items.len});
+    std.log.info("TinyASR finalize complete, text length: {d}", .{final_buf.items.len});
     try self.finalizeTranscript(final_buf.items, options, null);
 }
 
 /// Transcribe only the unfrozen tail and combine with frozen transcript for the final result.
 fn transcribeTail(self: *App, options: c_api.TranscribeOptions) !void {
+    try self.ensureAsrLoadedForUse();
+    self.asr_in_use.store(true, .release);
+    defer {
+        self.asr_in_use.store(false, .release);
+        self.touchAsrUsed();
+    }
+
     var transcriber = if (self.transcriber) |*loaded_transcriber| loaded_transcriber else {
         self.notifyError("No model loaded");
         return error.ModelNotLoaded;
@@ -1866,9 +2128,9 @@ fn transcribeTail(self: *App, options: c_api.TranscribeOptions) !void {
     const engine = self.activeEngineKind();
 
     if (tail_mut.len > 0) {
-        // Apply 80 Hz HPF, capped peak-normalization, and silence trimming on
-        // the unfrozen tail just like single-utterance `transcribe()`.
-        const segment = prepareSegment(tail_mut);
+        // Apply 80 Hz HPF, capped peak-normalization, and engine-appropriate
+        // silence trimming on the unfrozen tail.
+        const segment = prepareSegmentForEngine(tail_mut, engine);
         std.log.info("Tail peak-normalize gain: {d:.2}x", .{segment.gain});
         std.log.info("Tail trim threshold: {d:.6} (noise floor: {d:.6}, whisper_mode: {})", .{ segment.threshold, segment.noise_floor, options.whisper_mode });
         std.log.info("Tail trim bounds: start={d}, end={d}, total={d}", .{ segment.bounds.start, segment.bounds.end, tail_mut.len });
@@ -1908,6 +2170,13 @@ pub fn isRecording(self: *App) bool {
 }
 
 pub fn transcribe(self: *App, options: c_api.TranscribeOptions) !void {
+    try self.ensureAsrLoadedForUse();
+    self.asr_in_use.store(true, .release);
+    defer {
+        self.asr_in_use.store(false, .release);
+        self.touchAsrUsed();
+    }
+
     var transcriber = if (self.transcriber) |*loaded_transcriber| loaded_transcriber else {
         self.notifyError("No model loaded");
         return error.ModelNotLoaded;
@@ -1930,9 +2199,11 @@ pub fn transcribe(self: *App, options: c_api.TranscribeOptions) !void {
         return error.NoAudioData;
     }
 
-    // Apply 80 Hz HPF, capped peak-normalization, 15th-percentile noise-floor
-    // estimation, and silence trimming before decoding.
-    const segment = prepareSegment(samples_mut);
+    // Apply 80 Hz HPF, capped adaptive normalization, and (for Whisper only)
+    // SNR-aware silence trimming before decoding. TinyASR skips aggressive
+    // trimming so its internal Silero VAD LSTM keeps leading ambient context.
+    const engine = self.activeEngineKind();
+    const segment = prepareSegmentForEngine(samples_mut, engine);
     std.log.info("Peak-normalize gain: {d:.2}x", .{segment.gain});
     std.log.info("Trim threshold: {d:.6} (noise floor: {d:.6}, whisper_mode: {})", .{ segment.threshold, segment.noise_floor, options.whisper_mode });
     std.log.info("Trim bounds: start={d}, end={d}, total={d}, trimmed_pct={d:.1}%", .{
@@ -2683,9 +2954,11 @@ fn refreshDictionaryPrompt(self: *App, context: ?*const ContextPack) void {
 
     if (self.transcriber) |*t| {
         t.setInitialPrompt(prompt) catch |err| std.log.warn("setInitialPrompt (main) failed: {}", .{err});
+        t.setContextPhrases(self.dictionary.phrases.items, 0.0) catch |err| std.log.warn("setContextPhrases (main) failed: {}", .{err});
     }
     if (self.live_transcriber) |*t| {
         t.setInitialPrompt(prompt) catch |err| std.log.warn("setInitialPrompt (live) failed: {}", .{err});
+        t.setContextPhrases(self.dictionary.phrases.items, 0.0) catch |err| std.log.warn("setContextPhrases (live) failed: {}", .{err});
     }
 }
 
@@ -2716,15 +2989,31 @@ fn checkInputDevice(self: *App, whisper_mode: bool) void {
     }
 }
 
+fn applyVadTuningToAdapter(adapter: *RuntimeAdapter, tuning: VadTuning, label: []const u8, config_has_vad: bool) void {
+    switch (adapter.*) {
+        .whisper_cpp => |*w| {
+            const eff_tuning = if (std.mem.eql(u8, label, "default"))
+                whisper_default_vad_tuning
+            else
+                tuning;
+            const enabled = config_has_vad or w.vad_model_path != null;
+            w.setVadParams(enabled, eff_tuning.threshold, eff_tuning.min_speech_ms, eff_tuning.min_silence_ms, eff_tuning.speech_pad_ms);
+        },
+        .tinyasr => |*t| {
+            t.setVadParams(config_has_vad, tuning.threshold, tuning.min_speech_ms, tuning.min_silence_ms, tuning.speech_pad_ms);
+        },
+    }
+}
+
 fn applyVadTuning(self: *App, tuning: VadTuning, label: []const u8) void {
-    const vad_path = self.config.getVadModelPath();
-    const enabled = vad_path != null;
+    var vad_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const enabled = self.resolveVadModelPath(&vad_path_buf) != null;
 
     if (self.transcriber) |*t| {
-        t.setVadParams(enabled, tuning.threshold, tuning.min_speech_ms, tuning.min_silence_ms, tuning.speech_pad_ms);
+        applyVadTuningToAdapter(t, tuning, label, enabled);
     }
     if (self.live_transcriber) |*t| {
-        t.setVadParams(enabled, tuning.threshold, tuning.min_speech_ms, tuning.min_silence_ms, tuning.speech_pad_ms);
+        applyVadTuningToAdapter(t, tuning, label, enabled);
     }
     std.log.info(
         "VAD: applied {s} tuning (threshold={d:.2}, min_speech={d}ms, min_silence={d}ms, pad={d}ms)",
@@ -2862,8 +3151,11 @@ test "App loads tinyasr-en cleanly and selects transducer sensibility engine" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.50), app.transcriber.?.tinyasr.vad_on, 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 0.35), app.transcriber.?.tinyasr.vad_off, 0.001);
 
-    // Verify native incremental StreamingSession path (pushPcm + finish) works
-    // directly through RuntimeAdapter without sliding-window re-decodes.
+    // Verify native incremental StreamingSession path (pushPcm + finish) AND
+    // exact hotword phrase biasing (`tinyasr_*_set_context_phrases`) work
+    // cleanly through RuntimeAdapter.
+    const hotwords = [_][]const u8{ "Whispy", "TinyASR" };
+    try app.transcriber.?.setContextPhrases(&hotwords, 0.0);
     var stream = try app.transcriber.?.openStreamingSession(std.testing.allocator, .{ .language = "en" });
     defer stream.deinit();
 
@@ -2930,6 +3222,33 @@ test "BT and whisper VAD tunings use 0.15 threshold and 300ms speech padding" {
     try std.testing.expectEqual(@as(i32, 300), bluetooth_vad_tuning.speech_pad_ms);
     try std.testing.expectApproxEqAbs(@as(f32, 0.15), whisper_vad_tuning.threshold, 1e-6);
     try std.testing.expectEqual(@as(i32, 300), whisper_vad_tuning.speech_pad_ms);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.15), whisper_default_vad_tuning.threshold, 1e-6);
+    try std.testing.expectEqual(@as(i32, 300), whisper_default_vad_tuning.min_silence_ms);
+    try std.testing.expectEqual(@as(i32, 300), whisper_default_vad_tuning.speech_pad_ms);
+}
+
+test "prepareSegmentForEngine skips aggressive silence trim for TinyASR transducers" {
+    var samples = [_]f32{0.0} ** 32000;
+    for (16000..18400) |i| {
+        const phase = 2.0 * std.math.pi * 400.0 * @as(f32, @floatFromInt(i)) / 16000.0;
+        samples[i] = 0.08 * @sin(phase);
+    }
+    const seg = prepareSegmentForEngine(&samples, .transducer);
+    try std.testing.expect(seg.gain > 4.0);
+    try std.testing.expectEqual(@as(usize, 0), seg.bounds.start);
+    try std.testing.expectEqual(samples.len, seg.bounds.end);
+    try std.testing.expectEqual(samples.len, seg.samples.len);
+}
+
+test "computeLlmIdleWaitMs sleeps full remaining idle duration on POSIX without 5s polling" {
+    const five_minutes_ns: i64 = 300 * std.time.ns_per_s;
+    const wait_ms = computeLlmIdleWaitMs(five_minutes_ns);
+    if (builtin.os.tag != .windows) {
+        try std.testing.expectEqual(@as(u64, 300_001), wait_ms);
+    }
+    // Non-positive remaining time clamps to 51 ms retry backoff.
+    try std.testing.expectEqual(@as(u64, 51), computeLlmIdleWaitMs(0));
+    try std.testing.expectEqual(@as(u64, 51), computeLlmIdleWaitMs(-10 * std.time.ns_per_s));
 }
 
 test "App idle LLM eviction spawns no thread when unloaded and evicts cleanly after idle timeout" {
@@ -3344,4 +3663,96 @@ test "App finalizeTranscript applies Tier 0 bypass without entering formatting s
     try std.testing.expect(!cap.saw_formatting);
     try std.testing.expectEqualStrings("Pause music.", cap.final_text.?);
     try std.testing.expectEqual(c_api.Status.ready, app.getStatus());
+}
+
+test "App Whisper idle eviction never evicts TinyASR and transparently reloads Whisper on next use" {
+    const home_z = std.c.getenv("HOME") orelse return;
+    const home = std.mem.span(home_z);
+    var models_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const models_dir = try std.fmt.bufPrintZ(&models_dir_buf, "{s}/.whispy/models", .{home});
+
+    var app = try App.init(std.testing.allocator, .{
+        .userdata = null,
+        .on_status_change = null,
+        .on_transcript = null,
+        .on_error = null,
+        .on_warning = null,
+        .models_dir = models_dir.ptr,
+        .config_path = null,
+        .llm_model_path = null,
+        .vad_model_path = null,
+        .whisper_mode = false,
+        .on_transcript_update = null,
+    });
+    defer app.deinit();
+
+    // Zero background watchdog thread before any Whisper model is loaded.
+    try std.testing.expect(app.asr_idle_thread == null);
+    try std.testing.expect(app.asr_evicted_model_id == null);
+
+    // 1. Compact TinyASR (~38 MiB) must NEVER spawn an idle eviction watchdog or be evicted.
+    if (app.modelExistsByID("tinyasr-en")) {
+        try app.loadModelByID("tinyasr-en");
+        try std.testing.expect(app.transcriber != null);
+        try std.testing.expect(app.asr_idle_thread == null);
+        const tiny_used = app.asr_last_used_ns.load(.acquire);
+        try std.testing.expect(!app.unloadAsrIfIdle(tiny_used + 3600 * std.time.ns_per_s, 10 * std.time.ns_per_s));
+        try std.testing.expect(app.transcriber != null);
+        try std.testing.expect(app.asr_evicted_model_id == null);
+        app.unloadModel();
+    }
+
+    // 2. Heavy Whisper model spawns zero-wakeup watchdog, refuses eviction while
+    //    recording, evicts cleanly after idle timeout, and reloads transparently.
+    const whisper_candidates = [_][]const u8{
+        "whisper-tiny",
+        "whisper-base",
+        "whisper-small",
+        "whisper-medium",
+        "whisper-large-v3-turbo",
+        "whisper-large-v3",
+    };
+    const whisper_id: []const u8 = blk: {
+        for (whisper_candidates) |candidate| {
+            if (app.modelExistsByID(candidate)) break :blk candidate;
+        }
+        return;
+    };
+
+    try app.loadModelByID(whisper_id);
+    try std.testing.expect(app.isModelLoaded());
+    try std.testing.expect(app.asr_idle_thread != null);
+    try std.testing.expect(app.asr_evicted_model_id == null);
+
+    const used_ns = app.asr_last_used_ns.load(.acquire);
+    const timeout_ns: i64 = 10 * std.time.ns_per_s;
+
+    // Before idle timeout: stays loaded.
+    try std.testing.expect(!app.unloadAsrIfIdle(used_ns + timeout_ns - 1, timeout_ns));
+    try std.testing.expect(app.isModelLoaded());
+
+    // While actively recording: refuses eviction even past idle timeout.
+    app.status.store(.recording, .release);
+    try std.testing.expect(!app.unloadAsrIfIdle(used_ns + timeout_ns, timeout_ns));
+    try std.testing.expect(app.isModelLoaded());
+    app.status.store(.idle, .release);
+
+    // At/after idle timeout while idle: evicts Whisper and remembers model ID.
+    try std.testing.expect(app.unloadAsrIfIdle(used_ns + timeout_ns, timeout_ns));
+    try std.testing.expect(!app.isModelLoaded());
+    try std.testing.expect(app.asr_evicted_model_id != null);
+    try std.testing.expectEqualStrings(whisper_id, app.asr_evicted_model_id.?);
+
+    // Transparent reload on next use restores the model and watchdog cleanly.
+    try app.ensureAsrLoadedForUse();
+    try std.testing.expect(app.isModelLoaded());
+    try std.testing.expect(app.asr_evicted_model_id == null);
+    try std.testing.expect(app.asr_idle_thread != null);
+
+    // Explicit unload clears evicted state so subsequent ensureAsrLoadedForUse is a no-op.
+    app.unloadModel();
+    try std.testing.expect(!app.isModelLoaded());
+    try std.testing.expect(app.asr_evicted_model_id == null);
+    try app.ensureAsrLoadedForUse();
+    try std.testing.expect(!app.isModelLoaded());
 }

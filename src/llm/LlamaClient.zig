@@ -81,6 +81,39 @@ fn ensureBackendInitialized() void {
     backend_initialized = true;
 }
 
+pub const max_state_snapshot_slots: usize = 4;
+
+pub const StateSnapshotSlot = struct {
+    prefix_tokens: std.ArrayListUnmanaged(c.llama_token) = .empty,
+    buf: ?[]u8 = null,
+    flags: c.llama_state_seq_flags = c.LLAMA_STATE_SEQ_FLAGS_NONE,
+    last_used_seq: u64 = 0,
+
+    fn matches(self: *const StateSnapshotSlot, tokens: []const c.llama_token) bool {
+        return self.buf != null and
+            self.prefix_tokens.items.len == tokens.len and
+            std.mem.eql(c.llama_token, self.prefix_tokens.items, tokens);
+    }
+
+    fn clear(self: *StateSnapshotSlot, allocator: std.mem.Allocator) void {
+        self.prefix_tokens.clearRetainingCapacity();
+        if (self.buf) |b| {
+            allocator.free(b);
+            self.buf = null;
+        }
+        self.last_used_seq = 0;
+    }
+
+    fn deinit(self: *StateSnapshotSlot, allocator: std.mem.Allocator) void {
+        self.prefix_tokens.deinit(allocator);
+        if (self.buf) |b| {
+            allocator.free(b);
+            self.buf = null;
+        }
+        self.last_used_seq = 0;
+    }
+};
+
 allocator: std.mem.Allocator,
 model: ?*c.llama_model,
 ctx: ?*c.llama_context,
@@ -91,11 +124,14 @@ supports_thinking: bool = false,
 is_hybrid_or_recurrent: bool = false,
 n_batch: usize = 512,
 cached_tokens: std.ArrayListUnmanaged(c.llama_token) = .empty,
-// Hybrid/recurrent system-prompt state snapshot (kept on-device via
-// `LLAMA_STATE_SEQ_FLAGS_ON_DEVICE` when supported, ~2.4 KiB host metadata).
-state_prefix_tokens: std.ArrayListUnmanaged(c.llama_token) = .empty,
-state_snapshot_buf: ?[]u8 = null,
-state_snapshot_flags: c.llama_state_seq_flags = c.LLAMA_STATE_SEQ_FLAGS_ON_DEVICE,
+// 4-slot LRU cache of hybrid/recurrent system-prompt state snapshots stored in
+// self-contained host buffers (`LLAMA_STATE_SEQ_FLAGS_NONE` — required for
+// multi-slot caching because llama.cpp's `LLAMA_STATE_SEQ_FLAGS_ON_DEVICE`
+// stores only a single `mem_storage[seq_id]` buffer per sequence and overwrites
+// earlier snapshots on seq 0). Allows switching Conservative / Code / Custom
+// prompts with instant cache hits instead of ~40 ms prefix re-prefills.
+state_snapshots: [max_state_snapshot_slots]StateSnapshotSlot = [_]StateSnapshotSlot{.{}} ** max_state_snapshot_slots,
+state_snapshot_clock: u64 = 0,
 state_snapshot_hits: usize = 0,
 kv_prefix_hits: usize = 0,
 kv_prefix_tokens_saved: usize = 0,
@@ -152,10 +188,12 @@ pub fn init(allocator: std.mem.Allocator, config: Config) !LlamaClient {
     const supports_thinking = detectThinkingModel(model, chat_template);
     const is_hybrid_or_recurrent = c.llama_model_is_hybrid(model) or c.llama_model_is_recurrent(model);
     const n_batch: usize = @intCast(@max(1, c.llama_n_batch(ctx)));
+    const n_ctx_actual: usize = @intCast(@max(1, c.llama_n_ctx(ctx)));
 
-    // Run a 1-token warmup decode so Metal compiles PSO shaders during load
-    // instead of adding a 150-400 ms spike to the first real utterance.
-    warmupContext(ctx.?, vocab.?);
+    // Run a 16-token prefill batch + 1-token decode warmup so Metal compiles
+    // `mul_mm`, `flash_attn`, and `mul_mv` PSO shaders during model load
+    // instead of stalling ~1.5 s on the first real utterance.
+    warmupContext(ctx.?, vocab.?, n_batch, n_ctx_actual);
 
     return .{
         .allocator = allocator,
@@ -170,11 +208,21 @@ pub fn init(allocator: std.mem.Allocator, config: Config) !LlamaClient {
     };
 }
 
-fn warmupContext(ctx: *c.llama_context, vocab: *const c.llama_vocab) void {
+fn warmupContext(ctx: *c.llama_context, vocab: *const c.llama_vocab, n_batch: usize, n_ctx: usize) void {
     const bos = c.llama_vocab_bos(vocab);
-    var tok: c.llama_token = if (bos >= 0) bos else 0;
-    const batch = c.llama_batch_get_one(&tok, 1);
-    _ = c.llama_decode(ctx, batch);
+    const tok: c.llama_token = if (bos >= 0) bos else 0;
+    const max_prefill = if (n_ctx > 2) n_ctx - 2 else 1;
+    const warmup_len: usize = @min(@as(usize, 16), @min(@max(@as(usize, 1), n_batch), max_prefill));
+    var toks: [16]c.llama_token = @splat(tok);
+    // 16-token batch warms `mul_mm` and `flash_attn` prompt-prefill Metal PSOs.
+    const prefill_batch = c.llama_batch_get_one(&toks, @intCast(warmup_len));
+    _ = c.llama_decode(ctx, prefill_batch);
+    // Follow with a 1-token decode to also warm `mul_mv` single-token PSOs.
+    if (warmup_len + 1 < n_ctx) {
+        var single_tok: c.llama_token = tok;
+        const decode_batch = c.llama_batch_get_one(&single_tok, 1);
+        _ = c.llama_decode(ctx, decode_batch);
+    }
     const mem = c.llama_get_memory(ctx);
     c.llama_memory_clear(mem, true);
 }
@@ -185,10 +233,8 @@ pub fn deinit(self: *LlamaClient) void {
         defer self.mutex.unlock();
 
         self.cached_tokens.deinit(self.allocator);
-        self.state_prefix_tokens.deinit(self.allocator);
-        if (self.state_snapshot_buf) |buf| {
-            self.allocator.free(buf);
-            self.state_snapshot_buf = null;
+        for (&self.state_snapshots) |*slot| {
+            slot.deinit(self.allocator);
         }
         if (self.sampler) |s| c.llama_sampler_free(s);
         if (self.ctx) |ctx| c.llama_free(ctx);
@@ -382,12 +428,35 @@ fn generateStreamingWithDeadline(
     return self.generateStreamingWithDeadlineAndPrefix(prompt, 0, max_tokens, stream_sink, stream_userdata, deadline_ns, cancel_flag);
 }
 
-fn clearStateSnapshotLocked(self: *LlamaClient) void {
-    self.state_prefix_tokens.clearRetainingCapacity();
-    if (self.state_snapshot_buf) |buf| {
-        self.allocator.free(buf);
-        self.state_snapshot_buf = null;
+pub fn activeStateSnapshotCount(self: *const LlamaClient) usize {
+    var count: usize = 0;
+    for (&self.state_snapshots) |*slot| {
+        if (slot.buf != null) count += 1;
     }
+    return count;
+}
+
+fn findStateSnapshotSlot(
+    slots: *const [max_state_snapshot_slots]StateSnapshotSlot,
+    prefix_tokens: []const c.llama_token,
+) ?usize {
+    for (slots, 0..) |*slot, idx| {
+        if (slot.matches(prefix_tokens)) return idx;
+    }
+    return null;
+}
+
+fn selectEvictionSlot(slots: *const [max_state_snapshot_slots]StateSnapshotSlot) usize {
+    var victim: usize = 0;
+    var oldest_seq: u64 = std.math.maxInt(u64);
+    for (slots, 0..) |*slot, idx| {
+        if (slot.buf == null) return idx;
+        if (slot.last_used_seq < oldest_seq) {
+            oldest_seq = slot.last_used_seq;
+            victim = idx;
+        }
+    }
+    return victim;
 }
 
 fn decodeTokenRangeLocked(
@@ -427,31 +496,36 @@ fn saveStateSnapshotLocked(
     ctx: *c.llama_context,
     prefix_tokens: []const c.llama_token,
 ) void {
-    self.clearStateSnapshotLocked();
-    const flag_candidates = [_]c.llama_state_seq_flags{
-        c.LLAMA_STATE_SEQ_FLAGS_ON_DEVICE,
-        c.LLAMA_STATE_SEQ_FLAGS_NONE,
-    };
-    for (flag_candidates) |flags| {
-        const size = c.llama_state_seq_get_size_ext(ctx, 0, flags);
-        if (size == 0) continue;
-        const buf = self.allocator.alloc(u8, size) catch continue;
-        const written = c.llama_state_seq_get_data_ext(ctx, buf.ptr, buf.len, 0, flags);
-        if (written > 0 and written <= buf.len) {
-            const final_buf = if (written == buf.len)
-                buf
-            else
-                self.allocator.realloc(buf, written) catch buf;
-            self.state_prefix_tokens.appendSlice(self.allocator, prefix_tokens) catch {
-                self.allocator.free(final_buf);
-                return;
-            };
-            self.state_snapshot_buf = final_buf;
-            self.state_snapshot_flags = flags;
+    const slot_idx = findStateSnapshotSlot(&self.state_snapshots, prefix_tokens) orelse
+        selectEvictionSlot(&self.state_snapshots);
+    const slot = &self.state_snapshots[slot_idx];
+    slot.clear(self.allocator);
+
+    // Use self-contained host snapshots (`LLAMA_STATE_SEQ_FLAGS_NONE`) so all
+    // 4 LRU slots remain mutually independent without clobbering llama.cpp's
+    // single per-seq `mem_storage[0]` device buffer.
+    const flags: c.llama_state_seq_flags = c.LLAMA_STATE_SEQ_FLAGS_NONE;
+    const size = c.llama_state_seq_get_size_ext(ctx, 0, flags);
+    if (size == 0) return;
+    const buf = self.allocator.alloc(u8, size) catch return;
+    const written = c.llama_state_seq_get_data_ext(ctx, buf.ptr, buf.len, 0, flags);
+    if (written > 0 and written <= buf.len) {
+        const final_buf = if (written == buf.len)
+            buf
+        else
+            self.allocator.realloc(buf, written) catch buf;
+        slot.prefix_tokens.appendSlice(self.allocator, prefix_tokens) catch {
+            self.allocator.free(final_buf);
             return;
-        }
-        self.allocator.free(buf);
+        };
+        self.state_snapshot_clock +%= 1;
+        if (self.state_snapshot_clock == 0) self.state_snapshot_clock = 1;
+        slot.buf = final_buf;
+        slot.flags = flags;
+        slot.last_used_seq = self.state_snapshot_clock;
+        return;
     }
+    self.allocator.free(buf);
 }
 
 fn generateStreamingWithDeadlineAndPrefix(
@@ -530,16 +604,16 @@ fn generateStreamingWithDeadlineAndPrefix(
         }
 
         if (static_prefix_len >= 8) {
-            const cache_hit = self.state_snapshot_buf != null and
-                self.state_prefix_tokens.items.len == static_prefix_len and
-                std.mem.eql(c.llama_token, self.state_prefix_tokens.items, prompt_tokens[0..static_prefix_len]);
-
-            if (cache_hit) {
-                const snap = self.state_snapshot_buf.?;
+            if (findStateSnapshotSlot(&self.state_snapshots, prompt_tokens[0..static_prefix_len])) |slot_idx| {
+                const slot = &self.state_snapshots[slot_idx];
+                const snap = slot.buf.?;
                 c.llama_memory_clear(mem, false);
-                const restored = c.llama_state_seq_set_data_ext(ctx, snap.ptr, snap.len, 0, self.state_snapshot_flags);
+                const restored = c.llama_state_seq_set_data_ext(ctx, snap.ptr, snap.len, 0, slot.flags);
                 const pos_max = c.llama_memory_seq_pos_max(mem, 0);
                 if (restored > 0 and pos_max + 1 == @as(c.llama_pos, @intCast(static_prefix_len))) {
+                    self.state_snapshot_clock +%= 1;
+                    if (self.state_snapshot_clock == 0) self.state_snapshot_clock = 1;
+                    slot.last_used_seq = self.state_snapshot_clock;
                     self.cached_tokens.clearRetainingCapacity();
                     try self.cached_tokens.appendSlice(self.allocator, prompt_tokens[0..static_prefix_len]);
                     common_prefix = static_prefix_len;
@@ -547,7 +621,7 @@ fn generateStreamingWithDeadlineAndPrefix(
                     self.kv_prefix_tokens_saved += static_prefix_len;
                     self.state_snapshot_hits += 1;
                 } else {
-                    self.clearStateSnapshotLocked();
+                    slot.clear(self.allocator);
                     c.llama_memory_clear(mem, true);
                     self.cached_tokens.clearRetainingCapacity();
                 }
@@ -665,7 +739,36 @@ pub fn formatTranscript(self: *LlamaClient, transcript: []const u8) ![]u8 {
     );
 }
 
-test "Qwen3.5 hybrid on-device state snapshot accelerates repeated system-prompt calls" {
+test "state snapshot cache selects empty slots first and evicts LRU across 4 slots" {
+    const allocator = std.testing.allocator;
+    var slots: [max_state_snapshot_slots]StateSnapshotSlot = [_]StateSnapshotSlot{.{}} ** max_state_snapshot_slots;
+    defer for (&slots) |*slot| slot.deinit(allocator);
+
+    const p0 = [_]c.llama_token{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const p1 = [_]c.llama_token{ 1, 2, 3, 4, 5, 6, 7, 9 };
+    const p2 = [_]c.llama_token{ 1, 2, 3, 4, 5, 6, 7, 10 };
+    const p3 = [_]c.llama_token{ 1, 2, 3, 4, 5, 6, 7, 11 };
+
+    const all_prefixes = [_][]const c.llama_token{ &p0, &p1, &p2, &p3 };
+    for (all_prefixes, 0..) |pfx, i| {
+        const idx = selectEvictionSlot(&slots);
+        try std.testing.expectEqual(i, idx);
+        try slots[idx].prefix_tokens.appendSlice(allocator, pfx);
+        slots[idx].buf = try allocator.alloc(u8, 8);
+        slots[idx].last_used_seq = @intCast(i + 1);
+    }
+
+    // All 4 prefixes match cleanly.
+    for (all_prefixes, 0..) |pfx, i| {
+        try std.testing.expectEqual(@as(?usize, i), findStateSnapshotSlot(&slots, pfx));
+    }
+
+    // Touch slot 0 so slot 1 becomes the least recently used.
+    slots[0].last_used_seq = 10;
+    try std.testing.expectEqual(@as(usize, 1), selectEvictionSlot(&slots));
+}
+
+test "Qwen3.5 hybrid on-device state snapshot accelerates repeated and multi-prompt calls" {
     const home_z = compat.getenv("HOME") orelse return;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const model_path = try std.fmt.bufPrint(&path_buf, "{s}/.whispy/models/Qwen3.5-0.8B-Q4_K_M.gguf", .{home_z});
@@ -691,10 +794,23 @@ test "Qwen3.5 hybrid on-device state snapshot accelerates repeated system-prompt
     );
     defer std.testing.allocator.free(out1);
     try std.testing.expect(out1.len > 0);
-    try std.testing.expect(client.state_snapshot_buf != null);
+    try std.testing.expectEqual(@as(usize, 1), client.activeStateSnapshotCount());
 
+    // Switch to code prompt (slot 2), then back to conservative prompt (slot 1 hit!),
+    // then back to code prompt (slot 2 hit!).
     const usr2 = try Postprocess.wrapTranscriptUserPrompt(std.testing.allocator, "stop recording");
     defer std.testing.allocator.free(usr2);
+    const out_code1 = try client.generateChatWithin(
+        Postprocess.code_polish_system_prompt,
+        usr2,
+        Postprocess.boundedMaxTokens("stop recording"),
+        Postprocess.llm_deadline_ms,
+        null,
+    );
+    defer std.testing.allocator.free(out_code1);
+    try std.testing.expect(out_code1.len > 0);
+    try std.testing.expectEqual(@as(usize, 2), client.activeStateSnapshotCount());
+
     const out2 = try client.generateChatWithin(
         Postprocess.conservative_system_prompt,
         usr2,
@@ -705,6 +821,17 @@ test "Qwen3.5 hybrid on-device state snapshot accelerates repeated system-prompt
     defer std.testing.allocator.free(out2);
     try std.testing.expect(out2.len > 0);
     try std.testing.expectEqual(@as(usize, 1), client.state_snapshot_hits);
-    try std.testing.expectEqual(@as(usize, 1), client.kv_prefix_hits);
-    try std.testing.expect(client.kv_prefix_tokens_saved >= 50);
+
+    const out_code2 = try client.generateChatWithin(
+        Postprocess.code_polish_system_prompt,
+        usr1,
+        Postprocess.boundedMaxTokens("open settings"),
+        Postprocess.llm_deadline_ms,
+        null,
+    );
+    defer std.testing.allocator.free(out_code2);
+    try std.testing.expect(out_code2.len > 0);
+    try std.testing.expectEqual(@as(usize, 2), client.state_snapshot_hits);
+    try std.testing.expectEqual(@as(usize, 2), client.kv_prefix_hits);
+    try std.testing.expect(client.kv_prefix_tokens_saved >= 100);
 }

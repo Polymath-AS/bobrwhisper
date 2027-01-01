@@ -56,6 +56,11 @@ const caption_artifacts: []const []const u8 = &.{
     "music",
     "applause",
     "silence",
+    // Whisper frequently emits standalone "So." over cafe/ambient noise even at
+    // high token confidence (logP=-0.14, minP=0.87). Nobody dictates the
+    // isolated single word "so", while real sentences starting with "So ..."
+    // remain `.sensible`.
+    "so",
 };
 
 /// Phrases Whisper emits over silence that are also plausible things to dictate.
@@ -70,7 +75,6 @@ const ambiguous_phrases: []const []const u8 = &.{
     "hmm",
     "uh",
     "um",
-    "so",
 };
 
 /// Which ASR engine family produced the transcript.
@@ -513,6 +517,30 @@ test "mid-sentence asterisks, brackets, and parentheses are never falsely droppe
     for (legitimate) |text| {
         try std.testing.expectEqual(Verdict.sensible, classify(text));
         try std.testing.expect(!shouldDropForEngine(text, null, .whisper));
+        try std.testing.expect(!shouldDropForEngine(text, null, .transducer));
+    }
+}
+
+test "standalone 'so' pure-noise leak is dropped even at high confidence while real sentences survive" {
+    const cafe_leak_conf: Confidence = .{
+        .average_log_probability = -0.14,
+        .minimum_token_probability = 0.87,
+    };
+    try std.testing.expectEqual(Verdict.caption_artifact, classify("So."));
+    try std.testing.expect(shouldDrop("So.", cafe_leak_conf));
+    try std.testing.expect(shouldDrop("so", cafe_leak_conf));
+    try std.testing.expect(shouldDropForEngine("So.", cafe_leak_conf, .whisper));
+
+    // Real utterances containing "so" remain sensible.
+    const real = [_][]const u8{
+        "So let's get started.",
+        "So what do you think?",
+        "That is so helpful.",
+        "So far so good.",
+    };
+    for (real) |text| {
+        try std.testing.expectEqual(Verdict.sensible, classify(text));
+        try std.testing.expect(!shouldDrop(text, cafe_leak_conf));
         try std.testing.expect(!shouldDropForEngine(text, null, .transducer));
     }
 }

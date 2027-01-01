@@ -152,6 +152,166 @@ pub fn normalizeAdaptiveWithMaxGain(samples: []f32, target_peak: f32, max_gain: 
     return gain;
 }
 
+/// Lightweight, zero-allocation causal streaming AGC for incremental 16 kHz
+/// mono PCM chunks (e.g. quiet AirPods Bluetooth mic speech at RMS 0.010–0.030).
+///
+/// Designed to leave normal-volume speech bit-exact untouched (`gain = 1.0`)
+/// while smoothly lifting genuinely quiet whispered/Bluetooth audio without
+/// distorting Zipformer log-mel dynamics:
+///   - Unity pass-through (`target_gain = 1.0`) whenever active speech RMS is
+///     already `>= passthrough_rms` (`0.035`), so normal-volume speech passes
+///     through with zero modification.
+///   - Tracks an asymmetric causal noise-floor envelope across 20 ms sub-frames
+///     so pure stationary ambient noise is never amplified.
+///   - Uses a slow syllabic speech-level envelope with gentle `attack_alpha`
+///     (`0.04`) and `release_alpha` (`0.015`) plus `max_gain = 4.0` and
+///     `target_rms = 0.06` to avoid per-syllable pumping.
+///   - Applies a smooth tanh soft-knee limiter above `soft_knee` (`0.85`) into
+///     `[-peak_ceiling, +peak_ceiling]` whenever boosting causes a transient
+///     peak to exceed the knee, avoiding hard-clipping harmonic distortion.
+pub const StreamingAgc = struct {
+    target_rms: f32 = 0.06,
+    passthrough_rms: f32 = 0.035,
+    max_gain: f32 = 4.0,
+    soft_knee: f32 = 0.85,
+    peak_ceiling: f32 = 0.95,
+    min_speech_rms: f32 = 0.008,
+    speech_snr_ratio: f32 = 1.8,
+    attack_alpha: f32 = 0.04,
+    duck_alpha: f32 = 0.08,
+    release_alpha: f32 = 0.015,
+
+    current_gain: f32 = 1.0,
+    noise_floor_rms: f32 = 0.0,
+    speech_rms: f32 = 0.0,
+    initialized: bool = false,
+    speech_initialized: bool = false,
+
+    pub fn reset(self: *StreamingAgc) void {
+        self.current_gain = 1.0;
+        self.noise_floor_rms = 0.0;
+        self.speech_rms = 0.0;
+        self.initialized = false;
+        self.speech_initialized = false;
+    }
+
+    pub fn processInPlace(self: *StreamingAgc, samples: []f32) void {
+        if (samples.len == 0) return;
+
+        const sub_frame_len: usize = 320; // 20 ms at 16 kHz
+        var offset: usize = 0;
+        while (offset < samples.len) {
+            const end = @min(offset + sub_frame_len, samples.len);
+            self.processSubFrame(samples[offset..end]);
+            offset = end;
+        }
+    }
+
+    fn softLimitSample(x: f32, knee: f32, ceiling: f32) f32 {
+        const ax = @abs(x);
+        if (ax <= knee) return x;
+        const headroom = ceiling - knee;
+        const limited = knee + headroom * std.math.tanh((ax - knee) / headroom);
+        return std.math.clamp(if (x < 0.0) -limited else limited, -ceiling, ceiling);
+    }
+
+    fn processSubFrame(self: *StreamingAgc, frame: []f32) void {
+        if (frame.len == 0) return;
+
+        var frame_peak = simd.maxAbs(frame);
+        var sum_sq = simd.sumOfSquares(frame);
+        if (!std.math.isFinite(frame_peak) or !std.math.isFinite(sum_sq)) {
+            frame_peak = 0.0;
+            sum_sq = 0.0;
+            for (frame) |*s| {
+                if (!std.math.isFinite(s.*)) {
+                    s.* = 0.0;
+                } else {
+                    const a = @abs(s.*);
+                    if (a > frame_peak) frame_peak = a;
+                    sum_sq += s.* * s.*;
+                }
+            }
+        }
+        const frame_rms: f32 = @sqrt(sum_sq / @as(f32, @floatFromInt(frame.len)));
+
+        // Causal noise-floor tracker: fast downward tracking on quiet pauses,
+        // very slow upward drift on steady ambient floors, frozen during speech.
+        if (!self.initialized) {
+            self.noise_floor_rms = frame_rms;
+            self.initialized = true;
+        } else if (frame_rms < self.noise_floor_rms) {
+            self.noise_floor_rms += 0.25 * (frame_rms - self.noise_floor_rms);
+        } else if (frame_rms < self.noise_floor_rms * 2.5) {
+            self.noise_floor_rms += 0.015 * (frame_rms - self.noise_floor_rms);
+        }
+
+        const is_speech = frame_rms >= self.min_speech_rms and
+            frame_rms >= self.noise_floor_rms * self.speech_snr_ratio;
+
+        if (is_speech) {
+            if (!self.speech_initialized) {
+                self.speech_rms = frame_rms;
+                self.speech_initialized = true;
+            } else {
+                // Slow syllabic speech-level tracker so quiet consonants inside
+                // normal-volume speech do not trigger gain pumping.
+                const speech_alpha: f32 = if (frame_rms > self.speech_rms) 0.15 else 0.05;
+                self.speech_rms += speech_alpha * (frame_rms - self.speech_rms);
+            }
+        }
+
+        // Unity pass-through whenever active speech is already >= passthrough_rms (0.035),
+        // or during silence/noise. Only genuinely quiet speech gets lifted toward target_rms.
+        const active_rms = @max(frame_rms, self.speech_rms);
+        const target_gain: f32 = if (is_speech and active_rms < self.passthrough_rms)
+            std.math.clamp(self.target_rms / @max(self.speech_rms, self.min_speech_rms), 1.0, self.max_gain)
+        else
+            1.0;
+
+        const prev_gain = self.current_gain;
+        if (target_gain > self.current_gain) {
+            self.current_gain += self.attack_alpha * (target_gain - self.current_gain);
+        } else {
+            const alpha = if (is_speech) self.duck_alpha else self.release_alpha;
+            self.current_gain += alpha * (target_gain - self.current_gain);
+        }
+        self.current_gain = std.math.clamp(self.current_gain, 1.0, self.max_gain);
+
+        const start_gain = prev_gain;
+        const eff_gain = self.current_gain;
+
+        // Bit-exact unity pass-through when AGC is not boosting.
+        if (@abs(start_gain - 1.0) < 1e-4 and @abs(eff_gain - 1.0) < 1e-4) {
+            return;
+        }
+
+        const needs_soft_limit = frame_peak * @max(start_gain, eff_gain) > self.soft_knee;
+        if (@abs(eff_gain - start_gain) < 1e-4) {
+            if (needs_soft_limit) {
+                simd.scaleSoftLimit(frame, eff_gain, self.soft_knee, self.peak_ceiling);
+            } else {
+                simd.scale(frame, eff_gain);
+            }
+        } else {
+            const inv_n: f32 = 1.0 / @as(f32, @floatFromInt(frame.len));
+            const delta = (eff_gain - start_gain) * inv_n;
+            var g = start_gain;
+            if (needs_soft_limit) {
+                for (frame) |*s| {
+                    s.* = softLimitSample(s.* * g, self.soft_knee, self.peak_ceiling);
+                    g += delta;
+                }
+            } else {
+                for (frame) |*s| {
+                    s.* *= g;
+                    g += delta;
+                }
+            }
+        }
+    }
+};
+
 test "measure reports peak and rms" {
     const samples = [_]f32{ 0.5, -0.5, 0.5, -0.5 };
     const level = measure(&samples);
@@ -274,4 +434,73 @@ test "normalizeAdaptive sanitizes NaN on impulse path and handles Inf safely" {
     // Buffer containing ±Inf returns unity gain without crashing.
     var with_inf = [_]f32{ 0.1, inf, -inf, -0.1 };
     try std.testing.expectEqual(@as(f32, 1.0), normalizeAdaptive(&with_inf, 0.95));
+}
+
+test "StreamingAgc leaves normal speech and pure noise bit-exact untouched while gently lifting quiet speech" {
+    // 1. Pure stationary ambient noise (rms = 0.025) must stay at unity gain (1.0x).
+    var pure_noise_agc: StreamingAgc = .{};
+    var noise_chunk: [2560]f32 = undefined;
+    for (0..8) |_| {
+        for (&noise_chunk, 0..) |*s, i| {
+            s.* = if (i % 2 == 0) 0.025 else -0.025;
+        }
+        pure_noise_agc.processInPlace(&noise_chunk);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), pure_noise_agc.current_gain, 1e-4);
+        try std.testing.expect(simd.maxAbs(&noise_chunk) <= 0.026);
+    }
+
+    // 2. Normal-volume speech (RMS >= 0.035, e.g. ~0.07 RMS) must pass through
+    //    bit-exact at unity gain (1.0x) so Zipformer log-mel dynamics are untouched.
+    var normal_agc: StreamingAgc = .{};
+    var floor_chunk: [2560]f32 = undefined;
+    for (&floor_chunk, 0..) |*s, i| {
+        s.* = if (i % 2 == 0) 0.003 else -0.003;
+    }
+    normal_agc.processInPlace(&floor_chunk);
+
+    var normal_ref: [2560]f32 = undefined;
+    var normal_chunk: [2560]f32 = undefined;
+    for (&normal_ref, 0..) |*s, i| {
+        const phase = 2.0 * std.math.pi * 300.0 * @as(f32, @floatFromInt(i)) / 16000.0;
+        s.* = 0.10 * @sin(phase); // RMS ~0.071 (>= 0.035 passthrough_rms)
+    }
+    @memcpy(&normal_chunk, &normal_ref);
+    normal_agc.processInPlace(&normal_chunk);
+    try std.testing.expectEqual(@as(f32, 1.0), normal_agc.current_gain);
+    try std.testing.expectEqualSlices(f32, &normal_ref, &normal_chunk);
+
+    // 3. Ambient room floor (0.003) followed by genuinely quiet AirPods/whispered
+    //    speech (~0.018 RMS) must lift slowly toward target_rms (0.06) without
+    //    exceeding max_gain (4.0).
+    var agc: StreamingAgc = .{};
+    for (&floor_chunk, 0..) |*s, i| {
+        s.* = if (i % 2 == 0) 0.003 else -0.003;
+    }
+    agc.processInPlace(&floor_chunk);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), agc.current_gain, 1e-4);
+
+    var speech_chunk: [2560]f32 = undefined;
+    for (0..8) |_| {
+        for (&speech_chunk, 0..) |*s, i| {
+            const phase = 2.0 * std.math.pi * 300.0 * @as(f32, @floatFromInt(i)) / 16000.0;
+            s.* = 0.025 * @sin(phase); // RMS ~0.0177 (quiet whispered / AirPods)
+        }
+        agc.processInPlace(&speech_chunk);
+    }
+    try std.testing.expect(agc.current_gain > 2.5 and agc.current_gain <= agc.max_gain);
+    const boosted_rms = measure(&speech_chunk).rms;
+    try std.testing.expect(boosted_rms > 0.045 and boosted_rms <= 0.08);
+
+    // 4. Sudden loud plosive burst right after quiet boosted speech must be
+    //    smoothly tanh soft-limited into [-peak_ceiling, peak_ceiling].
+    var loud_chunk: [2560]f32 = undefined;
+    for (&loud_chunk, 0..) |*s, i| {
+        const phase = 2.0 * std.math.pi * 300.0 * @as(f32, @floatFromInt(i)) / 16000.0;
+        s.* = 0.75 * @sin(phase);
+    }
+    agc.processInPlace(&loud_chunk);
+    for (loud_chunk) |s| {
+        try std.testing.expect(std.math.isFinite(s));
+        try std.testing.expect(@abs(s) <= agc.peak_ceiling + 1e-4);
+    }
 }

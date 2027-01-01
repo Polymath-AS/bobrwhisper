@@ -66,7 +66,9 @@ drain_stop: std.atomic.Value(bool) = .init(false),
 // also guarantees single-consumer access to `capture.Stream.read()`.
 buffer: std.ArrayListUnmanaged(f32),
 mutex: SpinMutex = .{},
-audio_level: f32 = 0,
+/// Lock-free atomic f32 bitcast updated by the drain loop and lifecycle
+/// transitions so UI level polling (`getAudioLevel()`) never contends on `mutex`.
+audio_level_bits: std.atomic.Value(u32) = .init(0),
 capture_peak: f32 = 0,
 noise_floor_sum_squares: f32 = 0,
 noise_floor_sample_count: usize = 0,
@@ -161,7 +163,7 @@ fn prepareForStart(self: *AudioCapture) !void {
     self.shrinkOversizedBufferLocked();
     self.buffer.clearRetainingCapacity();
     self.consecutive_zero_samples = 0;
-    self.audio_level = 0;
+    self.audio_level_bits.store(0, .release);
     self.capture_peak = 0;
     self.noise_floor_sum_squares = 0;
     self.noise_floor_sample_count = 0;
@@ -173,6 +175,7 @@ fn activateStream(self: *AudioCapture, stream: *capture.Stream) !void {
     try stream.start();
     errdefer stream.stop();
 
+    self.audio_level_bits.store(@bitCast(stream.currentLevel()), .release);
     self.device_selection_fell_back = stream.didFallbackToDefaultDevice();
     self.drain_stop.store(false, .release);
 
@@ -224,7 +227,7 @@ pub fn stop(self: *AudioCapture) void {
         stream.close();
         self.stream = null;
     }
-    self.audio_level = 0;
+    self.audio_level_bits.store(0, .release);
 
     // Trim exponential growth slack after long recordings while preserving all
     // captured samples for `getSamples()` / `getSamplesMut()`.
@@ -276,12 +279,7 @@ pub fn copySamplesFrom(self: *AudioCapture, allocator: std.mem.Allocator, offset
 }
 
 pub fn getAudioLevel(self: *AudioCapture) f32 {
-    self.mutex.lock();
-    defer self.mutex.unlock();
-    if (self.stream) |stream| {
-        self.audio_level = stream.currentLevel();
-    }
-    return self.audio_level;
+    return @bitCast(self.audio_level_bits.load(.acquire));
 }
 
 pub fn getSampleCount(self: *AudioCapture) usize {
@@ -308,9 +306,6 @@ pub fn readLatestSamples(self: *AudioCapture, destination: []f32) LiveSnapshot {
     defer self.mutex.unlock();
 
     self.drainStreamLocked();
-    if (self.stream) |stream| {
-        self.audio_level = stream.currentLevel();
-    }
 
     const copied = @min(destination.len, self.buffer.items.len);
     if (copied > 0) {
@@ -320,7 +315,7 @@ pub fn readLatestSamples(self: *AudioCapture, destination: []f32) LiveSnapshot {
         );
     }
     return .{
-        .rms = self.audio_level,
+        .rms = self.getAudioLevel(),
         .peak = self.capture_peak,
         .noise_floor = if (self.noise_floor_sample_count == 0)
             0
@@ -380,6 +375,7 @@ fn drainStreamLocked(self: *AudioCapture) void {
         };
         self.updateLiveMetrics(chunk);
     }
+    self.audio_level_bits.store(@bitCast(stream.currentLevel()), .release);
 }
 
 fn updateLiveMetrics(self: *AudioCapture, samples: []const f32) void {
@@ -404,6 +400,9 @@ pub const peakNormalizeWithMaxGain = level.peakNormalizeWithMaxGain;
 pub const normalizeAdaptive = level.normalizeAdaptive;
 pub const normalizeAdaptiveWithMaxGain = level.normalizeAdaptiveWithMaxGain;
 pub const default_max_gain = level.default_max_gain;
+pub const StreamingAgc = level.StreamingAgc;
+pub const Biquad = audio.Biquad;
+pub const hpf_80hz_16k = audio.hpf_80hz_16k;
 pub const highPass80Hz = audio.highPass80Hz;
 pub const removeDcAndRumble = audio.removeDcAndRumble;
 pub const denoiseInPlace = audio.denoiseInPlace;
