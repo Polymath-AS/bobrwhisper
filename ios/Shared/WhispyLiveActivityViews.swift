@@ -334,6 +334,7 @@ public struct DynamicIslandCompactTrailingView: View {
     public static let compactMaxCharacters: Int = 22
     public static let compactMinWidth: CGFloat = 48
     public static let compactMaxWidth: CGFloat = 92
+    public static let compactFixedWidth: CGFloat = compactMaxWidth
 
     public let startedAt: Date
     public let committed: String
@@ -370,12 +371,7 @@ public struct DynamicIslandCompactTrailingView: View {
         let window = compactWindow
         if !window.isEmpty {
             Color.clear
-                .frame(
-                    minWidth: Self.compactMinWidth,
-                    idealWidth: Self.compactMaxWidth,
-                    maxWidth: Self.compactMaxWidth
-                )
-                .frame(height: 18)
+                .frame(width: Self.compactFixedWidth, height: 18)
                 .overlay(alignment: .trailing) {
                     HStack(spacing: 1.5) {
                         (Text(window.committed).foregroundColor(WhispyTheme.liveBone)
@@ -383,7 +379,7 @@ public struct DynamicIslandCompactTrailingView: View {
                             .font(.system(size: 12.5, weight: .medium, design: .serif))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
-                            .contentTransition(.interpolate)
+                            .contentTransition(.identity)
 
                         if isRecording || isFinalizing {
                             Rectangle()
@@ -499,13 +495,13 @@ public struct LiveWordTickerView: View {
                             .font(.system(size: fontSize, weight: .regular, design: .serif))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
-                            .contentTransition(.interpolate)
+                            .contentTransition(.identity)
                     } else {
                         Text(isFinalizing ? "Finishing up…" : (isRecording ? "Listening…" : "Done"))
                             .font(.system(size: fontSize, weight: .regular, design: .serif))
                             .foregroundStyle(WhispyTheme.liveMuted)
                             .lineLimit(1)
-                            .contentTransition(.interpolate)
+                            .contentTransition(.identity)
                     }
 
                     if isRecording || isFinalizing {

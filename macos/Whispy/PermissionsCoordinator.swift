@@ -22,9 +22,17 @@ enum PermissionState: Equatable {
 /// permissions.
 ///
 /// Tightens polling to `0.35 s` while `isOnboardingActive == true` so granted
-/// toggles auto-advance without requiring a manual "Refresh" click, and relaxes
-/// to `2.0 s` when idle.
+/// toggles auto-advance without requiring a manual "Refresh" click, relaxes
+/// to `2.0 s` while any permission is still missing, and stops the timer
+/// completely once all three permissions are granted (0.0 TCC IPCs/sec at idle;
+/// re-checked on app activation, onboarding, and Settings open).
 final class PermissionsCoordinator: ObservableObject {
+    struct PermissionsSnapshot: Equatable {
+        let microphone: PermissionState
+        let accessibility: PermissionState
+        let inputMonitoring: PermissionState
+    }
+
     static let activeOnboardingPollInterval: TimeInterval = 0.35
     static let idlePollInterval: TimeInterval = 2.0
 
@@ -41,6 +49,16 @@ final class PermissionsCoordinator: ObservableObject {
     var micGranted: Bool { microphone == .granted }
     var accessibilityGranted: Bool { accessibility == .granted }
     var inputMonitoringGranted: Bool { inputMonitoring == .granted }
+
+    /// True once Microphone, Accessibility, and Input Monitoring are all granted.
+    /// When true, the repeating TCC poll timer is invalidated for zero idle wakeups.
+    var allPermissionsGranted: Bool {
+        micGranted && accessibilityGranted && inputMonitoringGranted
+    }
+
+    var isPolling: Bool {
+        pollTimer != nil
+    }
 
     /// Surface an inline Input Monitoring recovery hint only when Accessibility
     /// is granted yet macOS still reports `CGPreflightListenEventAccess() == false`.
@@ -81,12 +99,17 @@ final class PermissionsCoordinator: ObservableObject {
     }
 
     private let observeSystem: Bool
+    private let permissionsProvider: () -> PermissionsSnapshot
     private var pollTimer: Timer?
     private var activationObserver: NSObjectProtocol?
     private var workspaceObserver: NSObjectProtocol?
 
-    init(observeSystem: Bool = true) {
+    init(
+        observeSystem: Bool = true,
+        permissionsProvider: @escaping () -> PermissionsSnapshot = PermissionsCoordinator.systemPermissionsSnapshot
+    ) {
         self.observeSystem = observeSystem
+        self.permissionsProvider = permissionsProvider
         refresh()
         if observeSystem {
             startObserving()
@@ -97,8 +120,7 @@ final class PermissionsCoordinator: ObservableObject {
         stopObserving()
     }
 
-    /// Re-read permissions from the OS. Cheap; safe to call from a timer.
-    func refresh() {
+    static func systemPermissionsSnapshot() -> PermissionsSnapshot {
         let newMic: PermissionState
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized: newMic = .granted
@@ -109,10 +131,22 @@ final class PermissionsCoordinator: ObservableObject {
 
         let newAX: PermissionState = AXIsProcessTrusted() ? .granted : .denied
         let newInputMonitoring: PermissionState = CGPreflightListenEventAccess() ? .granted : .denied
+        return PermissionsSnapshot(
+            microphone: newMic,
+            accessibility: newAX,
+            inputMonitoring: newInputMonitoring
+        )
+    }
 
-        if newMic != microphone { microphone = newMic }
-        if newAX != accessibility { accessibility = newAX }
-        if newInputMonitoring != inputMonitoring { inputMonitoring = newInputMonitoring }
+    /// Re-read permissions from the OS. Stops the poll timer once all 3
+    /// permissions are granted and resumes it if any permission is revoked.
+    func refresh() {
+        let snapshot = permissionsProvider()
+
+        if snapshot.microphone != microphone { microphone = snapshot.microphone }
+        if snapshot.accessibility != accessibility { accessibility = snapshot.accessibility }
+        if snapshot.inputMonitoring != inputMonitoring { inputMonitoring = snapshot.inputMonitoring }
+        reschedulePollTimer()
     }
 
     #if DEBUG
@@ -125,6 +159,7 @@ final class PermissionsCoordinator: ObservableObject {
         self.microphone = microphone
         self.accessibility = accessibility
         self.inputMonitoring = inputMonitoring
+        reschedulePollTimer()
     }
     #endif
 
@@ -182,7 +217,8 @@ final class PermissionsCoordinator: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.refresh()
+            guard let self, !self.allPermissionsGranted || self.isOnboardingActive else { return }
+            self.refresh()
         }
 
         reschedulePollTimer()
@@ -190,8 +226,16 @@ final class PermissionsCoordinator: ObservableObject {
 
     private func reschedulePollTimer() {
         guard observeSystem else { return }
-        pollTimer?.invalidate()
+        if allPermissionsGranted {
+            pollTimer?.invalidate()
+            pollTimer = nil
+            return
+        }
         let interval = currentPollInterval
+        if let existing = pollTimer, existing.isValid, abs(existing.timeInterval - interval) < 0.001 {
+            return
+        }
+        pollTimer?.invalidate()
         let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             self?.refresh()
         }

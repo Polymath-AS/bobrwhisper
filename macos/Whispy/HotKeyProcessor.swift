@@ -602,22 +602,32 @@ final class HotKeyProcessor {
 /// `ESC` during recording, and `⌥⇧V`) with automatic fallback to `NSEvent`
 /// monitors when the tap cannot yet be created.
 final class GlobalHotKeyController {
+    static let hotkeyComboDefaultsKey = "hotkeyCombo"
+
     let processor: HotKeyProcessor
     var isRecordingProvider: () -> Bool = { false }
     var onAction: (HotKeyAction) -> Void = { _ in }
 
+    private let userDefaults: UserDefaults
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private var inputSourceObserver: NSObjectProtocol?
+    private var defaultsObserver: NSObjectProtocol?
+    private(set) var defaultsRefreshCount: Int = 0
 
     var isUsingEventTap: Bool { eventTap != nil }
 
-    init(binding: HotKeyBinding = .optionSpace) {
+    init(
+        binding: HotKeyBinding = .optionSpace,
+        userDefaults: UserDefaults = .standard
+    ) {
+        self.userDefaults = userDefaults
         var config = HotKeyProcessor.Configuration()
         config.pasteLastKeyCode = KeyboardLayout.vKeyCode()
         self.processor = HotKeyProcessor(binding: binding, configuration: config)
+        observeDefaultsChanges()
     }
 
     deinit {
@@ -626,6 +636,7 @@ final class GlobalHotKeyController {
 
     func start() {
         refreshBindingFromDefaults()
+        observeDefaultsChanges()
         refreshKeyboardLayout()
         observeKeyboardLayoutChanges()
 
@@ -644,6 +655,10 @@ final class GlobalHotKeyController {
     }
 
     func stop() {
+        if let observer = defaultsObserver {
+            NotificationCenter.default.removeObserver(observer)
+            defaultsObserver = nil
+        }
         if let observer = inputSourceObserver {
             DistributedNotificationCenter.default().removeObserver(observer)
             inputSourceObserver = nil
@@ -653,13 +668,35 @@ final class GlobalHotKeyController {
         processor.reset()
     }
 
+    func setBinding(_ binding: HotKeyBinding) {
+        processor.binding = binding
+    }
+
     func refreshBindingFromDefaults() {
-        let raw = UserDefaults.standard.string(forKey: "hotkeyCombo")
+        defaultsRefreshCount += 1
+        let raw = userDefaults.string(forKey: Self.hotkeyComboDefaultsKey)
         processor.binding = HotKeyBinding.fromStoredValue(raw)
     }
 
     func refreshKeyboardLayout() {
         processor.configuration.pasteLastKeyCode = KeyboardLayout.vKeyCode()
+    }
+
+    private func observeDefaultsChanges() {
+        guard defaultsObserver == nil else { return }
+        defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: userDefaults,
+            queue: nil
+        ) { [weak self] _ in
+            if Thread.isMainThread {
+                self?.refreshBindingFromDefaults()
+            } else {
+                DispatchQueue.main.async {
+                    self?.refreshBindingFromDefaults()
+                }
+            }
+        }
     }
 
     private func observeKeyboardLayoutChanges() {
@@ -732,8 +769,6 @@ final class GlobalHotKeyController {
             return Unmanaged.passUnretained(event)
         }
 
-        refreshBindingFromDefaults()
-
         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
         let modifiers = HotKeyModifiers.from(cgFlags: event.flags, keyCode: keyCode)
         let input: HotKeyInputEvent
@@ -795,8 +830,8 @@ final class GlobalHotKeyController {
         }
     }
 
-    private func handleNSEvent(_ event: NSEvent) -> Bool {
-        refreshBindingFromDefaults()
+    @discardableResult
+    func handleNSEvent(_ event: NSEvent) -> Bool {
         let keyCode: UInt16 = (event.type == .keyDown || event.type == .keyUp || event.type == .flagsChanged)
             ? event.keyCode
             : 0

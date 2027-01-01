@@ -343,6 +343,65 @@ final class PasteAndProfileTests: XCTestCase {
         XCTAssertEqual(coordinator.currentPollInterval, 2.0, accuracy: 0.001)
     }
 
+    func testPermissionsCoordinatorStopsPollTimerWhenAllPermissionsGrantedAndResumesOnRevocation() {
+        var snapshot = PermissionsCoordinator.PermissionsSnapshot(
+            microphone: .granted,
+            accessibility: .denied,
+            inputMonitoring: .granted
+        )
+        let coordinator = PermissionsCoordinator(
+            observeSystem: true,
+            permissionsProvider: { snapshot }
+        )
+
+        // Missing Accessibility -> timer must be active.
+        XCTAssertFalse(coordinator.allPermissionsGranted)
+        XCTAssertTrue(coordinator.isPolling)
+        XCTAssertEqual(coordinator.currentPollInterval, 2.0, accuracy: 0.001)
+
+        // Onboarding tightens interval while still missing a permission.
+        coordinator.beginOnboarding()
+        XCTAssertTrue(coordinator.isPolling)
+        XCTAssertEqual(coordinator.currentPollInterval, 0.35, accuracy: 0.001)
+
+        // Once all 3 permissions are granted -> poll timer stops completely (0.0 TCC IPCs/sec).
+        snapshot = PermissionsCoordinator.PermissionsSnapshot(
+            microphone: .granted,
+            accessibility: .granted,
+            inputMonitoring: .granted
+        )
+        coordinator.refresh()
+        XCTAssertTrue(coordinator.allPermissionsGranted)
+        XCTAssertFalse(coordinator.isPolling)
+
+        coordinator.finishOnboarding()
+        XCTAssertFalse(coordinator.isPolling)
+
+        // If a permission is later revoked and detected on activation/Settings refresh, polling resumes.
+        snapshot = PermissionsCoordinator.PermissionsSnapshot(
+            microphone: .granted,
+            accessibility: .granted,
+            inputMonitoring: .denied
+        )
+        coordinator.refresh()
+        XCTAssertFalse(coordinator.allPermissionsGranted)
+        XCTAssertTrue(coordinator.isPolling)
+
+        // Launching with all 3 permissions already granted never starts a poll timer.
+        let alreadyGranted = PermissionsCoordinator(
+            observeSystem: true,
+            permissionsProvider: {
+                PermissionsCoordinator.PermissionsSnapshot(
+                    microphone: .granted,
+                    accessibility: .granted,
+                    inputMonitoring: .granted
+                )
+            }
+        )
+        XCTAssertTrue(alreadyGranted.allPermissionsGranted)
+        XCTAssertFalse(alreadyGranted.isPolling)
+    }
+
     func testOnboardingStepProgressionAndFlowHelpers() {
         XCTAssertEqual(OnboardingStep.permissions.indexLabel, "01 / 03")
         XCTAssertEqual(OnboardingStep.sandbox.indexLabel, "02 / 03")

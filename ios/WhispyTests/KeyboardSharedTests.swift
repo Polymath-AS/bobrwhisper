@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import Whispy
 
@@ -319,5 +320,73 @@ final class KeyboardSharedTests: XCTestCase {
         }
         let finalSnapshot = store.read()
         XCTAssertGreaterThanOrEqual(finalSnapshot.updatedAtUnixMs, 0)
+    }
+
+    func testHeartbeatTimerInactiveDuringIdleAndStopsOnBackground() {
+        var now: TimeInterval = 100.0
+        let appState = AppState()
+        appState.nowProvider = { now }
+
+        // Idle in foreground -> heartbeat timer must stay inactive (0 background JSON/Darwin churn).
+        XCTAssertFalse(appState.isHeartbeatActive)
+        XCTAssertFalse(appState.shouldRunHeartbeat(at: now))
+        appState.handleSceneActive()
+        XCTAssertFalse(appState.isHeartbeatActive)
+
+        // Active recording -> heartbeat timer runs, including across background transition.
+        appState.setHeartbeatTestState(isRecording: true, isWarmForKeyboard: true, lastKeyboardPingAt: nil, now: now)
+        XCTAssertTrue(appState.shouldRunHeartbeat(at: now))
+        XCTAssertTrue(appState.isHeartbeatActive)
+        appState.handleSceneBackgrounded()
+        XCTAssertTrue(appState.isHeartbeatActive)
+
+        // Warm keyboard window (within 60s of keyboard ping) -> heartbeat runs in foreground,
+        // but stops immediately when scene backgrounds while not recording.
+        appState.setHeartbeatTestState(isRecording: false, isWarmForKeyboard: true, lastKeyboardPingAt: 100.0, now: 130.0)
+        now = 130.0
+        XCTAssertTrue(appState.isWithinWarmKeyboardWindow(at: now))
+        XCTAssertTrue(appState.shouldRunHeartbeat(at: now))
+        XCTAssertTrue(appState.isHeartbeatActive)
+
+        appState.handleSceneBackgrounded()
+        XCTAssertFalse(appState.isHeartbeatActive, "Heartbeat timer must stop on background when not recording")
+
+        // Fresh keyboard ping while warm re-enables heartbeat for 60s window.
+        now = 135.0
+        appState.handleKeyboardPing(at: now)
+        XCTAssertTrue(appState.isHeartbeatActive)
+
+        // After 60s window expires without recording -> heartbeat stops automatically.
+        now = 135.0 + AppState.warmKeyboardHeartbeatWindowSeconds + 0.5
+        appState.syncHeartbeatState(at: now)
+        XCTAssertFalse(appState.isWithinWarmKeyboardWindow(at: now))
+        XCTAssertFalse(appState.shouldRunHeartbeat(at: now))
+        XCTAssertFalse(appState.isHeartbeatActive)
+
+        // Warm flag without any keyboard ping does not run idle heartbeat.
+        appState.setHeartbeatTestState(isRecording: false, isWarmForKeyboard: true, lastKeyboardPingAt: nil, now: now)
+        XCTAssertFalse(appState.isHeartbeatActive)
+    }
+
+    func testBluetoothInputPortTypeHelperAndAudioSessionMode() {
+        XCTAssertTrue(AppState.isBluetoothInputPortType(.bluetoothHFP))
+        XCTAssertTrue(AppState.isBluetoothInputPortType(.bluetoothLE))
+        XCTAssertTrue(AppState.isBluetoothInputPortType(.bluetoothA2DP))
+
+        XCTAssertFalse(AppState.isBluetoothInputPortType(.builtInMic))
+        XCTAssertFalse(AppState.isBluetoothInputPortType(.headsetMic))
+        XCTAssertFalse(AppState.isBluetoothInputPortType(.usbAudio))
+
+        XCTAssertFalse(AppState.hasBluetoothInput(portTypes: []))
+        XCTAssertFalse(AppState.hasBluetoothInput(portTypes: [.builtInMic]))
+        XCTAssertTrue(AppState.hasBluetoothInput(portTypes: [.builtInMic, .bluetoothHFP]))
+        XCTAssertTrue(AppState.hasBluetoothInput(portTypes: [.bluetoothLE]))
+
+        XCTAssertFalse(AppState.effectiveWhisperMode(userWhisperMode: false, isBluetoothInputActive: false))
+        XCTAssertTrue(AppState.effectiveWhisperMode(userWhisperMode: true, isBluetoothInputActive: false))
+        XCTAssertTrue(AppState.effectiveWhisperMode(userWhisperMode: false, isBluetoothInputActive: true))
+        XCTAssertTrue(AppState.effectiveWhisperMode(userWhisperMode: true, isBluetoothInputActive: true))
+
+        XCTAssertEqual(AppState.audioSessionMode, .default)
     }
 }

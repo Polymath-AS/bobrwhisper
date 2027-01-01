@@ -78,12 +78,16 @@ final class AppState: ObservableObject {
     var pendingModelLoadGate = PendingModelLoadRecordingGate()
     var modelLoadSerializer = ModelLoadSerializer()
 
+    static let warmKeyboardHeartbeatWindowSeconds: TimeInterval = 60.0
+    static let audioSessionMode: AVAudioSession.Mode = .default
+
     private var audioLevelTimer: Timer?
     private var lastSharedAudioLevelPush: TimeInterval = 0
     private let liveActivityController = LiveActivityController()
     private var liveActivityTranscriptCoalesceWorkItem: DispatchWorkItem?
     private var warningClearWorkItem: DispatchWorkItem?
     private var heartbeatTimer: Timer?
+    private var lastKeyboardPingAt: TimeInterval?
     private var isDuckingOthers: Bool = false
     private(set) var isAudioSessionActive: Bool = false
     private(set) var audioSessionDeactivationCount: Int = 0
@@ -93,12 +97,17 @@ final class AppState: ObservableObject {
     private var audioSessionObservers: [NSObjectProtocol] = []
 
     /// Optional test seams for deterministic unit tests of Live Activity failure
-    /// fallback, smart formatting completion, model load serialization, and
-    /// AVAudioSession deactivation without touching system hardware.
+    /// fallback, smart formatting completion, model load serialization, heartbeat
+    /// gating, and AVAudioSession deactivation without touching system hardware.
     var liveActivityStartOverride: (() -> Bool)?
     var audioSessionDeactivateHook: (() -> Void)?
     var smartFormatCompletionHook: ((String) -> Void)?
     var modelLoadExecutorOverride: ((String) -> Bool)?
+    var nowProvider: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+
+    var isHeartbeatActive: Bool {
+        heartbeatTimer != nil
+    }
 
     var statusText: String {
         switch status {
@@ -324,7 +333,7 @@ final class AppState: ObservableObject {
         loadTranscriptLogFromStore()
         persistSettings()
         loadDefaultModel()
-        startHeartbeat()
+        syncHeartbeatState()
         publishSharedState(notifyTranscript: false)
     }
 
@@ -348,6 +357,7 @@ final class AppState: ObservableObject {
         modelLoadSerializer.reset()
         pendingModelLoadGate.clear()
         isWarmForKeyboard = false
+        lastKeyboardPingAt = nil
         publishSharedState(notifyTranscript: false)
     }
 
@@ -388,15 +398,19 @@ final class AppState: ObservableObject {
     }
 
     func handleSceneBackgrounded() {
-        if isRecording || isWarmForKeyboard {
-            // Keep heartbeat fresh while background audio mode is active.
+        if isRecording {
+            // Keep heartbeat fresh while background recording is active.
+            syncHeartbeatState()
             publishSharedState(notifyTranscript: false)
+        } else {
+            stopHeartbeat()
         }
     }
 
     func handleSceneActive() {
         refreshKeyboardInstallationStatus()
         refreshAppleIntelligenceAvailability()
+        syncHeartbeatState()
         publishSharedState(notifyTranscript: false)
     }
 
@@ -651,7 +665,10 @@ final class AppState: ObservableObject {
         options.language = UnsafePointer(languageCString)
         options.postprocess_mode = tone.postprocessMode
         options.tone = tone.cValue
-        options.whisper_mode = whisperMode
+        options.whisper_mode = Self.effectiveWhisperMode(
+            userWhisperMode: whisperMode,
+            isBluetoothInputActive: isBluetoothInputActive
+        )
         options.context = nil
 
         let sessionID = whispy_recording_start(app, &options)
@@ -665,12 +682,15 @@ final class AppState: ObservableObject {
             recordingStartedAt = startTime
             elapsedSeconds = 0
             isWarmForKeyboard = true
+            if triggeredByKeyboard {
+                lastKeyboardPingAt = nowProvider()
+            }
             stableTranscript = ""
             unstableTranscript = ""
             lastTranscript = ""
             errorMessage = nil
             startAudioLevelPolling()
-            startHeartbeat()
+            syncHeartbeatState()
             publishSharedState(
                 sessionIDOverride: sessionID,
                 revisionOverride: 0,
@@ -715,6 +735,7 @@ final class AppState: ObservableObject {
         let finalElapsed = currentElapsedWholeSeconds
         stopAudioLevelPolling()
         isRecording = false
+        syncHeartbeatState()
         status = .transcribing
         let sessionID = activeSessionID
         pushLiveActivityLifecycleUpdate(finalElapsedSeconds: finalElapsed)
@@ -804,6 +825,28 @@ final class AppState: ObservableObject {
 
     // MARK: - Audio Session (100% Public AVAudioSession API)
 
+    static func isBluetoothInputPortType(_ portType: AVAudioSession.Port) -> Bool {
+        switch portType {
+        case .bluetoothHFP, .bluetoothLE, .bluetoothA2DP:
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func hasBluetoothInput(portTypes: [AVAudioSession.Port]) -> Bool {
+        portTypes.contains(where: isBluetoothInputPortType)
+    }
+
+    static func effectiveWhisperMode(userWhisperMode: Bool, isBluetoothInputActive: Bool) -> Bool {
+        userWhisperMode || isBluetoothInputActive
+    }
+
+    var isBluetoothInputActive: Bool {
+        let portTypes = AVAudioSession.sharedInstance().currentRoute.inputs.map(\.portType)
+        return Self.hasBluetoothInput(portTypes: portTypes)
+    }
+
     static func audioSessionOptions(forActiveRecording: Bool) -> AVAudioSession.CategoryOptions {
         var options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]
         if forActiveRecording {
@@ -818,7 +861,7 @@ final class AppState: ObservableObject {
         do {
             try session.setCategory(
                 .playAndRecord,
-                mode: .measurement,
+                mode: Self.audioSessionMode,
                 options: Self.audioSessionOptions(forActiveRecording: duckOthers)
             )
             try session.setActive(true, options: [])
@@ -836,6 +879,7 @@ final class AppState: ObservableObject {
         isWarmForKeyboard = false
         isDuckingOthers = false
         isAudioSessionActive = false
+        syncHeartbeatState()
         audioSessionDeactivationCount += 1
         audioSessionDeactivateHook?()
         let session = AVAudioSession.sharedInstance()
@@ -901,10 +945,7 @@ final class AppState: ObservableObject {
     private func registerDarwinObservers() {
         darwinTokens = [
             DarwinNotifier.observe(.cmdPing) { [weak self] in
-                guard let self else { return }
-                self.refreshKeyboardInstallationStatus()
-                self.publishSharedState(notifyTranscript: false)
-                DarwinNotifier.post(.hostPong)
+                self?.handleKeyboardPing()
             },
             DarwinNotifier.observe(.cmdStart) { [weak self] in
                 self?.startRecording(triggeredByKeyboard: true)
@@ -922,12 +963,54 @@ final class AppState: ObservableObject {
         ]
     }
 
+    func isWithinWarmKeyboardWindow(at now: TimeInterval) -> Bool {
+        guard isWarmForKeyboard, let lastPing = lastKeyboardPingAt else { return false }
+        let elapsed = now - lastPing
+        return elapsed >= 0 && elapsed <= Self.warmKeyboardHeartbeatWindowSeconds
+    }
+
+    func shouldRunHeartbeat(at now: TimeInterval) -> Bool {
+        isRecording || isWithinWarmKeyboardWindow(at: now)
+    }
+
+    func handleKeyboardPing(at now: TimeInterval? = nil) {
+        let timestamp = now ?? nowProvider()
+        lastKeyboardPingAt = timestamp
+        refreshKeyboardInstallationStatus()
+        syncHeartbeatState(at: timestamp)
+        publishSharedState(notifyTranscript: false)
+        DarwinNotifier.post(.hostPong)
+    }
+
+    func syncHeartbeatState(at now: TimeInterval? = nil) {
+        let timestamp = now ?? nowProvider()
+        if shouldRunHeartbeat(at: timestamp) {
+            startHeartbeat()
+        } else {
+            stopHeartbeat()
+        }
+    }
+
+    func setHeartbeatTestState(
+        isRecording: Bool,
+        isWarmForKeyboard: Bool,
+        lastKeyboardPingAt: TimeInterval? = nil,
+        now: TimeInterval? = nil
+    ) {
+        self.isRecording = isRecording
+        self.isWarmForKeyboard = isWarmForKeyboard
+        self.lastKeyboardPingAt = lastKeyboardPingAt
+        syncHeartbeatState(at: now)
+    }
+
     private func startHeartbeat() {
-        heartbeatTimer?.invalidate()
+        guard heartbeatTimer == nil else { return }
         heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             guard let self else { return }
-            if self.isRecording || self.isWarmForKeyboard || UIApplication.shared.applicationState == .active {
+            if self.shouldRunHeartbeat(at: self.nowProvider()) {
                 self.publishSharedState(notifyTranscript: false)
+            } else {
+                self.stopHeartbeat()
             }
         }
     }

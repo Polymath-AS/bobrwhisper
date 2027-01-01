@@ -110,6 +110,9 @@ struct SettingsView: View {
         .toolbarBackground(.hidden, for: .windowToolbar)
         .background(SettingsWindowConfigurator(title: selectedTab.rawValue))
         .animation(.easeOut(duration: 0.14), value: selectedTab)
+        .onAppear {
+            permissions.refresh()
+        }
     }
 
     private var tabBar: some View {

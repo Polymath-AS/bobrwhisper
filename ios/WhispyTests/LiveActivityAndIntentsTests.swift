@@ -667,6 +667,7 @@ final class LiveActivityAndIntentsTests: XCTestCase {
     func testDynamicIslandCompactTrailingMinimumWidthPreventsZeroCollapse() {
         XCTAssertEqual(DynamicIslandCompactTrailingView.compactMinWidth, 48)
         XCTAssertEqual(DynamicIslandCompactTrailingView.compactMaxWidth, 92)
+        XCTAssertEqual(DynamicIslandCompactTrailingView.compactFixedWidth, 92)
     }
 
     func testLiveElapsedTimerFreezesWhenNotRecording() {

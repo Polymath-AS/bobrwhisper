@@ -333,4 +333,77 @@ final class HotKeyProcessorTests: XCTestCase {
         processor.syncExternalRecordingEnded()
         XCTAssertEqual(processor.state, .idle)
     }
+
+    // MARK: - Cached HotKeyBinding in GlobalHotKeyController
+
+    func testGlobalHotKeyControllerCachesBindingWithoutPerEventDefaultsReadsAndReactsToDefaultsChange() throws {
+        let suiteName = "com.whispy.tests.hotkey.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set("right_option", forKey: GlobalHotKeyController.hotkeyComboDefaultsKey)
+
+        let controller = GlobalHotKeyController(userDefaults: defaults)
+        defer { controller.stop() }
+
+        controller.refreshBindingFromDefaults()
+        XCTAssertEqual(controller.processor.binding, .rightOption)
+        let refreshesAfterInit = controller.defaultsRefreshCount
+        XCTAssertEqual(refreshesAfterInit, 1)
+
+        // Dispatch synthetic key events -> MUST NOT touch UserDefaults per event!
+        let keyDown = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: 0,
+            context: nil,
+            characters: "a",
+            charactersIgnoringModifiers: "a",
+            isARepeat: false,
+            keyCode: UInt16(kVK_ANSI_A)
+        ))
+        let keyUp = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyUp,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: 0,
+            context: nil,
+            characters: "a",
+            charactersIgnoringModifiers: "a",
+            isARepeat: false,
+            keyCode: UInt16(kVK_ANSI_A)
+        ))
+
+        for _ in 0..<25 {
+            _ = controller.handleNSEvent(keyDown)
+            _ = controller.handleNSEvent(keyUp)
+        }
+        XCTAssertEqual(
+            controller.defaultsRefreshCount,
+            refreshesAfterInit,
+            "Event callbacks must use cached HotKeyBinding with 0 UserDefaults reads"
+        )
+
+        // Changing UserDefaults posts UserDefaults.didChangeNotification -> updates cached binding.
+        defaults.set("fn", forKey: GlobalHotKeyController.hotkeyComboDefaultsKey)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(controller.processor.binding, .fn)
+        XCTAssertGreaterThan(controller.defaultsRefreshCount, refreshesAfterInit)
+
+        // Explicit setter updates cached binding directly without extra UserDefaults reads.
+        let refreshesBeforeSetter = controller.defaultsRefreshCount
+        controller.setBinding(.optionSpace)
+        XCTAssertEqual(controller.processor.binding, .optionSpace)
+        XCTAssertEqual(controller.defaultsRefreshCount, refreshesBeforeSetter)
+
+        // After stop(), defaults observer is removed cleanly.
+        controller.stop()
+        let refreshesAfterStop = controller.defaultsRefreshCount
+        defaults.set("control+option", forKey: GlobalHotKeyController.hotkeyComboDefaultsKey)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(controller.defaultsRefreshCount, refreshesAfterStop)
+    }
 }
