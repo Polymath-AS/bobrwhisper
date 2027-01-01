@@ -40,7 +40,7 @@ fn createModuleWithOptions(
 
     asr_module.addIncludePath(b.path("pkg/asr"));
     asr_module.addIncludePath(deps.whisper.include_path);
-    asr_module.addIncludePath(deps.llama.ggml_include_path);
+    asr_module.addIncludePath(deps.ggml.include_path);
     if (enable_tinyasr) {
         if (deps.tinyasr) |ta| {
             asr_module.addIncludePath(ta.include_path);
@@ -92,7 +92,7 @@ pub fn addWhisperBridgeToModule(
         .flags = bridgeFlags(optimize),
     });
     module.addIncludePath(deps.whisper.include_path);
-    module.addIncludePath(deps.llama.ggml_include_path);
+    module.addIncludePath(deps.ggml.include_path);
 }
 
 pub fn addTinyAsrBridgeToModule(

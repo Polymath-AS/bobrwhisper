@@ -17,7 +17,7 @@ config: *const Config,
 target: std.Build.ResolvedTarget,
 optimize: std.builtin.OptimizeMode,
 ggml: llama_build.GgmlLib,
-llama: llama_build.LlamaLib,
+llama: ?llama_build.LlamaLib,
 whisper: whisper_build.WhisperLib,
 tinyasr: ?tinyasr_build.TinyAsrLib,
 metal_resources: ?MetalResources,
@@ -47,7 +47,13 @@ pub fn initForTarget(
     };
 
     const ggml = try llama_build.buildGgml(b, target, c_optimize) orelse return null;
-    const llama = try llama_build.buildWithGgml(b, target, c_optimize, ggml) orelse return null;
+    // iOS sets `has_llm = false` and links 0 KiB of llama.cpp, so skip building
+    // and archiving llama completely on iOS targets while keeping shared ggml
+    // for whisper.cpp.
+    const llama: ?llama_build.LlamaLib = if (target.result.os.tag != .ios)
+        try llama_build.buildWithGgml(b, target, c_optimize, ggml) orelse return null
+    else
+        null;
     const whisper = try whisper_build.build(b, target, c_optimize, ggml) orelse return null;
     const tinyasr = tinyasr_build.build(b, target, config.tinyasr);
 
@@ -87,10 +93,35 @@ pub fn retargetWithOptimize(
 }
 
 pub fn link(self: *const SharedDeps, b: *std.Build, compile: *std.Build.Step.Compile) !void {
+    try self.linkInternal(b, compile, true);
+}
+
+/// Link headers, libraries, and frameworks for a static core archive that will
+/// later be combined via `CombineArchivesStep` with `libtinyasr.a` as a
+/// separate archive source. Omits `addObjectFile(tinyasr.lib)` so Zig does not
+/// embed `libtinyasr.a` inside `libwhispy-core.a` a second time.
+pub fn linkForStaticCombine(self: *const SharedDeps, b: *std.Build, compile: *std.Build.Step.Compile) !void {
+    try self.linkInternal(b, compile, false);
+}
+
+fn linkInternal(
+    self: *const SharedDeps,
+    b: *std.Build,
+    compile: *std.Build.Step.Compile,
+    embed_tinyasr_archive: bool,
+) !void {
     whisper_build.link(compile, self.whisper);
-    llama_build.link(compile, self.llama);
+    if (self.llama) |llama| {
+        llama_build.link(compile, llama);
+    } else {
+        compile.root_module.addIncludePath(self.ggml.include_path);
+    }
     if (self.tinyasr) |ta| {
-        tinyasr_build.link(compile, ta);
+        if (embed_tinyasr_archive) {
+            tinyasr_build.link(compile, ta);
+        } else {
+            compile.root_module.addIncludePath(ta.include_path);
+        }
     }
     try linkAppleFrameworks(b, compile, self.target);
     compile.root_module.linkSystemLibrary("sqlite3", .{});

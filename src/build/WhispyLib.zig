@@ -73,7 +73,7 @@ pub fn initStatic(b: *std.Build, deps: *const SharedDeps) !WhispyLib {
     });
     AsrBuild.addAllBridges(b, lib, deps, deps.optimize);
 
-    try deps.link(b, lib);
+    try deps.linkForStaticCombine(b, lib);
     lib.bundle_compiler_rt = true;
 
     // The LazyPaths below already establish the dependency on each producing
@@ -84,9 +84,11 @@ pub fn initStatic(b: *std.Build, deps: *const SharedDeps) !WhispyLib {
     source_count += 1;
     archive_sources[source_count] = deps.whisper.lib.getEmittedBin();
     source_count += 1;
-    archive_sources[source_count] = deps.llama.lib.getEmittedBin();
-    source_count += 1;
-    archive_sources[source_count] = deps.llama.ggml.getEmittedBin();
+    if (deps.llama) |llama| {
+        archive_sources[source_count] = llama.lib.getEmittedBin();
+        source_count += 1;
+    }
+    archive_sources[source_count] = deps.ggml.lib.getEmittedBin();
     source_count += 1;
     if (deps.tinyasr) |ta| {
         archive_sources[source_count] = ta.lib;
@@ -97,6 +99,7 @@ pub fn initStatic(b: *std.Build, deps: *const SharedDeps) !WhispyLib {
         .name = "whispy",
         .ofmt = deps.target.result.ofmt,
         .sources = archive_sources[0..source_count],
+        .strip_debug = deps.optimize != .Debug,
     });
 
     return .{

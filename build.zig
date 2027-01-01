@@ -480,8 +480,10 @@ pub fn build(b: *std.Build) !void {
     suite_core_module.addImport("asr", suite_asr_module);
     suite_core_module.addImport("audio", suite_audio_module);
     suite_core_module.addImport("capture", suite_capture_module);
-    suite_core_module.addIncludePath(suite_deps.llama.include_path);
-    suite_core_module.addIncludePath(suite_deps.llama.ggml_include_path);
+    if (suite_deps.llama) |llama| {
+        suite_core_module.addIncludePath(llama.include_path);
+    }
+    suite_core_module.addIncludePath(suite_deps.ggml.include_path);
     const bench_suite = b.addExecutable(.{
         .name = "whispy-bench-suite",
         .root_module = b.createModule(.{

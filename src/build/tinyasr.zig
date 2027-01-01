@@ -78,6 +78,9 @@ pub fn build(
         "vendor/tinyasr/src/pool.rs",
         "vendor/tinyasr/src/context.rs",
         "vendor/tinyasr/src/kernels.rs",
+        "vendor/tinyasr/src/vad.rs",
+        "vendor/tinyasr/src/text.rs",
+        "vendor/tinyasr/src/zapformer.rs",
     }) |src_path| {
         run.addFileInput(b.path(src_path));
     }
