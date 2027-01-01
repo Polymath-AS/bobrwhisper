@@ -30,11 +30,13 @@ public struct WhispyWordmark: View {
 
 /// Canonical Breath curve geometry shared across AppIcon, `BreathGlyphView`,
 /// `LiveBreathWaveView`, and `WhispyIconMark`:
-/// `y = cy - A * (1 - 0.72 * u) * sin(2π * 2.5 * u)` for `u ∈ [0, 1]`, 240+ samples.
+/// `y = cy - A * (1 - 0.72 * u) * sin(2π * 2.5 * u)` for `u ∈ [0, 1]`.
 public enum BreathGeometry {
     public static let canonicalCycles: CGFloat = 2.5
     public static let decayFactor: CGFloat = 0.72
-    public static let minimumSamples: Int = 240
+    public static let defaultSteps: Int = 72
+    public static let liveActivitySteps: Int = 32
+    public static let minimumSamples: Int = defaultSteps
 
     public static func sampleY(
         u: CGFloat,
@@ -54,15 +56,18 @@ public struct BreathCurveShape: Shape {
     public var amplitudeScale: CGFloat
     public var phase: CGFloat
     public var cycles: CGFloat
+    public var steps: Int
 
     public init(
         amplitudeScale: CGFloat = 1.0,
         phase: CGFloat = 0,
-        cycles: CGFloat = BreathGeometry.canonicalCycles
+        cycles: CGFloat = BreathGeometry.canonicalCycles,
+        steps: Int = BreathGeometry.defaultSteps
     ) {
         self.amplitudeScale = amplitudeScale
         self.phase = phase
         self.cycles = cycles
+        self.steps = max(8, steps)
     }
 
     public var animatableData: AnimatablePair<CGFloat, CGFloat> {
@@ -77,7 +82,7 @@ public struct BreathCurveShape: Shape {
         var path = Path()
         guard rect.width > 1, rect.height > 1 else { return path }
 
-        let samples = max(BreathGeometry.minimumSamples, Int(rect.width * 2))
+        let samples = max(8, steps)
         let midY = rect.midY
         let maxAmp = (rect.height * 0.44) * amplitudeScale
 
@@ -109,6 +114,7 @@ public struct BreathGlyphView: View {
     public let dotSize: CGFloat
     public let amplitudeScale: CGFloat
     public let phase: CGFloat
+    public let steps: Int
 
     public init(
         strokeColor: Color = WhispyTheme.ink,
@@ -116,7 +122,8 @@ public struct BreathGlyphView: View {
         lineWidth: CGFloat = 1.8,
         dotSize: CGFloat = 4.5,
         amplitudeScale: CGFloat = 1.0,
-        phase: CGFloat = 0
+        phase: CGFloat = 0,
+        steps: Int = BreathGeometry.defaultSteps
     ) {
         self.strokeColor = strokeColor
         self.dotColor = dotColor
@@ -124,6 +131,7 @@ public struct BreathGlyphView: View {
         self.dotSize = dotSize
         self.amplitudeScale = amplitudeScale
         self.phase = phase
+        self.steps = max(8, steps)
     }
 
     public var body: some View {
@@ -131,7 +139,8 @@ public struct BreathGlyphView: View {
             BreathCurveShape(
                 amplitudeScale: amplitudeScale,
                 phase: phase,
-                cycles: BreathGeometry.canonicalCycles
+                cycles: BreathGeometry.canonicalCycles,
+                steps: steps
             )
             .stroke(
                 strokeColor,
@@ -212,10 +221,16 @@ public struct LiveBreathWaveView: View {
 public struct WhispyIconMark: View {
     public let size: CGFloat
     public let cornerRadius: CGFloat
+    public let steps: Int
 
-    public init(size: CGFloat = 44, cornerRadius: CGFloat = 10) {
+    public init(
+        size: CGFloat = 44,
+        cornerRadius: CGFloat = 10,
+        steps: Int = BreathGeometry.defaultSteps
+    ) {
         self.size = size
         self.cornerRadius = cornerRadius
+        self.steps = max(8, steps)
     }
 
     public var body: some View {
@@ -225,7 +240,7 @@ public struct WhispyIconMark: View {
             let oy = (canvasSize.height - 100.0 * s) * 0.5
 
             var wavePath = Path()
-            let samples = BreathGeometry.minimumSamples
+            let samples = max(8, steps)
             let x0 = ox + 15.0 * s
             let span = 56.0 * s
             let cy = oy + 50.0 * s

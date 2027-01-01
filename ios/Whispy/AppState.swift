@@ -1131,7 +1131,7 @@ final class AppState: ObservableObject {
                 self.pushLiveActivityTranscriptUpdate()
             }
             liveActivityTranscriptCoalesceWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.02, retryAfter), execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.02, retryAfter + 0.01), execute: work)
         } else {
             liveActivityTranscriptCoalesceWorkItem?.cancel()
             liveActivityTranscriptCoalesceWorkItem = nil
@@ -1873,13 +1873,15 @@ enum LiveActivityUpdateResult: Equatable {
 /// updates can never reorder behind an `end` call.
 ///
 /// Transcript updates are strictly decoupled from idle audio-level ticks:
-/// - Transcript text changes push immediately (with a `0.25 s` throttle against prior transcript pushes only).
-/// - Audio-level-only updates push only when `abs(delta) >= 0.10` and `>= 0.50 s` elapsed.
+/// - Transcript text changes push immediately (with a `0.40 s` throttle against prior transcript pushes only).
+/// - Audio-level-only updates are suppressed while words are actively streaming (`< 2.0 s` since last word push)
+///   and otherwise push only when `abs(delta) >= 0.10` and `>= 0.50 s` elapsed.
 /// - Semantic duplicates are deduplicated so identical states are never pushed.
 /// - Every pushed state monotonically advances `wavePhase` so the Breath wave progresses smoothly.
 final class LiveActivityController {
-    static let transcriptThrottleInterval: TimeInterval = 0.25
+    static let transcriptThrottleInterval: TimeInterval = 0.40
     static let audioThrottleInterval: TimeInterval = 0.50
+    static let audioSuppressAfterTranscriptInterval: TimeInterval = 2.0
     static let audioLevelDeltaThreshold: Float = 0.10
     static let wavePhaseIncrement: Double = 0.85
     static let finalizedDisplaySeconds: TimeInterval = 4.0
@@ -2052,6 +2054,10 @@ final class LiveActivityController {
 
         case .audioLevel:
             guard isRecording else { return .ignored }
+            if let lastTranscriptPushTime,
+               now - lastTranscriptPushTime < Self.audioSuppressAfterTranscriptInterval {
+                return .ignored
+            }
             let delta = abs(audioLevel - lastPushedAudioLevel)
             guard delta >= Self.audioLevelDeltaThreshold else { return .ignored }
             if let lastAudioPushTime {

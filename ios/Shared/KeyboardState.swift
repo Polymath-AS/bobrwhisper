@@ -613,6 +613,19 @@ public enum LiveTickerFormatter {
         return window.combined.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Compact committed-vs-partial trailing window for the Compact Dynamic Island slot.
+    public static func compactWindow(
+        stableText: String,
+        unstableText: String,
+        maxCharacters: Int = 22
+    ) -> TickerWindow {
+        format(
+            stableText: stableText,
+            unstableText: unstableText,
+            maxCharacters: maxCharacters
+        )
+    }
+
     public static func countWords(in text: String) -> Int {
         text.split { $0.isWhitespace || $0.isNewline }.count
     }

@@ -64,7 +64,7 @@ public struct LockScreenLiveActivityCardView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                WhispyIconMark(size: 20, cornerRadius: 5)
+                WhispyIconMark(size: 20, cornerRadius: 5, steps: BreathGeometry.liveActivitySteps)
 
                 WhispyWordmark(
                     size: 14,
@@ -111,7 +111,8 @@ public struct LockScreenLiveActivityCardView: View {
                             for: audioLevel,
                             isRecording: true
                         ),
-                        phase: CGFloat(wavePhase)
+                        phase: CGFloat(wavePhase),
+                        steps: BreathGeometry.liveActivitySteps
                     )
                     .frame(maxWidth: .infinity)
                     .frame(height: 18)
@@ -170,7 +171,8 @@ public struct DynamicIslandExpandedLeadingView: View {
                     for: audioLevel,
                     isRecording: isRecording
                 ),
-                phase: CGFloat(wavePhase)
+                phase: CGFloat(wavePhase),
+                steps: BreathGeometry.liveActivitySteps
             )
             .frame(width: 24, height: 13)
 
@@ -312,53 +314,101 @@ public struct DynamicIslandCompactLeadingView: View {
     }
 
     public var body: some View {
-        HStack(spacing: 4) {
-            SignalLED(
-                color: isRecording ? WhispyTheme.liveEmber : WhispyTheme.ready,
-                size: 5
-            )
-            BreathGlyphView(
-                strokeColor: WhispyTheme.liveBone,
-                dotColor: isRecording ? WhispyTheme.liveEmber : WhispyTheme.ready,
-                lineWidth: 1.4,
-                dotSize: 3.0,
-                amplitudeScale: LiveActivityPresentation.breathAmplitude(
-                    for: audioLevel,
-                    isRecording: isRecording
-                ),
-                phase: CGFloat(wavePhase)
-            )
-            .frame(width: 20, height: 11)
-        }
+        BreathGlyphView(
+            strokeColor: WhispyTheme.liveBone,
+            dotColor: isRecording ? WhispyTheme.liveEmber : WhispyTheme.ready,
+            lineWidth: 1.5,
+            dotSize: 3.5,
+            amplitudeScale: LiveActivityPresentation.breathAmplitude(
+                for: audioLevel,
+                isRecording: isRecording
+            ),
+            phase: CGFloat(wavePhase),
+            steps: BreathGeometry.liveActivitySteps
+        )
+        .frame(width: 24, height: 12)
     }
 }
 
 public struct DynamicIslandCompactTrailingView: View {
+    public static let compactMaxCharacters: Int = 22
+    public static let compactMaxWidth: CGFloat = 92
+
     public let startedAt: Date
+    public let committed: String
+    public let partial: String
     public let isRecording: Bool
     public let isFinalizing: Bool
     public let finalElapsedSeconds: Int?
 
     public init(
         startedAt: Date,
+        committed: String = "",
+        partial: String = "",
         isRecording: Bool = true,
         isFinalizing: Bool = false,
         finalElapsedSeconds: Int? = nil
     ) {
         self.startedAt = startedAt
+        self.committed = committed
+        self.partial = partial
         self.isRecording = isRecording
         self.isFinalizing = isFinalizing
         self.finalElapsedSeconds = finalElapsedSeconds
     }
 
-    public var body: some View {
-        LiveElapsedTimerText(
-            startedAt: startedAt,
-            isRecording: isRecording,
-            isFinalizing: isFinalizing,
-            finalElapsedSeconds: finalElapsedSeconds,
-            color: isRecording ? WhispyTheme.liveEmber : WhispyTheme.ready
+    private var compactWindow: LiveTickerFormatter.TickerWindow {
+        LiveTickerFormatter.compactWindow(
+            stableText: committed,
+            unstableText: partial,
+            maxCharacters: Self.compactMaxCharacters
         )
+    }
+
+    public var body: some View {
+        let window = compactWindow
+        if !window.isEmpty {
+            Color.clear
+                .frame(idealWidth: Self.compactMaxWidth, maxWidth: Self.compactMaxWidth)
+                .frame(height: 18)
+                .overlay(alignment: .trailing) {
+                    HStack(spacing: 1.5) {
+                        (Text(window.committed).foregroundColor(WhispyTheme.liveBone)
+                            + Text(window.partial).foregroundColor(WhispyTheme.liveBone.opacity(0.72)))
+                            .font(.system(size: 12.5, weight: .medium, design: .serif))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .contentTransition(.interpolate)
+
+                        if isRecording || isFinalizing {
+                            Rectangle()
+                                .fill(WhispyTheme.liveEmber)
+                                .frame(width: 1.4, height: 11.5)
+                                .padding(.leading, 0.5)
+                        }
+                    }
+                }
+                .clipped()
+                .mask(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0.0),
+                            .init(color: .black, location: 0.22),
+                            .init(color: .black, location: 1.0),
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+        } else {
+            LiveElapsedTimerText(
+                startedAt: startedAt,
+                isRecording: isRecording,
+                isFinalizing: isFinalizing,
+                finalElapsedSeconds: finalElapsedSeconds,
+                color: isRecording ? WhispyTheme.liveEmber : WhispyTheme.ready
+            )
+        }
     }
 }
 
@@ -387,7 +437,8 @@ public struct DynamicIslandMinimalGlyphView: View {
                 for: audioLevel,
                 isRecording: isRecording
             ),
-            phase: CGFloat(wavePhase)
+            phase: CGFloat(wavePhase),
+            steps: BreathGeometry.liveActivitySteps
         )
         .frame(width: 18, height: 10)
     }
@@ -396,39 +447,50 @@ public struct DynamicIslandMinimalGlyphView: View {
 // MARK: - Smooth Right-to-Left Fading Word Ticker
 
 public struct LiveWordTickerView: View {
+    public static let defaultMaxCharacters: Int = 36
+
     public let committed: String
     public let partial: String
     public let isRecording: Bool
     public let isFinalizing: Bool
     public let fontSize: CGFloat
+    public let maxCharacters: Int
 
     public init(
         committed: String,
         partial: String,
         isRecording: Bool = true,
         isFinalizing: Bool,
-        fontSize: CGFloat
+        fontSize: CGFloat,
+        maxCharacters: Int = defaultMaxCharacters
     ) {
         self.committed = committed
         self.partial = partial
         self.isRecording = isRecording
         self.isFinalizing = isFinalizing
         self.fontSize = fontSize
+        self.maxCharacters = maxCharacters
     }
 
-    private var hasText: Bool {
-        !committed.isEmpty || !partial.isEmpty
+    private var window: LiveTickerFormatter.TickerWindow {
+        LiveTickerFormatter.format(
+            stableText: committed,
+            unstableText: partial,
+            maxCharacters: maxCharacters
+        )
     }
 
     public var body: some View {
+        let displayWindow = window
+        let hasText = !displayWindow.isEmpty
         Color.clear
             .frame(maxWidth: .infinity)
             .frame(height: fontSize * 1.32)
             .overlay(alignment: .trailing) {
                 HStack(spacing: 2) {
                     if hasText {
-                        (Text(committed).foregroundColor(WhispyTheme.liveBone)
-                            + Text(partial).foregroundColor(WhispyTheme.liveBone.opacity(0.48)))
+                        (Text(displayWindow.committed).foregroundColor(WhispyTheme.liveBone)
+                            + Text(displayWindow.partial).foregroundColor(WhispyTheme.liveBone.opacity(0.68)))
                             .font(.system(size: fontSize, weight: .regular, design: .serif))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
@@ -454,7 +516,7 @@ public struct LiveWordTickerView: View {
                 LinearGradient(
                     stops: [
                         .init(color: .clear, location: 0.0),
-                        .init(color: .black, location: hasText ? 0.24 : 0.04),
+                        .init(color: .black, location: hasText ? 0.16 : 0.04),
                         .init(color: .black, location: 1.0),
                     ],
                     startPoint: .leading,

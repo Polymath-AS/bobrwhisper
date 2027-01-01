@@ -46,7 +46,7 @@ public struct WhispyActivityAttributes: ActivityAttributes {
             audioLevel: Float,
             wavePhase: Double = 0,
             finalElapsedSeconds: Int? = nil,
-            maxCharacters: Int = 44
+            maxCharacters: Int = 36
         ) -> ContentState {
             let window = LiveTickerFormatter.format(
                 stableText: stableText,

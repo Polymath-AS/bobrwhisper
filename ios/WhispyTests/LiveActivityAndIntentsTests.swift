@@ -87,6 +87,70 @@ final class LiveActivityAndIntentsTests: XCTestCase {
         XCTAssertTrue(tail.hasSuffix("ten sharp"))
     }
 
+    func testCompactWindowPreservesCommittedAndPartialSplitForDynamicIsland() {
+        let empty = LiveTickerFormatter.compactWindow(stableText: "   ", unstableText: "\n")
+        XCTAssertTrue(empty.isEmpty)
+
+        let short = LiveTickerFormatter.compactWindow(
+            stableText: "Hello ",
+            unstableText: "world"
+        )
+        XCTAssertFalse(short.isEmpty)
+        XCTAssertEqual(short.committed, "Hello ")
+        XCTAssertEqual(short.partial, "world")
+        XCTAssertFalse(short.hasLeadingTrim)
+
+        let long = LiveTickerFormatter.compactWindow(
+            stableText: "Move the design review to ten, ",
+            unstableText: "and ask the team to bring sketches",
+            maxCharacters: DynamicIslandCompactTrailingView.compactMaxCharacters
+        )
+        XCTAssertTrue(long.hasLeadingTrim)
+        XCTAssertLessThanOrEqual(long.combined.count, DynamicIslandCompactTrailingView.compactMaxCharacters)
+        XCTAssertTrue(long.combined.hasSuffix("bring sketches"))
+        XCTAssertEqual(long.committed, "")
+        XCTAssertEqual(long.partial, long.combined)
+
+        let mixed = LiveTickerFormatter.compactWindow(
+            stableText: "Ask the team to ",
+            unstableText: "bring sketches",
+            maxCharacters: DynamicIslandCompactTrailingView.compactMaxCharacters
+        )
+        XCTAssertTrue(mixed.hasLeadingTrim)
+        XCTAssertTrue(mixed.combined.hasSuffix("bring sketches"))
+        XCTAssertFalse(mixed.committed.isEmpty)
+        XCTAssertEqual(mixed.partial, "bring sketches")
+    }
+
+    func testContentStateDefaultMaxCharactersIsTightenedTo36() {
+        let state = WhispyActivityAttributes.ContentState.from(
+            stableText: "Okay quick note for Thursday: move the design review to ten, ",
+            unstableText: "and ask the team to bring sketches",
+            isRecording: true,
+            isFinalizing: false,
+            audioLevel: 0.1
+        )
+        let combined = state.committedTail + state.partialTail
+        XCTAssertLessThanOrEqual(combined.count, 36)
+        XCTAssertTrue(combined.hasSuffix("bring sketches"))
+    }
+
+    func testBreathCurveShapeHonorsConfigurableStepsForLiveActivity() {
+        let rect = CGRect(x: 0, y: 0, width: 220, height: 18)
+        let livePath = BreathCurveShape(steps: BreathGeometry.liveActivitySteps).path(in: rect)
+        let appPath = BreathCurveShape(steps: BreathGeometry.defaultSteps).path(in: rect)
+
+        var liveCount = 0
+        livePath.cgPath.applyWithBlock { _ in liveCount += 1 }
+        var appCount = 0
+        appPath.cgPath.applyWithBlock { _ in appCount += 1 }
+
+        XCTAssertEqual(BreathGeometry.liveActivitySteps, 32)
+        XCTAssertEqual(liveCount, BreathGeometry.liveActivitySteps + 1)
+        XCTAssertEqual(appCount, BreathGeometry.defaultSteps + 1)
+        XCTAssertLessThan(liveCount, appCount)
+    }
+
     // MARK: - WhispyActivityAttributes State Transitions
 
     func testActivityContentStateTransitionsAndCodableRoundTrip() throws {
@@ -370,7 +434,7 @@ final class LiveActivityAndIntentsTests: XCTestCase {
         )
         XCTAssertEqual(sameWord, .deduplicated)
 
-        // Rapid second transcript update within 0.25s is throttled cleanly.
+        // Rapid second transcript update within 0.40s is throttled cleanly.
         let rapidWord = controller.update(
             stableText: "Hello world ",
             unstableText: "again",
@@ -381,12 +445,28 @@ final class LiveActivityAndIntentsTests: XCTestCase {
             now: 1.35
         )
         if case let .throttled(retryAfter) = rapidWord {
-            XCTAssertGreaterThan(retryAfter, 0.10)
+            XCTAssertGreaterThan(retryAfter, 0.25)
         } else {
             XCTFail("Expected rapid word update to throttle, got \(rapidWord)")
         }
 
-        // After 0.25s from previous transcript push (t >= 1.50), word pushes immediately.
+        // Still throttled at 0.30s (< 0.40s).
+        let midThrottleWord = controller.update(
+            stableText: "Hello world ",
+            unstableText: "again",
+            isRecording: true,
+            isFinalizing: false,
+            audioLevel: 0.14,
+            trigger: .transcript,
+            now: 1.55
+        )
+        if case let .throttled(retryAfter) = midThrottleWord {
+            XCTAssertGreaterThan(retryAfter, 0.05)
+        } else {
+            XCTFail("Expected word update at 0.30s to remain throttled, got \(midThrottleWord)")
+        }
+
+        // After 0.40s from previous transcript push (t >= 1.65), word pushes immediately.
         let nextWord = controller.update(
             stableText: "Hello world ",
             unstableText: "again",
@@ -394,30 +474,38 @@ final class LiveActivityAndIntentsTests: XCTestCase {
             isFinalizing: false,
             audioLevel: 0.14,
             trigger: .transcript,
-            now: 1.52
+            now: 1.67
         )
         guard case let .pushed(nextWordState) = nextWord else {
-            return XCTFail("Expected word update after 0.25s to push, got \(nextWord)")
+            return XCTFail("Expected word update after 0.40s to push, got \(nextWord)")
         }
         XCTAssertGreaterThan(nextWordState.wavePhase, wordState.wavePhase)
 
-        // Audio-only tick < 0.50s after last push (t=1.52) is throttled even with >= 0.10 delta.
-        let fastAudio = controller.update(
+        // Audio-only tick within 2.0s of a word push (t=1.67) is suppressed completely
+        // so it never cancels or starves chronod word reloads.
+        let suppressedAudioEarly = controller.update(
             stableText: "Hello world ",
             unstableText: "again",
             isRecording: true,
             isFinalizing: false,
             audioLevel: 0.30,
             trigger: .audioLevel,
-            now: 1.80
+            now: 2.25
         )
-        if case .throttled = fastAudio {
-            // expected
-        } else {
-            XCTFail("Expected audio-only update within 0.50s to throttle, got \(fastAudio)")
-        }
+        XCTAssertEqual(suppressedAudioEarly, .ignored)
 
-        // Audio-only tick >= 0.50s later with >= 0.10 delta pushes.
+        let suppressedAudioLate = controller.update(
+            stableText: "Hello world ",
+            unstableText: "again",
+            isRecording: true,
+            isFinalizing: false,
+            audioLevel: 0.30,
+            trigger: .audioLevel,
+            now: 3.60
+        )
+        XCTAssertEqual(suppressedAudioLate, .ignored)
+
+        // Once >= 2.0s has elapsed since the last word push (t >= 3.67), eligible audio pushes again.
         let eligibleAudio = controller.update(
             stableText: "Hello world ",
             unstableText: "again",
@@ -425,12 +513,28 @@ final class LiveActivityAndIntentsTests: XCTestCase {
             isFinalizing: false,
             audioLevel: 0.30,
             trigger: .audioLevel,
-            now: 2.05
+            now: 3.70
         )
         if case let .pushed(s) = eligibleAudio {
             XCTAssertGreaterThan(s.wavePhase, nextWordState.wavePhase)
         } else {
-            XCTFail("Expected eligible audio update to push, got \(eligibleAudio)")
+            XCTFail("Expected eligible audio update after 2.0s silence to push, got \(eligibleAudio)")
+        }
+
+        // Subsequent audio-only tick < 0.50s after last audio push (t=3.70) is throttled.
+        let fastAudio = controller.update(
+            stableText: "Hello world ",
+            unstableText: "again",
+            isRecording: true,
+            isFinalizing: false,
+            audioLevel: 0.45,
+            trigger: .audioLevel,
+            now: 4.00
+        )
+        if case .throttled = fastAudio {
+            // expected
+        } else {
+            XCTFail("Expected audio-only update within 0.50s to throttle, got \(fastAudio)")
         }
 
         // Finalizing end keeps finalized transcript visible for ~4s with frozen elapsed time.

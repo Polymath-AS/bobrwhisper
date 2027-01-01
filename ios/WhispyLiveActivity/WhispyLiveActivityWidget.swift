@@ -60,6 +60,8 @@ struct WhispyLiveActivityWidget: Widget {
             } compactTrailing: {
                 DynamicIslandCompactTrailingView(
                     startedAt: context.attributes.startedAt,
+                    committed: context.state.committedTail,
+                    partial: context.state.partialTail,
                     isRecording: context.state.isRecording,
                     isFinalizing: context.state.isFinalizing,
                     finalElapsedSeconds: context.state.finalElapsedSeconds

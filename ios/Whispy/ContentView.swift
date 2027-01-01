@@ -1562,15 +1562,17 @@ private struct DebugShowcaseHostView: View {
                 wavePhase: previewWavePhase
             )
             .padding(.leading, 14)
-            Spacer(minLength: 88)
+            Spacer(minLength: 74)
             DynamicIslandCompactTrailingView(
                 startedAt: previewStartedAt,
+                committed: previewCommitted,
+                partial: previewPartial,
                 isRecording: true
             )
             .padding(.trailing, 14)
         }
         .frame(height: 37)
-        .frame(width: 238)
+        .frame(width: 248)
         .background(WhispyTheme.liveBlack)
         .clipShape(Capsule())
         .overlay(
