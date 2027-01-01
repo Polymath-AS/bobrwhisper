@@ -223,7 +223,7 @@ impl Models {
             #[cfg(feature = "std")]
             exec: None,
             #[cfg(feature = "std")]
-            gate: PassGate::new(4),
+            gate: PassGate::new(5),
         })
     }
 
@@ -238,7 +238,7 @@ impl Models {
             vad: Vad::from_onnx(&vad_bytes)?,
             para: None,
             exec: None,
-            gate: PassGate::new(4),
+            gate: PassGate::new(5),
         })
     }
 
