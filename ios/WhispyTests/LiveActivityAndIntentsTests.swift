@@ -122,6 +122,127 @@ final class LiveActivityAndIntentsTests: XCTestCase {
         XCTAssertEqual(mixed.partial, "bring sketches")
     }
 
+    func testCompactSplitEmptyAndWhitespaceInputReturnsEmptySides() {
+        let empty = LiveTickerFormatter.compactSplit(stableText: "", unstableText: "")
+        XCTAssertTrue(empty.isEmpty)
+        XCTAssertTrue(empty.leading.isEmpty)
+        XCTAssertTrue(empty.trailing.isEmpty)
+
+        let whitespace = LiveTickerFormatter.compactSplit(stableText: "   \n\t ", unstableText: " \r\n ")
+        XCTAssertTrue(whitespace.isEmpty)
+        XCTAssertTrue(whitespace.leading.isEmpty)
+        XCTAssertTrue(whitespace.trailing.isEmpty)
+    }
+
+    func testCompactSplitShortTextKeepsLeadingEmptyAndPopulatesTrailing() {
+        let short = LiveTickerFormatter.compactSplit(
+            stableText: "  Hello ",
+            unstableText: "world  "
+        )
+        XCTAssertFalse(short.isEmpty)
+        XCTAssertTrue(short.leading.isEmpty)
+        XCTAssertEqual(short.trailing.committed, "Hello ")
+        XCTAssertEqual(short.trailing.partial, "world")
+        XCTAssertEqual(short.trailing.combined, "Hello world")
+        XCTAssertFalse(short.trailing.hasLeadingTrim)
+
+        // Exact 13-char boundary still stays solely on trailing so the minimal status LED stays visible.
+        let exactBoundary = LiveTickerFormatter.compactSplit(
+            stableText: "Quick note ",
+            unstableText: "ok"
+        )
+        XCTAssertEqual(exactBoundary.trailing.combined.count, 13)
+        XCTAssertTrue(exactBoundary.leading.isEmpty)
+        XCTAssertEqual(exactBoundary.trailing.committed, "Quick note ")
+        XCTAssertEqual(exactBoundary.trailing.partial, "ok")
+
+        // 14-char phrase spills cleanly across the camera cutout instead of clipping its leading letter.
+        let spillsAt14 = LiveTickerFormatter.compactSplit(
+            stableText: "Quick note ",
+            unstableText: "now"
+        )
+        XCTAssertEqual(spillsAt14.leading.committed, "Quick")
+        XCTAssertEqual(spillsAt14.leading.partial, "")
+        XCTAssertEqual(spillsAt14.trailing.committed, "note ")
+        XCTAssertEqual(spillsAt14.trailing.partial, "now")
+        XCTAssertEqual("\(spillsAt14.leading.combined) \(spillsAt14.trailing.combined)", "Quick note now")
+    }
+
+    func testCompactSplitLongMultiWordSplitsCleanlyWithoutOverlapOrGap() {
+        let split = LiveTickerFormatter.compactSplit(
+            stableText: "the design review to ",
+            unstableText: "ten"
+        )
+        XCTAssertEqual(split.leading.committed, "the design")
+        XCTAssertEqual(split.leading.partial, "")
+        XCTAssertEqual(split.trailing.committed, "review to ")
+        XCTAssertEqual(split.trailing.partial, "ten")
+        XCTAssertFalse(split.leading.hasLeadingTrim)
+        XCTAssertTrue(split.trailing.hasLeadingTrim)
+        // Zero duplicated words, zero skipped gap, zero stray boundary spaces.
+        XCTAssertEqual("\(split.leading.combined) \(split.trailing.combined)", "the design review to ten")
+        XCTAssertFalse(split.leading.combined.hasPrefix(" "))
+        XCTAssertFalse(split.leading.combined.hasSuffix(" "))
+        XCTAssertFalse(split.trailing.combined.hasPrefix(" "))
+        XCTAssertFalse(split.trailing.combined.hasSuffix(" "))
+
+        // Longer sentence trims older words off leading while preserving exact continuity across camera.
+        let fullSentence = "Okay, quick note for Thursday: move the design review to ten, and ask"
+        let longSplit = LiveTickerFormatter.compactSplit(
+            stableText: "Okay, quick note for Thursday: move the design review to ten, ",
+            unstableText: "and ask"
+        )
+        XCTAssertTrue(longSplit.leading.hasLeadingTrim)
+        XCTAssertTrue(longSplit.trailing.hasLeadingTrim)
+        XCTAssertLessThanOrEqual(longSplit.leading.combined.count, 14)
+        XCTAssertLessThanOrEqual(longSplit.trailing.combined.count, 13)
+        XCTAssertEqual(longSplit.leading.committed, "review to")
+        XCTAssertEqual(longSplit.leading.partial, "")
+        XCTAssertEqual(longSplit.trailing.committed, "ten, ")
+        XCTAssertEqual(longSplit.trailing.partial, "and ask")
+        XCTAssertTrue(fullSentence.hasSuffix("\(longSplit.leading.combined) \(longSplit.trailing.combined)"))
+    }
+
+    func testCompactSplitPreservesCommittedAndPartialSplitAcrossBothSides() {
+        // Partial text starts inside `leading` and continues through `trailing`.
+        let split = LiveTickerFormatter.compactSplit(
+            stableText: "the ",
+            unstableText: "design review to ten"
+        )
+        XCTAssertEqual(split.leading.committed, "the ")
+        XCTAssertEqual(split.leading.partial, "design")
+        XCTAssertEqual(split.trailing.committed, "")
+        XCTAssertEqual(split.trailing.partial, "review to ten")
+        XCTAssertEqual("\(split.leading.combined) \(split.trailing.combined)", "the design review to ten")
+
+        // Newlines collapse cleanly and boundary whitespace between sides is trimmed.
+        let multiline = LiveTickerFormatter.compactSplit(
+            stableText: "the design\n\n",
+            unstableText: "review\r\nto ten"
+        )
+        XCTAssertEqual(multiline.leading.committed, "the design")
+        XCTAssertEqual(multiline.leading.partial, "")
+        XCTAssertEqual(multiline.trailing.committed, "")
+        XCTAssertEqual(multiline.trailing.partial, "review to ten")
+    }
+
+    func testCompactSplitUltraLongSingleTokenFallback() {
+        let token = "abcdefghijklmnopqrstuvwxyz0123456789"
+        let split = LiveTickerFormatter.compactSplit(
+            stableText: "abcdefghijklmnopqrstuvwxy",
+            unstableText: "z0123456789"
+        )
+        XCTAssertEqual(split.leading.combined.count, 14)
+        XCTAssertEqual(split.trailing.combined.count, 13)
+        XCTAssertEqual(split.leading.combined + split.trailing.combined, String(token.suffix(27)))
+        XCTAssertEqual(split.leading.committed, "jklmnopqrstuvw")
+        XCTAssertEqual(split.leading.partial, "")
+        XCTAssertEqual(split.trailing.committed, "xy")
+        XCTAssertEqual(split.trailing.partial, "z0123456789")
+        XCTAssertTrue(split.leading.hasLeadingTrim)
+        XCTAssertTrue(split.trailing.hasLeadingTrim)
+    }
+
     func testContentStateDefaultMaxCharactersIsTightenedTo36() {
         let state = WhispyActivityAttributes.ContentState.from(
             stableText: "Okay quick note for Thursday: move the design review to ten, ",

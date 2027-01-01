@@ -522,6 +522,24 @@ public enum LiveTickerFormatter {
         }
     }
 
+    /// Split pair of windows for the Compact Dynamic Island live-word ribbon:
+    /// newest words enter on `trailing` (right of the camera cutout) and overflow
+    /// seamlessly into `leading` (left of the camera cutout) with zero overlap
+    /// and zero skipped gap.
+    public struct CompactSplit: Equatable, Sendable {
+        public let leading: TickerWindow
+        public let trailing: TickerWindow
+
+        public init(leading: TickerWindow, trailing: TickerWindow) {
+            self.leading = leading
+            self.trailing = trailing
+        }
+
+        public var isEmpty: Bool {
+            leading.isEmpty && trailing.isEmpty
+        }
+    }
+
     /// Slices the trailing `maxCharacters` window of `stableText + unstableText`
     /// while preserving word boundaries when possible and maintaining the exact
     /// committed-vs-partial split so streaming words render at 45% opacity.
@@ -626,6 +644,144 @@ public enum LiveTickerFormatter {
         )
     }
 
+    /// Splits normalized `stableText + unstableText` across Compact Dynamic Island's
+    /// `leading` and `trailing` slots while preserving exact committed-vs-partial styling.
+    ///
+    /// - Empty text returns empty `leading` and `trailing`.
+    /// - Short text (`<= trailingBudget`) keeps `leading` empty so the minimal status LED
+    ///   stays visible until text overflows the trailing slot.
+    /// - Longer text puts the newest `~trailingBudget` chars on `trailing` (snapping cleanly
+    ///   to a word boundary when possible) and the immediately preceding `~leadingBudget`
+    ///   chars on `leading` with zero overlap, zero gap, and cleanly trimmed boundary spaces.
+    public static func compactSplit(
+        stableText: String,
+        unstableText: String,
+        leadingBudget: Int = 14,
+        trailingBudget: Int = 13
+    ) -> CompactSplit {
+        let emptyWindow = TickerWindow(committed: "", partial: "", hasLeadingTrim: false, wordCount: 0)
+
+        let normalizedStable = collapseNewlines(stableText)
+        let normalizedUnstable = collapseNewlines(unstableText)
+        let full = normalizedStable + normalizedUnstable
+        let chars = Array(full)
+        let stableCount = normalizedStable.count
+
+        var contentStart = 0
+        while contentStart < chars.count && chars[contentStart].isWhitespace {
+            contentStart += 1
+        }
+        var contentEnd = chars.count
+        while contentEnd > contentStart && chars[contentEnd - 1].isWhitespace {
+            contentEnd -= 1
+        }
+
+        guard contentStart < contentEnd else {
+            return CompactSplit(leading: emptyWindow, trailing: emptyWindow)
+        }
+
+        let leadingMax = max(1, leadingBudget)
+        let trailingMax = max(1, trailingBudget)
+        let contentLength = contentEnd - contentStart
+
+        if contentLength <= trailingMax {
+            let (committed, partial) = slice(
+                chars: chars,
+                stableCount: stableCount,
+                fromOffset: contentStart,
+                toOffset: contentEnd
+            )
+            let trailing = TickerWindow(
+                committed: committed,
+                partial: partial,
+                hasLeadingTrim: false,
+                wordCount: countWords(in: committed + partial)
+            )
+            return CompactSplit(leading: emptyWindow, trailing: trailing)
+        }
+
+        // Choose trailing start, snapping forward to a word boundary when a whitespace
+        // boundary exists inside the trailing budget so words aren't chopped mid-letter
+        // across the camera cutout.
+        let rawTrailingStart = contentEnd - trailingMax
+        var trailingStart = rawTrailingStart
+
+        if chars[trailingStart].isWhitespace {
+            while trailingStart < contentEnd && chars[trailingStart].isWhitespace {
+                trailingStart += 1
+            }
+        } else if trailingStart > contentStart && !chars[trailingStart - 1].isWhitespace {
+            if let nextSpace = (trailingStart..<contentEnd).first(where: { chars[$0].isWhitespace }) {
+                var afterSpace = nextSpace + 1
+                while afterSpace < contentEnd && chars[afterSpace].isWhitespace {
+                    afterSpace += 1
+                }
+                if afterSpace < contentEnd {
+                    trailingStart = afterSpace
+                }
+            }
+        }
+
+        // Leading ends immediately before trailing, trimming any boundary whitespace.
+        var leadingEnd = trailingStart
+        while leadingEnd > contentStart && chars[leadingEnd - 1].isWhitespace {
+            leadingEnd -= 1
+        }
+
+        // Slice up to `leadingMax` chars immediately preceding `leadingEnd`.
+        let leadingStart: Int
+        if leadingEnd - contentStart <= leadingMax {
+            leadingStart = contentStart
+        } else {
+            let rawLeadingStart = leadingEnd - leadingMax
+            var candidate = rawLeadingStart
+            if chars[candidate].isWhitespace {
+                while candidate < leadingEnd && chars[candidate].isWhitespace {
+                    candidate += 1
+                }
+            } else if candidate > contentStart && !chars[candidate - 1].isWhitespace {
+                if let nextSpace = (candidate..<leadingEnd).first(where: { chars[$0].isWhitespace }) {
+                    var afterSpace = nextSpace + 1
+                    while afterSpace < leadingEnd && chars[afterSpace].isWhitespace {
+                        afterSpace += 1
+                    }
+                    let remaining = leadingEnd - afterSpace
+                    if remaining >= max(4, leadingMax / 3) {
+                        candidate = afterSpace
+                    }
+                }
+            }
+            leadingStart = candidate
+        }
+
+        let (leadCommitted, leadPartial) = slice(
+            chars: chars,
+            stableCount: stableCount,
+            fromOffset: leadingStart,
+            toOffset: leadingEnd
+        )
+        let (trailCommitted, trailPartial) = slice(
+            chars: chars,
+            stableCount: stableCount,
+            fromOffset: trailingStart,
+            toOffset: contentEnd
+        )
+
+        let leading = TickerWindow(
+            committed: leadCommitted,
+            partial: leadPartial,
+            hasLeadingTrim: leadingStart > contentStart,
+            wordCount: countWords(in: leadCommitted + leadPartial)
+        )
+        let trailing = TickerWindow(
+            committed: trailCommitted,
+            partial: trailPartial,
+            hasLeadingTrim: trailingStart > contentStart,
+            wordCount: countWords(in: trailCommitted + trailPartial)
+        )
+        return CompactSplit(leading: leading, trailing: trailing)
+    }
+
     public static func countWords(in text: String) -> Int {
         text.split { $0.isWhitespace || $0.isNewline }.count
     }
@@ -649,6 +805,21 @@ public enum LiveTickerFormatter {
 
         let committed = String(full[startIdx..<splitIdx])
         let partial = String(full[splitIdx..<full.endIndex])
+        return (committed, partial)
+    }
+
+    private static func slice(
+        chars: [Character],
+        stableCount: Int,
+        fromOffset startOffset: Int,
+        toOffset endOffset: Int
+    ) -> (committed: String, partial: String) {
+        let clampedStart = min(max(0, startOffset), chars.count)
+        let clampedEnd = min(max(clampedStart, endOffset), chars.count)
+        let splitOffset = max(clampedStart, min(stableCount, clampedEnd))
+
+        let committed = String(chars[clampedStart..<splitOffset])
+        let partial = String(chars[splitOffset..<clampedEnd])
         return (committed, partial)
     }
 }

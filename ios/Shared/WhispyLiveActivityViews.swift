@@ -299,34 +299,65 @@ public struct DynamicIslandExpandedBottomView: View {
 }
 
 public struct DynamicIslandCompactLeadingView: View {
+    public static let compactFixedWidth: CGFloat = DynamicIslandCompactTrailingView.compactFixedWidth
+
+    public let committed: String
+    public let partial: String
     public let audioLevel: Float
     public let isRecording: Bool
+    public let isFinalizing: Bool
     public let wavePhase: Double
 
     public init(
+        committed: String = "",
+        partial: String = "",
         audioLevel: Float = 0,
         isRecording: Bool = true,
+        isFinalizing: Bool = false,
         wavePhase: Double = 0
     ) {
+        self.committed = committed
+        self.partial = partial
         self.audioLevel = audioLevel
         self.isRecording = isRecording
+        self.isFinalizing = isFinalizing
         self.wavePhase = wavePhase
     }
 
     public var body: some View {
-        BreathGlyphView(
-            strokeColor: WhispyTheme.liveBone,
-            dotColor: isRecording ? WhispyTheme.liveEmber : WhispyTheme.ready,
-            lineWidth: 1.5,
-            dotSize: 3.5,
-            amplitudeScale: LiveActivityPresentation.breathAmplitude(
-                for: audioLevel,
-                isRecording: isRecording
-            ),
-            phase: CGFloat(wavePhase),
-            steps: BreathGeometry.liveActivitySteps
+        let split = LiveTickerFormatter.compactSplit(
+            stableText: committed,
+            unstableText: partial
         )
-        .frame(width: 24, height: 12)
+        if !split.leading.isEmpty {
+            Color.clear
+                .frame(width: Self.compactFixedWidth, height: 18)
+                .overlay(alignment: .trailing) {
+                    (Text(split.leading.committed).foregroundColor(WhispyTheme.liveBone)
+                        + Text(split.leading.partial).foregroundColor(WhispyTheme.liveBone.opacity(0.72)))
+                        .font(.system(size: 12.5, weight: .medium, design: .serif))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .contentTransition(.identity)
+                }
+                .clipped()
+                .mask(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0.0),
+                            .init(color: .black, location: 0.38),
+                            .init(color: .black, location: 1.0),
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+        } else {
+            SignalLED(
+                color: isRecording ? WhispyTheme.liveEmber : WhispyTheme.ready,
+                size: 6
+            )
+        }
     }
 }
 
@@ -359,17 +390,19 @@ public struct DynamicIslandCompactTrailingView: View {
         self.finalElapsedSeconds = finalElapsedSeconds
     }
 
-    private var compactWindow: LiveTickerFormatter.TickerWindow {
-        LiveTickerFormatter.compactWindow(
+    private var compactSplit: LiveTickerFormatter.CompactSplit {
+        LiveTickerFormatter.compactSplit(
             stableText: committed,
-            unstableText: partial,
-            maxCharacters: Self.compactMaxCharacters
+            unstableText: partial
         )
     }
 
     public var body: some View {
-        let window = compactWindow
+        let split = compactSplit
+        let window = split.trailing
         if !window.isEmpty {
+            let leadingFadeColor: Color = split.leading.isEmpty ? .clear : .black.opacity(0.65)
+            let leadingFadeEnd: CGFloat = split.leading.isEmpty ? 0.06 : 0.18
             Color.clear
                 .frame(width: Self.compactFixedWidth, height: 18)
                 .overlay(alignment: .trailing) {
@@ -393,8 +426,8 @@ public struct DynamicIslandCompactTrailingView: View {
                 .mask(
                     LinearGradient(
                         stops: [
-                            .init(color: .clear, location: 0.0),
-                            .init(color: .black, location: 0.22),
+                            .init(color: leadingFadeColor, location: 0.0),
+                            .init(color: .black, location: leadingFadeEnd),
                             .init(color: .black, location: 1.0),
                         ],
                         startPoint: .leading,

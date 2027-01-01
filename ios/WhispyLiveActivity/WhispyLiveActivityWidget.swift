@@ -53,8 +53,11 @@ struct WhispyLiveActivityWidget: Widget {
                 }
             } compactLeading: {
                 DynamicIslandCompactLeadingView(
+                    committed: context.state.committedTail,
+                    partial: context.state.partialTail,
                     audioLevel: context.state.audioLevel,
                     isRecording: context.state.isRecording,
+                    isFinalizing: context.state.isFinalizing,
                     wavePhase: context.state.wavePhase
                 )
             } compactTrailing: {

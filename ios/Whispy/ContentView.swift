@@ -1559,8 +1559,11 @@ private struct DebugShowcaseHostView: View {
     private var compactDynamicIslandPreviewPill: some View {
         HStack(spacing: 0) {
             DynamicIslandCompactLeadingView(
+                committed: previewCommitted,
+                partial: previewPartial,
                 audioLevel: previewAudioLevel,
                 isRecording: true,
+                isFinalizing: false,
                 wavePhase: previewWavePhase
             )
             .padding(.leading, 14)
@@ -1569,12 +1572,13 @@ private struct DebugShowcaseHostView: View {
                 startedAt: previewStartedAt,
                 committed: previewCommitted,
                 partial: previewPartial,
-                isRecording: true
+                isRecording: true,
+                isFinalizing: false
             )
             .padding(.trailing, 14)
         }
         .frame(height: 37)
-        .frame(width: 248)
+        .frame(width: 308)
         .background(WhispyTheme.liveBlack)
         .clipShape(Capsule())
         .overlay(
