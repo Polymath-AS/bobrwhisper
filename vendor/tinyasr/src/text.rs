@@ -231,10 +231,16 @@ pub fn end_mark(lang: &crate::model::LangInfo) -> char {
     lang.full_stop
 }
 
+/// Whether a language code is English (`"en"`, `"en-US"`, `"en_GB"`, case-insensitive).
+pub(crate) fn is_english(code: &str) -> bool {
+    code.split(['-', '_']).next().is_some_and(|base| base.eq_ignore_ascii_case("en"))
+}
+
 /// The quote marks as the language writes them: the model writes « » (two shared tokens), shown as the model file
-/// says for the language (Khmer: “ ”).
+/// says for the language (Khmer: “ ”; English defaults to ASCII " " when the model file leaves `lang.K.quotes` unset).
 pub fn show_quotes(w: String, lang: &crate::model::LangInfo) -> String {
-    match lang.quotes {
+    let quotes = lang.quotes.or_else(|| if is_english(&lang.code) { Some(('"', '"')) } else { None });
+    match quotes {
         Some((a, b)) if w.contains(['«', '»']) => w.replace('«', a.encode_utf8(&mut [0; 4])).replace('»', b.encode_utf8(&mut [0; 4])),
         _ => w,
     }
@@ -342,5 +348,21 @@ mod tests {
         zh.ends = "。？！".into();
         zh.trim = "，、；：".into();
         assert!(is_end("好的。", &zh) && !is_end("好的。", &ru) && trim_trail("然后，", &zh) == "然后");
+    }
+
+    #[test]
+    fn english_guillemets_remap_to_ascii_quotes() {
+        let en = LangInfo::new("en");
+        let en_us = LangInfo::new("en-US");
+        let ru = LangInfo::new("ru");
+        let mut km = LangInfo::new("km");
+        km.quotes = Some(('“', '”'));
+
+        assert_eq!(show_quotes("«grampled»".into(), &en), "\"grampled\"");
+        assert_eq!(show_quotes("«hello»,".into(), &en_us), "\"hello\",");
+        assert_eq!(show_quotes("plain".into(), &en), "plain");
+        // Russian keeps « »; Khmer uses its model-defined curly quotes.
+        assert_eq!(show_quotes("«привет»".into(), &ru), "«привет»");
+        assert_eq!(show_quotes("«សួស្តី»".into(), &km), "“សួស្តី”");
     }
 }

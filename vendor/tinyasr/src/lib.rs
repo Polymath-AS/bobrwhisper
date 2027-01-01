@@ -160,6 +160,48 @@ pub struct Files<'a> {
     pub vad: &'a [u8],
 }
 
+/// Bounds simultaneous heavy inference passes sharing one `Models` instance so oversubscribed
+/// concurrency (e.g. T=8 callers x 4 GCD workers) saturates CPU cores without multiplying peak
+/// activation working-set memory and macOS/iOS malloc magazines by N.
+#[cfg(feature = "std")]
+struct PassGate {
+    in_flight: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+    limit: usize,
+}
+
+#[cfg(feature = "std")]
+struct PassPermit<'a>(&'a PassGate);
+
+#[cfg(feature = "std")]
+impl Drop for PassPermit<'_> {
+    fn drop(&mut self) {
+        let mut n = self.0.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        *n = n.saturating_sub(1);
+        self.0.cv.notify_one();
+    }
+}
+
+#[cfg(feature = "std")]
+impl PassGate {
+    fn new(limit: usize) -> Self {
+        Self {
+            in_flight: std::sync::Mutex::new(0),
+            cv: std::sync::Condvar::new(),
+            limit: limit.max(1),
+        }
+    }
+
+    fn acquire(&self) -> PassPermit<'_> {
+        let mut n = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= self.limit {
+            n = self.cv.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+        PassPermit(self)
+    }
+}
+
 /// The loaded models; read-only, so one instance can serve several sessions.
 pub struct Models {
     asr: model::Model,
@@ -167,16 +209,21 @@ pub struct Models {
     pub(crate) para: Option<tinypar::TinyPar>,
     #[cfg(feature = "std")]
     exec: Option<alloc::sync::Arc<par::Exec>>,
+    #[cfg(feature = "std")]
+    gate: PassGate,
 }
 
 impl Models {
     pub fn load(f: Files) -> Result<Models, &'static str> {
+        let _pool_guard = pool::enter();
         Ok(Models {
-            asr: crate::model::Model::from_bytes(f.asr)?,
+            asr: par::with_load_threads(|| crate::model::Model::from_bytes(f.asr))?,
             vad: Vad::from_onnx(f.vad)?,
             para: None,
             #[cfg(feature = "std")]
             exec: None,
+            #[cfg(feature = "std")]
+            gate: PassGate::new(4),
         })
     }
 
@@ -184,12 +231,14 @@ impl Models {
     /// file is never held in RAM alongside the packed model.
     #[cfg(feature = "std")]
     pub fn load_file(asr: impl AsRef<std::path::Path>, vad: impl AsRef<std::path::Path>) -> Result<Models, &'static str> {
+        let _pool_guard = pool::enter();
         let vad_bytes = std::fs::read(vad).map_err(|_| "vad file: cannot read")?;
         Ok(Models {
-            asr: crate::model::Model::from_file(asr.as_ref())?,
+            asr: par::with_load_threads(|| crate::model::Model::from_file(asr.as_ref()))?,
             vad: Vad::from_onnx(&vad_bytes)?,
             para: None,
             exec: None,
+            gate: PassGate::new(4),
         })
     }
 
@@ -233,6 +282,8 @@ impl Models {
 
     /// Runs `body` with this instance's threads.
     fn with_threads<R>(&self, body: impl FnOnce() -> R) -> R {
+        #[cfg(feature = "std")]
+        let _permit = self.gate.acquire();
         let _pool_guard = pool::enter();
         #[cfg(feature = "std")]
         let r = par::enter(self.exec.as_ref(), body);

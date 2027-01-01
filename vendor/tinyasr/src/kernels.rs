@@ -1324,12 +1324,24 @@ pub fn map(x: &mut [f32], f: impl Fn(f32) -> f32) {
     vector(#[inline(always)] || x.iter_mut().for_each(|v| *v = f(*v)));
 }
 
-/// log(sum(e^v)) of v with its maximum m (the exponentials vectorized, summed in order).
+/// log(sum(e^v)) of v with its maximum m (the exponentials vectorized, summed in order, zero heap allocations).
 #[inline(always)]
 pub fn log_sum_exp(v: &[f32], m: f32) -> f32 {
-    let mut e = vec![0f32; v.len()];
-    vector(#[inline(always)] || e.iter_mut().zip(v).for_each(|(e, x)| *e = exp(x - m)));
-    m + e.iter().sum::<f32>().ln()
+    let sum = vector(#[inline(always)] || {
+        let mut sum = 0.0f32;
+        let mut buf = [0.0f32; 256];
+        for chunk in v.chunks(buf.len()) {
+            let e = &mut buf[..chunk.len()];
+            for (dst, &x) in e.iter_mut().zip(chunk) {
+                *dst = exp(x - m);
+            }
+            for &val in e.iter() {
+                sum += val;
+            }
+        }
+        sum
+    });
+    m + sum.ln()
 }
 
 #[inline(always)]
@@ -1582,37 +1594,57 @@ struct Act {
 impl Quant {
     /// From codes (int8 values, or int4 in -8..=7) and the scale of each (row, group); `group` divides k and is a
     /// multiple of 16.
-    pub fn new(n: usize, k: usize, group: usize, int4: bool, code: impl Fn(usize, usize) -> i8, scale: impl Fn(usize, usize) -> f32) -> Quant {
+    pub fn new(n: usize, k: usize, group: usize, int4: bool, code: impl Fn(usize, usize) -> i8 + Sync, scale: impl Fn(usize, usize) -> f32 + Sync) -> Quant {
         let lay = if path() == Path::Dot { Lay::Dot4 } else { Lay::Pair };
         Quant::with_layout(n, k, group, int4, lay, code, scale)
     }
 
     /// `lay`: the layout of the path that will multiply it.
-    fn with_layout(n: usize, k: usize, group: usize, int4: bool, lay: Lay, code: impl Fn(usize, usize) -> i8, scale: impl Fn(usize, usize) -> f32) -> Quant {
+    fn with_layout(n: usize, k: usize, group: usize, int4: bool, lay: Lay, code: impl Fn(usize, usize) -> i8 + Sync, scale: impl Fn(usize, usize) -> f32 + Sync) -> Quant {
         assert!(n > 0 && group > 0 && group % 16 == 0 && k % group == 0);
         let wd = lay.width();
         let pb = k * wd / if int4 { 2 } else { 1 };
         let ng = k / group;
         let np = n.div_ceil(wd);
         let mut w = vec![0u8; np * pb];
-        let mut s = crate::pool::zeros(np * ng * wd);
+        let mut s = vec![0.0f32; np * ng * wd];
+        let div = if int4 { 16.0 } else { 1.0 };
         for j in 0..n {
             let (jp, o) = (j / wd, j % wd);
-            for kk in 0..k {
-                let v = code(j, kk);
-                let (b, hi) = place(lay, int4, o, kk);
-                if int4 {
-                    debug_assert!((-8..=7).contains(&v));
-                    let nib = v as u8 & 15;
-                    w[jp * pb + b] |= if hi { nib << 4 } else { nib };
-                } else {
-                    w[jp * pb + b] = v as u8;
-                }
-            }
             for c in 0..ng {
-                s[(jp * ng + c) * wd + o] = scale(j, c) / if int4 { 16.0 } else { 1.0 };
+                s[(jp * ng + c) * wd + o] = scale(j, c) / div;
             }
         }
+        let p_blk = crate::par::block_rows(np, 16);
+        let work = n.saturating_mul(k).saturating_mul(8);
+        crate::par::chunks_mut(&mut w, p_blk * pb, work, |blk, w_chunk| {
+            let jp0 = blk * p_blk;
+            let jp_cnt = w_chunk.len() / pb;
+            for local_p in 0..jp_cnt {
+                let jp = jp0 + local_p;
+                let dst = &mut w_chunk[local_p * pb..(local_p + 1) * pb];
+                let j0 = jp * wd;
+                let j1 = (j0 + wd).min(n);
+                for j in j0..j1 {
+                    let o = j - j0;
+                    if int4 {
+                        for kk in 0..k {
+                            let v = code(j, kk);
+                            debug_assert!((-8..=7).contains(&v));
+                            let (b, hi) = place(lay, true, o, kk);
+                            let nib = v as u8 & 15;
+                            dst[b] |= if hi { nib << 4 } else { nib };
+                        }
+                    } else {
+                        for kk in 0..k {
+                            let v = code(j, kk);
+                            let (b, _) = place(lay, false, o, kk);
+                            dst[b] = v as u8;
+                        }
+                    }
+                }
+            }
+        });
         Quant { n, k, group, int4, lay, w, s }
     }
 
@@ -1697,23 +1729,34 @@ impl Quant {
         let threads = crate::par::threads();
         if threads > 1 && pairs.div_ceil(mbp) < 2 * threads && np >= 2 * threads && work >= crate::par::MIN_WORK {
             // few rows (streaming chunks, decoding): groups of output panels instead, one task each, into their own
-            // columns
+            // columns (m == 1 writes directly into `out`; m > 1 reuses a single pooled buffer on the calling thread)
             let act = if wide { pack_act16(a, m / 2, k, g) } else { pack_act(a, m, k, g) };
             let pg = np.div_ceil(4 * threads);
-            let parts = crate::par::map(np.div_ceil(pg), work, |grp| {
-                let (jp0, jp1) = (grp * pg, (grp * pg + pg).min(np));
-                let w = (jp1 - jp0) * 8;
-                let mut o = vec![0f32; m * w];
-                self.block(path, &act, 0, pairs, m, jp0, jp1, bias, &mut o, 0, jp0 * 8, w);
-                o
-            });
-            for (grp, o) in parts.iter().enumerate() {
-                let j0 = grp * pg * 8;
-                let w = o.len() / m;
-                let c = w.min(n - j0);
-                for r in 0..m {
-                    out[r * n + j0..r * n + j0 + c].copy_from_slice(&o[r * w..r * w + c]);
+            if m == 1 {
+                crate::par::chunks_mut(&mut out, pg * 8, work, |grp, o| {
+                    let (jp0, jp1) = (grp * pg, (grp * pg + pg).min(np));
+                    let w = o.len();
+                    self.block(path, &act, 0, pairs, 1, jp0, jp1, bias, o, 0, jp0 * 8, w);
+                });
+            } else {
+                let mut tmp = crate::pool::any(m * np * 8);
+                crate::par::chunks_mut(&mut tmp, m * pg * 8, work, |grp, o| {
+                    let (jp0, jp1) = (grp * pg, (grp * pg + pg).min(np));
+                    let w = (jp1 - jp0) * 8;
+                    self.block(path, &act, 0, pairs, m, jp0, jp1, bias, o, 0, jp0 * 8, w);
+                });
+                let n_grp = np.div_ceil(pg);
+                for grp in 0..n_grp {
+                    let (jp0, jp1) = (grp * pg, (grp * pg + pg).min(np));
+                    let j0 = jp0 * 8;
+                    let w = (jp1 - jp0) * 8;
+                    let c = w.min(n - j0);
+                    let src = &tmp[grp * m * pg * 8..grp * m * pg * 8 + m * w];
+                    for r in 0..m {
+                        out[r * n + j0..r * n + j0 + c].copy_from_slice(&src[r * w..r * w + c]);
+                    }
                 }
+                crate::pool::give(tmp);
             }
             crate::pool::give_i8(act.q);
             crate::pool::give(act.s);
@@ -1995,20 +2038,31 @@ impl Quant {
         if threads > 1 && m.div_ceil(mb) < 2 * threads && np >= 2 * threads && work >= crate::par::MIN_WORK {
             let (q, sa) = if wide { pack_rows16(a, m / 2, k, g) } else { pack_rows(a, m, k, g) };
             let pg = np.div_ceil(4 * threads);
-            let parts = crate::par::map(np.div_ceil(pg), work, |grp| {
-                let (jp0, jp1) = (grp * pg, (grp * pg + pg).min(np));
-                let w = (jp1 - jp0) * 8;
-                let mut o = vec![0f32; m * w];
-                self.block4(&q, &sa, m, jp0, jp1, bias, &mut o, jp0 * 8, w);
-                o
-            });
-            for (grp, o) in parts.iter().enumerate() {
-                let j0 = grp * pg * 8;
-                let w = o.len() / m;
-                let c = w.min(n - j0);
-                for r in 0..m {
-                    out[r * n + j0..r * n + j0 + c].copy_from_slice(&o[r * w..r * w + c]);
+            if m == 1 {
+                crate::par::chunks_mut(&mut out, pg * 8, work, |grp, o| {
+                    let (jp0, jp1) = (grp * pg, (grp * pg + pg).min(np));
+                    let w = o.len();
+                    self.block4(&q, &sa, 1, jp0, jp1, bias, o, jp0 * 8, w);
+                });
+            } else {
+                let mut tmp = crate::pool::any(m * np * 8);
+                crate::par::chunks_mut(&mut tmp, m * pg * 8, work, |grp, o| {
+                    let (jp0, jp1) = (grp * pg, (grp * pg + pg).min(np));
+                    let w = (jp1 - jp0) * 8;
+                    self.block4(&q, &sa, m, jp0, jp1, bias, o, jp0 * 8, w);
+                });
+                let n_grp = np.div_ceil(pg);
+                for grp in 0..n_grp {
+                    let (jp0, jp1) = (grp * pg, (grp * pg + pg).min(np));
+                    let j0 = jp0 * 8;
+                    let w = (jp1 - jp0) * 8;
+                    let c = w.min(n - j0);
+                    let src = &tmp[grp * m * pg * 8..grp * m * pg * 8 + m * w];
+                    for r in 0..m {
+                        out[r * n + j0..r * n + j0 + c].copy_from_slice(&src[r * w..r * w + c]);
+                    }
                 }
+                crate::pool::give(tmp);
             }
             crate::pool::give_i8(q);
             crate::pool::give(sa);
@@ -3967,7 +4021,7 @@ impl QuantF {
     /// On aarch64 with an integer kernel (`path`), the product runs on it with the activations at 16-bit precision
     /// (`Quant::gemm_wide`: within ~1e-4 of the f32 product relative to the row's largest term, 3-7x faster) and the
     /// weights are stored for it alone.
-    pub fn new(n: usize, k: usize, code: impl Fn(usize, usize) -> i8, scale: impl Fn(usize) -> f32) -> QuantF {
+    pub fn new(n: usize, k: usize, code: impl Fn(usize, usize) -> i8 + Sync, scale: impl Fn(usize) -> f32 + Sync) -> QuantF {
         let int = (cfg!(target_arch = "aarch64") || cfg!(all(target_arch = "arm", any(target_os = "android", target_os = "linux"))))
             && matches!(path(), Path::Neon | Path::Dot | Path::Mmla)
             && k % 16 == 0;
@@ -3975,7 +4029,7 @@ impl QuantF {
     }
 
     /// `wide`: for the integer kernels (see `new`); else multiplied in f32.
-    fn new_as(n: usize, k: usize, wide: bool, code: impl Fn(usize, usize) -> i8, scale: impl Fn(usize) -> f32) -> QuantF {
+    fn new_as(n: usize, k: usize, wide: bool, code: impl Fn(usize, usize) -> i8 + Sync, scale: impl Fn(usize) -> f32 + Sync) -> QuantF {
         if wide {
             return QuantF { n, k, q: Vec::new(), s: Vec::new(), wide: Some(Quant::new(n, k, k, false, code, |j, _| scale(j))) };
         }

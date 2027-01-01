@@ -147,9 +147,14 @@ const char *tinyasr_session_finish(tinyasr_session *s);
 const char *tinyasr_session_lang(const tinyasr_session *s); /* the model's code for the session's language (valid while the models are loaded) */
 /* Context biasing from raw text (any may be NULL/empty): chat/contact title (highest priority), chat description/bio,
  * media caption. Common 1-piece words are filtered out automatically using the model's BPE vocabulary.
- * score <= 0 uses the default (1.5). Passing all NULL/empty clears biasing. */
+ * score <= 0 uses the default (1.3). Passing all NULL/empty clears biasing. */
 void tinyasr_session_set_context(tinyasr_session *s, const char *title, const char *description,
                                  const char *caption, float score);
+/* Context biasing from explicit hotword phrases (e.g. product names, dictionary terms).
+ * phrases: array of phrase_count NUL-terminated UTF-8 strings (NULL/empty entries skipped).
+ * score <= 0 uses the default (1.3). Passing NULL or phrase_count == 0 clears biasing. */
+void tinyasr_session_set_context_phrases(tinyasr_session *s, const char *const *phrases, size_t phrase_count,
+                                         float score);
 /* Override Silero VAD hysteresis thresholds for this session (speech starts above vad_on and ends at or below vad_off).
  * Non-finite or <= 0 vad_on restores the model's built-in defaults; non-finite or <= 0 vad_off uses 0.7 * vad_on. */
 void tinyasr_session_set_vad(tinyasr_session *s, float vad_on, float vad_off);
@@ -163,6 +168,9 @@ void tinyasr_session_free(tinyasr_session *s);
 tinyasr_file *tinyasr_file_new(const tinyasr_models *m, const char *lang, uint32_t beam, char *err, size_t err_len);
 void tinyasr_file_set_context(tinyasr_file *f, const char *title, const char *description,
                               const char *caption, float score);
+/* Context biasing from explicit hotword phrases (same semantics as tinyasr_session_set_context_phrases). */
+void tinyasr_file_set_context_phrases(tinyasr_file *f, const char *const *phrases, size_t phrase_count,
+                                      float score);
 /* Override Silero VAD hysteresis thresholds for this file transcription (same semantics as tinyasr_session_set_vad). */
 void tinyasr_file_set_vad(tinyasr_file *f, float vad_on, float vad_off);
 void tinyasr_file_push(tinyasr_file *f, const float *pcm, size_t n);

@@ -41,6 +41,23 @@ unsafe fn text<'a>(p: *const c_char) -> &'a str {
     unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("")
 }
 
+/// Convert a C array of `n` NUL-terminated strings into a `Vec<&str>`, skipping NULL/empty entries.
+/// # Safety: `ptr` is null or points to `n` valid `const char *` (each null or NUL-terminated).
+unsafe fn c_str_list<'a>(ptr: *const *const c_char, n: usize) -> Vec<&'a str> {
+    if ptr.is_null() || n == 0 {
+        return Vec::new();
+    }
+    let raw = unsafe { core::slice::from_raw_parts(ptr, n) };
+    let mut out = Vec::with_capacity(n);
+    for &p in raw {
+        let s = unsafe { text(p) }.trim();
+        if !s.is_empty() {
+            out.push(s);
+        }
+    }
+    out
+}
+
 /// The reason of a failure, NUL-terminated, cut to fit (at a character's start).
 /// # Safety: err is null or has err_len bytes.
 unsafe fn put_err(e: &str, err: *mut c_char, err_len: usize) {
@@ -468,7 +485,7 @@ pub unsafe extern "C" fn tinyasr_session_lang(s: *const CSession) -> *const c_ch
 /// Set context biasing for a live session's full-context re-decodes from raw text (any may be NULL/empty):
 /// `title` (highest priority: chat/contact/channel name), `description` (chat description / user bio),
 /// `caption` (media caption). Common 1-piece words are automatically filtered out using the model's BPE vocabulary.
-/// `score <= 0` uses the default (`1.5`). Passing all NULL/empty clears biasing.
+/// `score <= 0` uses the default (`1.3`). Passing all NULL/empty clears biasing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_session_set_context(
     s: *mut CSession,
@@ -484,6 +501,24 @@ pub unsafe extern "C" fn tinyasr_session_set_context(
     let (t, d, c) = unsafe { (text(title), text(description), text(caption)) };
     let sources = [(t, 2.0f32), (c, 1.3f32), (d, 1.0f32)];
     s.s.set_context(&sources, score);
+}
+
+/// Set context biasing for a live session's full-context re-decodes from explicit hotword phrases.
+/// `phrases`: pointer to `phrase_count` NUL-terminated UTF-8 C strings (NULL/empty entries skipped).
+/// `score <= 0` uses the default (`1.3`). Passing NULL or `phrase_count == 0` clears biasing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_session_set_context_phrases(
+    s: *mut CSession,
+    phrases: *const *const c_char,
+    phrase_count: usize,
+    score: f32,
+) {
+    // SAFETY: s is null or came from tinyasr_session_new; phrases is null or points to phrase_count C string pointers.
+    let Some(s) = (unsafe { s.as_mut() }) else {
+        return;
+    };
+    let list = unsafe { c_str_list(phrases, phrase_count) };
+    s.s.set_context_phrases(&list, score);
 }
 
 /// Override Silero VAD hysteresis thresholds for a live session.
@@ -526,7 +561,7 @@ pub unsafe extern "C" fn tinyasr_file_new(m: *const Models, lang: *const c_char,
 /// Set context biasing for a file transcription from raw text (any may be NULL/empty):
 /// `title` (highest priority: chat/contact/channel name), `description` (chat description / user bio),
 /// `caption` (video caption). Common 1-piece words are automatically filtered out using the model's BPE vocabulary.
-/// `score <= 0` uses the default (`1.5`). Passing all NULL/empty clears biasing.
+/// `score <= 0` uses the default (`1.3`). Passing all NULL/empty clears biasing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_file_set_context(
     f: *mut CFile,
@@ -542,6 +577,24 @@ pub unsafe extern "C" fn tinyasr_file_set_context(
     let (t, d, c) = unsafe { (text(title), text(description), text(caption)) };
     let sources = [(t, 2.0f32), (c, 1.3f32), (d, 1.0f32)];
     f.f.set_context(&sources, score);
+}
+
+/// Set context biasing for a file transcription from explicit hotword phrases.
+/// `phrases`: pointer to `phrase_count` NUL-terminated UTF-8 C strings (NULL/empty entries skipped).
+/// `score <= 0` uses the default (`1.3`). Passing NULL or `phrase_count == 0` clears biasing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_file_set_context_phrases(
+    f: *mut CFile,
+    phrases: *const *const c_char,
+    phrase_count: usize,
+    score: f32,
+) {
+    // SAFETY: f is null or came from tinyasr_file_new; phrases is null or points to phrase_count C string pointers.
+    let Some(f) = (unsafe { f.as_mut() }) else {
+        return;
+    };
+    let list = unsafe { c_str_list(phrases, phrase_count) };
+    f.f.set_context_phrases(&list, score);
 }
 
 /// Override Silero VAD hysteresis thresholds for a file transcription.
@@ -637,5 +690,25 @@ mod tests {
             got,
             r#"[{"type":"commit","words":[{"text":"hi\u0009\"\\\n","start":0.00,"end":1.24,"join":true}]},{"type":"eou","at":12.34,"p":0.988}]"#
         );
+    }
+
+    #[test]
+    fn set_context_phrases_ffi_handles_null_and_filters_empty() {
+        let p0 = b"Whispy\0".as_ptr() as *const c_char;
+        let p1 = b"   \0".as_ptr() as *const c_char;
+        let p2 = b"TinyASR\0".as_ptr() as *const c_char;
+        let arr = [p0, core::ptr::null(), p1, p2];
+        // SAFETY: arr contains valid NUL-terminated C string pointers and a null entry.
+        let parsed = unsafe { c_str_list(arr.as_ptr(), arr.len()) };
+        assert_eq!(parsed, vec!["Whispy", "TinyASR"]);
+        assert!(unsafe { c_str_list(core::ptr::null(), 3) }.is_empty());
+        assert!(unsafe { c_str_list(arr.as_ptr(), 0) }.is_empty());
+        // Null session / file pointers must be safe no-ops.
+        unsafe {
+            tinyasr_session_set_context_phrases(core::ptr::null_mut(), arr.as_ptr(), arr.len(), 1.8);
+            tinyasr_file_set_context_phrases(core::ptr::null_mut(), arr.as_ptr(), arr.len(), 1.8);
+            tinyasr_session_set_context_phrases(core::ptr::null_mut(), core::ptr::null(), 0, 0.0);
+            tinyasr_file_set_context_phrases(core::ptr::null_mut(), core::ptr::null(), 0, 0.0);
+        }
     }
 }

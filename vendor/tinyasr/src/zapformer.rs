@@ -734,7 +734,7 @@ pub struct ZapEncoder {
     pub d0: usize,
     pub enc_dim: usize,
     ds_max: usize,
-    out_ds: usize,
+    pub out_ds: usize,
 }
 
 impl ZapEncoder {

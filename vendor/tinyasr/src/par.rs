@@ -182,31 +182,177 @@ mod imp {
         let _r = Restore(swap(None)); // tasks run single-threaded inside
         match &*ex {
             Exec::Pool(p) => p.run(n, f),
-            Exec::Host(h, _) => h(n, f),
+            Exec::Host(h, max_t) => {
+                let workers = n.min(*max_t);
+                if workers < n {
+                    let next = AtomicUsize::new(0);
+                    h(workers, &|_| loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        f(i);
+                    });
+                } else {
+                    h(n, f);
+                }
+            }
         }
+    }
+
+    /// Runs `body` with a lightweight load-time parallel executor (Apple GCD `dispatch_apply_f`)
+    /// when no executor is already active on this thread, speeding up weight repacking at cold load.
+    #[allow(unsafe_code)]
+    pub fn with_load_threads<R>(body: impl FnOnce() -> R) -> R {
+        if threads() > 1 {
+            return body();
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            use core::ffi::c_void;
+            unsafe extern "C" {
+                fn dispatch_apply_f(
+                    iterations: usize,
+                    queue: *const c_void,
+                    context: *mut c_void,
+                    work: unsafe extern "C" fn(*mut c_void, usize),
+                );
+            }
+            let n_threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(4));
+            if n_threads <= 1 {
+                return body();
+            }
+            let host: ParallelFor = Box::new(|n, task: &(dyn Fn(usize) + Sync)| {
+                unsafe extern "C" fn tramp(ctx: *mut c_void, i: usize) {
+                    // SAFETY: `ctx` points to `&task` below and stays alive until `dispatch_apply_f` returns.
+                    let task = unsafe { &*(ctx as *const &(dyn Fn(usize) + Sync)) };
+                    task(i);
+                }
+                let ctx = &task as *const &(dyn Fn(usize) + Sync) as *mut c_void;
+                // SAFETY: DISPATCH_APPLY_AUTO is NULL; `dispatch_apply_f` runs `tramp(ctx, i)` once
+                // for each `i in 0..n` and blocks until all iterations complete.
+                unsafe { dispatch_apply_f(n, core::ptr::null(), ctx, tramp) };
+            });
+            let exec = Arc::new(Exec::Host(host, n_threads));
+            return enter(Some(&exec), body);
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        body()
     }
 
     /// f(i, chunk i) for the chunks of `out` (`len` values each, the last one shorter), in parallel when the current
     /// executor has threads and the step (`work` in all) is worth it.
+    #[allow(unsafe_code)]
     pub fn chunks_mut<T: Send>(out: &mut [T], len: usize, work: usize, f: impl Fn(usize, &mut [T]) + Sync) {
-        if work < super::MIN_WORK || out.len() <= len || threads() < 2 {
-            out.chunks_mut(len.max(1)).enumerate().for_each(|(i, c)| f(i, c));
+        let step = len.max(1);
+        if work < super::MIN_WORK || out.len() <= step || threads() < 2 {
+            out.chunks_mut(step).enumerate().for_each(|(i, c)| f(i, c));
             return;
         }
-        // one lock per chunk, each taken once: disjoint &mut access, checked by the compiler
-        let parts: Vec<Mutex<&mut [T]>> = out.chunks_mut(len.max(1)).map(Mutex::new).collect();
-        run(parts.len(), &|i| f(i, &mut parts[i].lock().unwrap_or_else(|e| e.into_inner())));
+        struct Ptr<T>(*mut T);
+        // SAFETY: `run` invokes the closure once per unique chunk index `i in 0..n` and waits for all
+        // tasks to finish before returning; each chunk owns a disjoint subslice of `out`.
+        unsafe impl<T: Send> Sync for Ptr<T> {}
+        impl<T> Ptr<T> {
+            fn get(&self) -> *mut T {
+                self.0
+            }
+        }
+        let total = out.len();
+        let n = total.div_ceil(step);
+        let base = Ptr(out.as_mut_ptr());
+        run(n, &|i| {
+            let start = i * step;
+            let count = (total - start).min(step);
+            // SAFETY: `[start..start + count)` is within `out` and strictly disjoint across `i in 0..n`.
+            let chunk = unsafe { core::slice::from_raw_parts_mut(base.get().add(start), count) };
+            f(i, chunk);
+        });
     }
 
     /// [f(0), .., f(n - 1)], in parallel when the current executor has threads and the step (`work` in all) is
     /// worth it.
+    #[allow(unsafe_code)]
     pub fn map<T: Send>(n: usize, work: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
         if work < super::MIN_WORK || n < 2 || threads() < 2 {
             return (0..n).map(f).collect();
         }
-        let slots: Vec<Mutex<Option<T>>> = (0..n).map(|_| Mutex::new(None)).collect();
-        run(n, &|i| *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(f(i)));
-        slots.into_iter().map(|s| s.into_inner().unwrap_or_else(|e| e.into_inner()).expect("every task ran")).collect()
+        use core::mem::MaybeUninit;
+        let mut slots: Vec<MaybeUninit<T>> = Vec::with_capacity(n);
+        // SAFETY: `MaybeUninit<T>` does not require initialization.
+        unsafe { slots.set_len(n) };
+        struct Ptr<T>(*mut MaybeUninit<T>);
+        // SAFETY: each task index `i in 0..n` writes only to its own unique slot `i`.
+        unsafe impl<T: Send> Sync for Ptr<T> {}
+        impl<T> Ptr<T> {
+            fn get(&self) -> *mut MaybeUninit<T> {
+                self.0
+            }
+        }
+        enum Written {
+            Mask(AtomicU64),
+            Flags(Vec<AtomicBool>),
+        }
+        impl Written {
+            fn new(n: usize) -> Self {
+                if n <= 64 {
+                    Written::Mask(AtomicU64::new(0))
+                } else {
+                    Written::Flags((0..n).map(|_| AtomicBool::new(false)).collect())
+                }
+            }
+            fn mark(&self, i: usize) {
+                match self {
+                    Written::Mask(m) => {
+                        m.fetch_or(1u64 << i, Ordering::Release);
+                    }
+                    Written::Flags(v) => v[i].store(true, Ordering::Release),
+                }
+            }
+            fn is_set(&self, i: usize) -> bool {
+                match self {
+                    Written::Mask(m) => (m.load(Ordering::Acquire) & (1u64 << i)) != 0,
+                    Written::Flags(v) => v[i].load(Ordering::Acquire),
+                }
+            }
+            fn all_set(&self, n: usize) -> bool {
+                match self {
+                    Written::Mask(m) => {
+                        let expected = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+                        m.load(Ordering::Acquire) == expected
+                    }
+                    Written::Flags(v) => v.iter().all(|b| b.load(Ordering::Acquire)),
+                }
+            }
+        }
+        struct DropInit<'a, T> {
+            slots: &'a mut Vec<MaybeUninit<T>>,
+            written: &'a Written,
+        }
+        impl<T> Drop for DropInit<'_, T> {
+            fn drop(&mut self) {
+                for i in 0..self.slots.len() {
+                    if self.written.is_set(i) {
+                        // SAFETY: slot `i` was initialized by task `i` before unwinding.
+                        unsafe { self.slots[i].assume_init_drop() };
+                    }
+                }
+            }
+        }
+        let written = Written::new(n);
+        let guard = DropInit { slots: &mut slots, written: &written };
+        let base = Ptr(guard.slots.as_mut_ptr());
+        run(n, &|i| {
+            let val = f(i);
+            // SAFETY: `i < n` and each index is written at most once.
+            unsafe { (*base.get().add(i)).write(val) };
+            written.mark(i);
+        });
+        assert!(written.all_set(n), "every task ran");
+        core::mem::forget(guard);
+        let mut slots = core::mem::ManuallyDrop::new(slots);
+        // SAFETY: every slot `0..n` was initialized above, and `MaybeUninit<T>` has identical layout to `T`.
+        unsafe { Vec::from_raw_parts(slots.as_mut_ptr() as *mut T, n, slots.capacity()) }
     }
 
     // ------------------------------------------------------------------------------------------ the built-in pool
@@ -452,7 +598,7 @@ mod imp {
         fn pool_runs_every_task_once() {
             let ex = Arc::new(Exec::Pool(Pool::new(3)));
             enter(Some(&ex), || {
-                for n in [0usize, 1, 2, 7, 1000] {
+                for n in [0usize, 1, 2, 7, 64, 65, 1000] {
                     let mut v = vec![0u32; n * 3];
                     chunks_mut(&mut v, 3, usize::MAX, |i, c| c.iter_mut().for_each(|x| *x += i as u32 + 1));
                     assert!(v.chunks(3).enumerate().all(|(i, c)| c.iter().all(|&x| x == i as u32 + 1)));
@@ -503,6 +649,10 @@ mod imp {
     }
 
     pub fn serial<R>(body: impl FnOnce() -> R) -> R {
+        body()
+    }
+
+    pub fn with_load_threads<R>(body: impl FnOnce() -> R) -> R {
         body()
     }
 

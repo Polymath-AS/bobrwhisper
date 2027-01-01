@@ -710,16 +710,21 @@ fn transpose(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
 fn weighted(wts: &[f32], heads: usize, t: usize, tk: usize, v: &[f32], d: usize) -> Vec<f32> {
     let vd = v.len() / tk;
     let mut out = zeros(t * heads * d);
-    // heads: one task each
-    let per_head = crate::par::map(heads, heads * t * tk * d, |hh| {
-        gemm_attn_wv(&wts[hh * t * tk..(hh + 1) * t * tk], t, tk, v, d, vd, hh * d)
+    // Single buffer on the calling thread split into disjoint head slices so worker threads never
+    // transfer owned Vec allocations cross-thread (prevents macOS malloc magazine inflation).
+    let mut per_head = crate::pool::any(heads * t * d);
+    crate::par::chunks_mut(&mut per_head, t * d, heads * t * tk * d, |hh, dst| {
+        let o = gemm_attn_wv(&wts[hh * t * tk..(hh + 1) * t * tk], t, tk, v, d, vd, hh * d);
+        dst.copy_from_slice(&o);
+        give(o);
     });
-    for (hh, o) in per_head.iter().enumerate() {
+    for hh in 0..heads {
+        let o = &per_head[hh * t * d..(hh + 1) * t * d];
         for i in 0..t {
             out[i * heads * d + hh * d..i * heads * d + (hh + 1) * d].copy_from_slice(&o[i * d..(i + 1) * d]);
         }
     }
-    per_head.into_iter().for_each(give);
+    give(per_head);
     out
 }
 
@@ -1035,8 +1040,8 @@ fn conv3c<const CIN: usize>(x: &[f32], t: usize, f: usize, lin: &Linear, st: usi
     let cin = CIN;
     let to = (t - 3) / st + 1;
     let fo = (f + 2 * pf - 3) / sf + 1;
-    // output time rows per block: about 256 Ki values of im2col at a time
-    let tb = ((1 << 18) / (fo * 9 * cin)).max(1);
+    // output time rows per block: about 64 Ki values (256 KiB) of im2col at a time (fits L2 cache and bounds peak worker scratch)
+    let tb = ((1 << 16) / (fo * 9 * cin)).max(1);
     let n = lin.n();
     let mut y = zeros((to + 2 * pad) * fo * n);
     // blocks of tb output time rows: one task each
@@ -1411,6 +1416,7 @@ fn legacy_langs(w: &Tensors, n: usize) -> R<Vec<LangInfo>> {
             match c {
                 "uk" => l.own = "ґҐ".into(),
                 "km" => (l.full_stop, l.quotes, l.units) = ('។', Some(('“', '”')), Units::Khmer),
+                _ if crate::text::is_english(c) => l.quotes = Some(('"', '"')),
                 _ => {}
             }
             l
@@ -1427,10 +1433,13 @@ fn file_langs(w: &Tensors, n: usize) -> R<Vec<LangInfo>> {
             let code = w.text.get(&crate::compat::cat_idx("lang.", k, "")).filter(|c| !c.is_empty()).ok_or(SETTING)?;
             let mut l = LangInfo::new(code);
             l.full_stop = one(k, "full_stop").unwrap_or('.');
-            l.quotes = w.text.get(&crate::compat::cat_idx("lang.", k, ".quotes")).and_then(|q| {
-                let mut c = q.chars();
-                Some((c.next()?, c.next()?))
-            });
+            l.quotes = w.text
+                .get(&crate::compat::cat_idx("lang.", k, ".quotes"))
+                .and_then(|q| {
+                    let mut c = q.chars();
+                    Some((c.next()?, c.next()?))
+                })
+                .or_else(|| if crate::text::is_english(code) { Some(('"', '"')) } else { None });
             l.own = w.text.get(&crate::compat::cat_idx("lang.", k, ".own")).cloned().unwrap_or_default();
             // Khmer files (en-km) set only the TZF3 syllable flag; a TZF6 file names its units
             if w.cfg.get(&crate::compat::cat_idx("lang.", k, ".syllables")).is_some_and(|&v| v != 0) {
@@ -1725,6 +1734,13 @@ impl Model {
                 }
                 if !theirs.is_empty() {
                     ids.retain(|&i| !w.pieces.get(i as usize).is_some_and(|p| p.chars().any(|c| theirs.contains(&c))));
+                }
+                if crate::text::is_english(&langs[k as usize].code) {
+                    ids.retain(|&i| {
+                        i == 0
+                            || i == crate::text::EOU_TOKEN
+                            || !w.pieces.get(i as usize).is_some_and(|p| is_masked_english_piece(p))
+                    });
                 }
                 let lw = match &jw {
                     Ok(q) => Weight::I8(QuantF::new(ids.len(), jdim, |j, p| q.code(ids[j] as usize, p), |j| q.scale(ids[j] as usize, 0))),
@@ -2639,33 +2655,39 @@ impl<'m> Stream<'m> {
         let m = self.m;
         let win = self.window();
         if let Some(z) = &m.zap {
-            // Sliding causal chunked window for Zapformer live streaming (memory-bounded to ~left_context + chunk)
+            // Sliding causal chunked window for Zapformer live streaming (memory-bounded to ~left_context + chunk).
+            // Keep `zap_feats` aligned to `step = 2 * m.chunk` plus the 13-frame frontend overlap, and omit the
+            // unfinished trailing output frames belonging to the next incomplete chunk (upstream PR #170 / #162).
             let step = 2 * m.chunk;
-            let max_f = 2 * (m.left + m.chunk) + 16;
+            let overlap = win.saturating_sub(step);
+            let max_f = 2 * (m.left + m.chunk) + overlap;
             if self.zap_feats.is_empty() {
                 self.zap_feats.extend_from_slice(&feats[..win * BINS]);
             } else {
-                let tail_start = (win - step) * BINS;
+                let tail_start = overlap * BINS;
                 self.zap_feats.extend_from_slice(&feats[tail_start..win * BINS]);
                 let cur_f = self.zap_feats.len() / BINS;
                 if cur_f > max_f {
-                    self.zap_feats.drain(..(cur_f - max_f) * BINS);
+                    let drain_f = (cur_f - max_f).div_ceil(step) * step;
+                    self.zap_feats.drain(..drain_f * BINS);
                 }
             }
             let nf = self.zap_feats.len() / BINS;
             let (enc, te) = z.encode(&self.zap_feats, nf, &m.lang_vec[self.lang], m.chunk, m.left);
-            let out_step = (m.chunk / 2).max(1);
-            let take = out_step.min(te);
+            let (start_out, end_out) = zapformer_finished_range(nf, m.chunk, z.out_ds, te);
+            let take = end_out.saturating_sub(start_out);
             if take == 0 {
                 return Vec::new();
             }
-            let off = (te - take) * z.enc_dim;
-            let slice = &enc[off..te * z.enc_dim];
+            let slice = &enc[start_out * z.enc_dim..end_out * z.enc_dim];
             if self.keep_enc {
                 self.enc.extend_from_slice(slice);
             }
+            let out_step = (m.chunk / z.out_ds.max(1)).max(1);
             let frame0 = (self.chunks * out_step) as u32;
-            return m.greedy(slice, take, self.lang, &mut self.dec, frame0);
+            let toks = m.greedy(slice, take, self.lang, &mut self.dec, frame0);
+            give(enc);
+            return toks;
         }
         let Some(emb) = &m.embed else {
             return Vec::new();
@@ -2691,6 +2713,23 @@ impl<'m> Stream<'m> {
         let frame0 = (self.chunks * t / 2) as u32;
         m.greedy(&enc, te, self.lang, &mut self.dec, frame0)
     }
+}
+
+/// Junk/placeholder or non-English shared tokens masked out of the English joiner vocabulary at load time.
+pub(crate) fn is_masked_english_piece(piece: &str) -> bool {
+    piece.starts_with("<reserved") || piece.starts_with("<dup:") || piece.contains('№')
+}
+
+/// Output frame range `[start, end)` of the newest *completed* Zapformer chunk for a sliding window of `nf` fbank
+/// frames (omitting unfinished trailing frames that belong to the next incomplete chunk, upstream PR #170 / #162).
+pub(crate) fn zapformer_finished_range(nf: usize, chunk: usize, out_ds: usize, te: usize) -> (usize, usize) {
+    let out_ds = out_ds.max(1);
+    let out_step = (chunk / out_ds).max(1);
+    let tc = nf.saturating_sub(7) / 2;
+    let done_tc = if chunk > 0 { (tc / chunk) * chunk } else { tc };
+    let done_te = (done_tc / out_ds).min(te);
+    let take = out_step.min(done_te);
+    (done_te - take, done_te)
 }
 
 /// Optional per-model VAD hysteresis thresholds (TZF7): `"vad_on"` / `"vad_off"` in [0, 1], with `vad_off <= vad_on`.
@@ -2762,5 +2801,26 @@ mod tests {
         bad.extend_from_slice(&0u32.to_le_bytes()); // tensors
         bad.extend_from_slice(&0u32.to_le_bytes()); // pieces
         assert!(Model::from_bytes(&bad).is_err());
+    }
+
+    #[test]
+    fn english_junk_tokens_are_masked() {
+        for p in ["<reserved23>", "<reserved31>", "<dup:en:0>", "<dup:en:7>", "№", "▁№"] {
+            assert!(is_masked_english_piece(p), "expected {p:?} to be masked");
+        }
+        for p in ["<blk>", "▁the", "▁Whispy", "«", "»", ".", "\"", "18"] {
+            assert!(!is_masked_english_piece(p), "unexpectedly masked {p:?}");
+        }
+    }
+
+    #[test]
+    fn zapformer_finished_range_omits_unfinished_trailing_frames() {
+        // chunk = 16 (50 Hz), out_ds = 2 -> 8 output frames per chunk.
+        // Chunk 0: nf = 2*16 + 13 = 45 -> tc = 19 (16 finished + 3 unfinished) -> te = 10 -> finished [0..8).
+        assert_eq!(zapformer_finished_range(45, 16, 2, 10), (0, 8));
+        // Chunk 1: nf = 45 + 32 = 77 -> tc = 35 (32 finished + 3 unfinished) -> te = 18 -> finished [8..16).
+        assert_eq!(zapformer_finished_range(77, 16, 2, 18), (8, 16));
+        // Chunk 2: nf = 77 + 32 = 109 -> tc = 51 -> te = 26 -> finished [16..24).
+        assert_eq!(zapformer_finished_range(109, 16, 2, 26), (16, 24));
     }
 }
