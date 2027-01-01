@@ -832,10 +832,10 @@ fn testWhisperCommand(allocator: std.mem.Allocator, args: []const []const u8) !v
         .n_threads = 4,
         .vad_enabled = vad_path != null,
         .vad_model_path = vad_path,
-        .vad_threshold = if (whisper_mode) 0.3 else 0.5,
+        .vad_threshold = 0.15,
         .vad_min_speech_ms = 100,
-        .vad_min_silence_ms = if (whisper_mode) 200 else 100,
-        .vad_speech_pad_ms = 150,
+        .vad_min_silence_ms = 300,
+        .vad_speech_pad_ms = 300,
     }) catch |err| {
         std.debug.print("Failed to load model: {}\n", .{err});
         return;

@@ -15,10 +15,10 @@ pub const LoadConfig = struct {
     translate: bool = false,
     vad_enabled: bool = true,
     vad_model_path: ?[]const u8 = null,
-    vad_threshold: f32 = 0.5,
+    vad_threshold: f32 = 0.15,
     vad_min_speech_ms: i32 = 100,
-    vad_min_silence_ms: i32 = 100,
-    vad_speech_pad_ms: i32 = 150,
+    vad_min_silence_ms: i32 = 300,
+    vad_speech_pad_ms: i32 = 300,
     /// Optional decoder bias prompt (proper nouns, vocabulary). Whisper caps
     /// this at ~224 tokens; TinyASR compiles rare terms into a BPE context graph.
     initial_prompt: ?[]const u8 = null,

@@ -205,15 +205,6 @@ struct SettingsView: View {
                 }
 
                 smartFormattingRow
-
-                rowDivider
-
-                Toggle("Quiet speech", isOn: $appState.whisperMode)
-                    .font(.system(size: 15, weight: .regular))
-                    .foregroundStyle(WhispyTheme.ink)
-                    .toggleStyle(InstrumentToggleStyle())
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
             }
             .background(groupSurface)
         }

@@ -34,39 +34,23 @@ const VadTuning = struct {
     speech_pad_ms: i32,
 };
 
+/// Built-in quiet/whisper-friendly Silero VAD tuning used by default across
+/// both TinyASR (`0.15 / 0.10` onset/offset) and Whisper (`0.15 / 300 ms`),
+/// so whispered speech works out of the box without toggling a mode while
+/// keeping 0/5 pure-noise leaks and 0/4 synthetic negative leaks.
 const default_vad_tuning: VadTuning = .{
-    .threshold = 0.5,
+    .threshold = 0.15,
     // A word such as "I", "yes", or "no" can be comfortably shorter than
     // Silero's 250 ms default. Requiring that much speech drops the whole
     // utterance before Whisper gets a chance to decode it.
     .min_speech_ms = 100,
-    .min_silence_ms = 100,
-    .speech_pad_ms = 150,
-};
-
-/// Default Silero VAD tuning for Whisper long/file & dictation audio when a
-/// Silero VAD `.bin` model is available: 0.15 threshold with 300 ms silence &
-/// padding fixes punctuation collapse and cuts pure-noise leaks 60% -> 0%.
-const whisper_default_vad_tuning: VadTuning = .{
-    .threshold = 0.15,
-    .min_speech_ms = 100,
     .min_silence_ms = 300,
     .speech_pad_ms = 300,
 };
 
-const whisper_vad_tuning: VadTuning = .{
-    .threshold = 0.15,
-    .min_speech_ms = 100,
-    .min_silence_ms = 200,
-    .speech_pad_ms = 300,
-};
-
-const bluetooth_vad_tuning: VadTuning = .{
-    .threshold = 0.15,
-    .min_speech_ms = 100,
-    .min_silence_ms = 300,
-    .speech_pad_ms = 300,
-};
+const whisper_default_vad_tuning: VadTuning = default_vad_tuning;
+const whisper_vad_tuning: VadTuning = default_vad_tuning;
+const bluetooth_vad_tuning: VadTuning = default_vad_tuning;
 
 const PreparedSegment = struct {
     samples: []const f32,
@@ -473,7 +457,8 @@ fn pathExists(path: []const u8) bool {
 }
 
 fn vadTuningForWhisperMode(enabled: bool) VadTuning {
-    return if (enabled) whisper_vad_tuning else default_vad_tuning;
+    _ = enabled;
+    return default_vad_tuning;
 }
 
 fn resolveVadModelPath(self: *const App, buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
@@ -933,10 +918,7 @@ pub fn loadModelByID(self: *App, model_id: []const u8) !void {
     // bandwidth saturation while hurting concurrency and power efficiency.
     const half_cpus: u32 = @intCast(@max(@as(usize, 2), cpu_count / 2));
     const n_threads: u32 = @min(@as(u32, 4), half_cpus);
-    const initial_vad_tuning = if (descriptor.runtime == .whisper_cpp and !self.config.whisper_mode)
-        whisper_default_vad_tuning
-    else
-        vadTuningForWhisperMode(self.config.whisper_mode);
+    const initial_vad_tuning = default_vad_tuning;
     const load_config = makeLoadConfig(
         model_path,
         n_threads,
@@ -2990,14 +2972,11 @@ fn checkInputDevice(self: *App, whisper_mode: bool) void {
 }
 
 fn applyVadTuningToAdapter(adapter: *RuntimeAdapter, tuning: VadTuning, label: []const u8, config_has_vad: bool) void {
+    _ = label;
     switch (adapter.*) {
         .whisper_cpp => |*w| {
-            const eff_tuning = if (std.mem.eql(u8, label, "default"))
-                whisper_default_vad_tuning
-            else
-                tuning;
             const enabled = config_has_vad or w.vad_model_path != null;
-            w.setVadParams(enabled, eff_tuning.threshold, eff_tuning.min_speech_ms, eff_tuning.min_silence_ms, eff_tuning.speech_pad_ms);
+            w.setVadParams(enabled, tuning.threshold, tuning.min_speech_ms, tuning.min_silence_ms, tuning.speech_pad_ms);
         },
         .tinyasr => |*t| {
             t.setVadParams(config_has_vad, tuning.threshold, tuning.min_speech_ms, tuning.min_silence_ms, tuning.speech_pad_ms);
@@ -3139,8 +3118,11 @@ test "App loads tinyasr-en cleanly and selects transducer sensibility engine" {
     try app.loadModelByID("tinyasr-en");
     try std.testing.expectEqual(Sensibility.EngineKind.transducer, app.activeEngineKind());
 
-    // Verify BT/whisper VAD threshold overrides propagate through RuntimeAdapter
-    // to TinyAsrAdapter even when no Whisper `.bin` VAD path is configured.
+    // Quiet/whisper speech sensitivity (0.15/0.10) is built-in by default even
+    // when whisper_mode == false and no Whisper `.bin` VAD path is configured.
+    try std.testing.expectApproxEqAbs(@as(f32, 0.15), app.transcriber.?.tinyasr.vad_on, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.10), app.transcriber.?.tinyasr.vad_off, 0.001);
+
     app.applyVadTuning(bluetooth_vad_tuning, "bluetooth");
     try std.testing.expectApproxEqAbs(@as(f32, 0.15), app.transcriber.?.tinyasr.vad_on, 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 0.10), app.transcriber.?.tinyasr.vad_off, 0.001);
@@ -3148,8 +3130,8 @@ test "App loads tinyasr-en cleanly and selects transducer sensibility engine" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.15), app.transcriber.?.tinyasr.vad_on, 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 0.10), app.transcriber.?.tinyasr.vad_off, 0.001);
     app.applyVadTuning(default_vad_tuning, "default");
-    try std.testing.expectApproxEqAbs(@as(f32, 0.50), app.transcriber.?.tinyasr.vad_on, 0.001);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.35), app.transcriber.?.tinyasr.vad_off, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.15), app.transcriber.?.tinyasr.vad_on, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.10), app.transcriber.?.tinyasr.vad_off, 0.001);
 
     // Verify native incremental StreamingSession path (pushPcm + finish) AND
     // exact hotword phrase biasing (`tinyasr_*_set_context_phrases`) work
@@ -3217,7 +3199,13 @@ test "WakeEvent signals immediately without waiting for full sleep interval" {
     try std.testing.expect(elapsed_ms < 150);
 }
 
-test "BT and whisper VAD tunings use 0.15 threshold and 300ms speech padding" {
+test "default, BT, and whisper VAD tunings all use 0.15 threshold and 300ms silence/speech padding" {
+    try std.testing.expectApproxEqAbs(@as(f32, 0.15), default_vad_tuning.threshold, 1e-6);
+    try std.testing.expectEqual(@as(i32, 100), default_vad_tuning.min_speech_ms);
+    try std.testing.expectEqual(@as(i32, 300), default_vad_tuning.min_silence_ms);
+    try std.testing.expectEqual(@as(i32, 300), default_vad_tuning.speech_pad_ms);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.15), vadTuningForWhisperMode(false).threshold, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.15), vadTuningForWhisperMode(true).threshold, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 0.15), bluetooth_vad_tuning.threshold, 1e-6);
     try std.testing.expectEqual(@as(i32, 300), bluetooth_vad_tuning.speech_pad_ms);
     try std.testing.expectApproxEqAbs(@as(f32, 0.15), whisper_vad_tuning.threshold, 1e-6);

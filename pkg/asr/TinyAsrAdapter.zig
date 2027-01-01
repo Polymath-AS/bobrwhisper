@@ -44,10 +44,12 @@ pub const Config = struct {
     /// Optional hotword / context biasing text passed to TinyASR's BPE
     /// shallow-fusion context graph.
     initial_prompt: ?[]const u8 = null,
-    /// Optional Silero VAD speech-onset threshold override (0 = model default 0.50).
-    vad_on: f32 = 0.0,
-    /// Optional Silero VAD speech-offset threshold override (0 = derived from `vad_on`).
-    vad_off: f32 = 0.0,
+    /// Optional Silero VAD speech-onset threshold override (default 0.15 for
+    /// built-in quiet/whisper speech sensitivity; <= 0 uses model default 0.50).
+    vad_on: f32 = 0.15,
+    /// Optional Silero VAD speech-offset threshold override (default 0.10;
+    /// <= 0 derives from `vad_on`).
+    vad_off: f32 = 0.10,
 };
 
 pub const SessionOptions = struct {
@@ -980,6 +982,10 @@ test "secondsToMs clamps non-finite, negative, and overflowing values safely" {
 }
 
 test "normalizeVadThresholds maps default, whisper/BT, and clamped values" {
+    const cfg: Config = .{ .model_path = "en-ru-uk.tzf" };
+    try std.testing.expectApproxEqAbs(@as(f32, 0.15), cfg.vad_on, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.10), cfg.vad_off, 1e-6);
+
     const def = normalizeVadThresholds(0.0, 0.0);
     try std.testing.expectEqual(@as(f32, 0.0), def.on);
     try std.testing.expectEqual(@as(f32, 0.0), def.off);

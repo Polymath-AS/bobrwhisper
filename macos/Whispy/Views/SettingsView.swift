@@ -369,18 +369,6 @@ struct GeneralSettingsView: View {
                     ))
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-
-                    WhispyDivider().padding(.horizontal, 16)
-
-                    Toggle(isOn: $appState.whisperMode) {
-                        rowLabels(
-                            title: "Quiet speech",
-                            subtitle: "Boost sensitivity for whispering"
-                        )
-                    }
-                    .toggleStyle(InstrumentToggleStyle())
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
                 }
 
                 WhispySection("SYSTEM") {
