@@ -36,6 +36,26 @@ public enum OnboardingStep: Int, CaseIterable, Equatable, Sendable {
     }
 }
 
+/// Persists the active onboarding step across iOS TCC/Settings `SIGKILL` restarts.
+public enum OnboardingStepStorage {
+    public static let key = "whispy.onboardingStepRaw"
+
+    public static func loadStep(from defaults: UserDefaults = .standard) -> OnboardingStep {
+        guard defaults.object(forKey: key) != nil else {
+            return .voiceAndMic
+        }
+        return OnboardingStep(rawValue: defaults.integer(forKey: key)) ?? .voiceAndMic
+    }
+
+    public static func saveStep(_ step: OnboardingStep, to defaults: UserDefaults = .standard) {
+        defaults.set(step.rawValue, forKey: key)
+    }
+
+    public static func clear(in defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: key)
+    }
+}
+
 /// Pure model readiness state used by onboarding Step 1 and Step 3 gates.
 public enum OnboardingModelReadiness: Equatable, Sendable {
     case notDownloaded
@@ -197,6 +217,27 @@ public struct OnboardingProgression: Equatable, Sendable {
         isModelLoaded
     }
 
+    /// On iOS, `hasFullAccess` is only observable once the real `WhispyKeyboard`
+    /// extension opens on Step 03. Once the keyboard is enabled in Settings,
+    /// allow continuing cleanly from Step 02 to Step 03.
+    public static func canContinueFromKeyboardSetup(isKeyboardEnabled: Bool) -> Bool {
+        isKeyboardEnabled
+    }
+
+    public static func stepTwoPrimaryButtonTitle(isKeyboardEnabled: Bool) -> String {
+        isKeyboardEnabled ? "Continue →" : "Open Whispy Settings ↗"
+    }
+
+    public static func stepTwoFullAccessStatusText(
+        isKeyboardEnabled: Bool,
+        isFullAccessGranted: Bool
+    ) -> String {
+        if isFullAccessGranted {
+            return "GRANTED"
+        }
+        return isKeyboardEnabled ? "VERIFY ON NEXT STEP" : "NOT GRANTED"
+    }
+
     /// Evaluates whether Step 02 (`keyboardSetup`) should enter its 600 ms
     /// Sage Ready beat and auto-advance to Step 03 (`testKeyboard`).
     public mutating func evaluateKeyboardAutoAdvance(
@@ -255,6 +296,7 @@ struct OnboardingPreviewOverride {
 struct OnboardingFlowView: View {
     @EnvironmentObject var appState: AppState
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage(OnboardingStepStorage.key) private var persistedStepRaw: Int = OnboardingStep.voiceAndMic.rawValue
 
     let onComplete: () -> Void
     #if DEBUG
@@ -275,11 +317,12 @@ struct OnboardingFlowView: View {
     private static let autoAdvanceBeatSeconds: TimeInterval = 0.60
 
     init(
-        initialStep: OnboardingStep = .voiceAndMic,
+        initialStep: OnboardingStep? = nil,
         onComplete: @escaping () -> Void
     ) {
+        let resolvedStep = initialStep ?? OnboardingStepStorage.loadStep()
         self.onComplete = onComplete
-        self._progression = State(initialValue: OnboardingProgression(initialStep: initialStep))
+        self._progression = State(initialValue: OnboardingProgression(initialStep: resolvedStep))
         #if DEBUG
         self.previewOverride = nil
         #endif
@@ -452,7 +495,8 @@ struct OnboardingFlowView: View {
         .onChange(of: scenePhase) { _, phase in
             guard phase == .active else { return }
             micPermissionStatus = AVAudioApplication.shared.recordPermission
-            appState.refreshKeyboardInstallationStatus()
+            // App.swift handles appState.handleSceneActive() -> refreshKeyboardInstallationStatus()
+            // on .active transitions so we don't trigger a duplicate refresh here.
             checkStepOneAutoAdvance()
             checkKeyboardSetupAutoAdvance()
         }
@@ -473,6 +517,7 @@ struct OnboardingFlowView: View {
             checkKeyboardSetupAutoAdvance()
         }
         .onChange(of: progression.currentStep) { _, newStep in
+            persistCurrentStepIfLive(newStep)
             if newStep == .testKeyboard && OnboardingProgression.canEnterLiveSandbox(isModelLoaded: effectiveModelLoaded) {
                 focusSandboxIfLive()
             } else {
@@ -497,6 +542,7 @@ struct OnboardingFlowView: View {
                         withAnimation(.easeInOut(duration: 0.18)) {
                             progression.goBack()
                         }
+                        persistCurrentStepIfLive(progression.currentStep)
                     } label: {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 13, weight: .semibold))
@@ -1007,6 +1053,14 @@ struct OnboardingFlowView: View {
         let kbOn = effectiveKeyboardEnabled
         let fullAccessOn = effectiveFullAccessGranted
         let bothReady = kbOn && fullAccessOn
+        let canContinue = OnboardingProgression.canContinueFromKeyboardSetup(isKeyboardEnabled: kbOn)
+        let fullAccessStatusText = OnboardingProgression.stepTwoFullAccessStatusText(
+            isKeyboardEnabled: kbOn,
+            isFullAccessGranted: fullAccessOn
+        )
+        let fullAccessStatusColor: Color = fullAccessOn
+            ? WhispyTheme.ready
+            : (kbOn ? WhispyTheme.inkMuted : WhispyTheme.danger)
 
         return VStack(alignment: .leading, spacing: 0) {
             ScrollView(showsIndicators: false) {
@@ -1065,8 +1119,9 @@ struct OnboardingFlowView: View {
                         keyboardStatusRow(
                             index: "02",
                             title: "Allow Full Access",
-                            statusText: fullAccessOn ? "GRANTED" : "NOT GRANTED",
-                            isReady: fullAccessOn
+                            statusText: fullAccessStatusText,
+                            isReady: fullAccessOn,
+                            statusColor: fullAccessStatusColor
                         )
 
                         Rectangle()
@@ -1122,13 +1177,13 @@ struct OnboardingFlowView: View {
 
                     // Primary & Secondary CTAs
                     Button {
-                        if bothReady {
+                        if canContinue {
                             advanceStep()
                         } else {
                             openAppSettings()
                         }
                     } label: {
-                        Text(bothReady ? "Continue →" : "Open Whispy Settings ↗")
+                        Text(OnboardingProgression.stepTwoPrimaryButtonTitle(isKeyboardEnabled: kbOn))
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(WhispyTheme.surface)
                             .frame(maxWidth: .infinity)
@@ -1138,17 +1193,31 @@ struct OnboardingFlowView: View {
                     .buttonStyle(.plain)
                     .padding(.top, 18)
 
-                    Button {
-                        skipStep()
-                    } label: {
-                        Text("Skip for now")
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(WhispyTheme.inkMuted)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
+                    if kbOn && !fullAccessOn {
+                        Button {
+                            openAppSettings()
+                        } label: {
+                            Text("Open Whispy Settings ↗")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(WhispyTheme.inkMuted)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 4)
+                    } else if !kbOn {
+                        Button {
+                            skipStep()
+                        } label: {
+                            Text("Skip for now")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(WhispyTheme.inkMuted)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 4)
                     }
-                    .buttonStyle(.plain)
-                    .padding(.top, 4)
                 }
                 .padding(.horizontal, 24)
                 .padding(.bottom, 24)
@@ -1160,7 +1229,8 @@ struct OnboardingFlowView: View {
         index: String,
         title: String,
         statusText: String,
-        isReady: Bool
+        isReady: Bool,
+        statusColor: Color? = nil
     ) -> some View {
         HStack(spacing: 12) {
             Text(index)
@@ -1178,7 +1248,7 @@ struct OnboardingFlowView: View {
                 .monoSilkscreen(
                     size: 9.5,
                     weight: .semibold,
-                    color: isReady ? WhispyTheme.ready : WhispyTheme.danger
+                    color: statusColor ?? (isReady ? WhispyTheme.ready : WhispyTheme.danger)
                 )
         }
         .padding(.horizontal, 16)
@@ -1603,7 +1673,7 @@ struct OnboardingFlowView: View {
                     Button {
                         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         progression.complete()
-                        onComplete()
+                        completeOnboarding()
                     } label: {
                         Text("Start Dictating")
                             .font(.system(size: 15.5, weight: .semibold))
@@ -1652,6 +1722,26 @@ struct OnboardingFlowView: View {
 
     // MARK: - Helpers
 
+    private func persistCurrentStepIfLive(_ step: OnboardingStep) {
+        #if DEBUG
+        if previewOverride != nil { return }
+        #endif
+        persistedStepRaw = step.rawValue
+    }
+
+    private func completeOnboarding() {
+        #if DEBUG
+        let isPreview = previewOverride != nil
+        #else
+        let isPreview = false
+        #endif
+        if !isPreview {
+            persistedStepRaw = OnboardingStep.voiceAndMic.rawValue
+            OnboardingStepStorage.clear()
+        }
+        onComplete()
+    }
+
     private func advanceStep() {
         stepOneAutoAdvanceWorkItem?.cancel()
         stepOneReadyBeatActive = false
@@ -1662,7 +1752,9 @@ struct OnboardingFlowView: View {
             progression.advance()
         }
         if progression.isCompleted {
-            onComplete()
+            completeOnboarding()
+        } else {
+            persistCurrentStepIfLive(progression.currentStep)
         }
     }
 
@@ -1676,7 +1768,9 @@ struct OnboardingFlowView: View {
             progression.skipCurrentStep()
         }
         if progression.isCompleted {
-            onComplete()
+            completeOnboarding()
+        } else {
+            persistCurrentStepIfLive(progression.currentStep)
         }
     }
 
@@ -1701,6 +1795,7 @@ struct OnboardingFlowView: View {
             withAnimation(.easeInOut(duration: 0.18)) {
                 progression.advance()
             }
+            persistCurrentStepIfLive(progression.currentStep)
         }
         stepOneAutoAdvanceWorkItem?.cancel()
         stepOneAutoAdvanceWorkItem = workItem
@@ -1729,6 +1824,7 @@ struct OnboardingFlowView: View {
             withAnimation(.easeInOut(duration: 0.18)) {
                 progression.advance()
             }
+            persistCurrentStepIfLive(progression.currentStep)
         }
         keyboardAutoAdvanceWorkItem?.cancel()
         keyboardAutoAdvanceWorkItem = workItem
@@ -1742,7 +1838,9 @@ struct OnboardingFlowView: View {
         #if DEBUG
         if previewOverride != nil { return }
         #endif
+        guard currentStep == .testKeyboard else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            guard currentStep == .testKeyboard else { return }
             isSandboxFocused = true
         }
     }

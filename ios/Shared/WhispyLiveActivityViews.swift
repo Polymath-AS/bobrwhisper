@@ -332,6 +332,7 @@ public struct DynamicIslandCompactLeadingView: View {
 
 public struct DynamicIslandCompactTrailingView: View {
     public static let compactMaxCharacters: Int = 22
+    public static let compactMinWidth: CGFloat = 48
     public static let compactMaxWidth: CGFloat = 92
 
     public let startedAt: Date
@@ -369,7 +370,11 @@ public struct DynamicIslandCompactTrailingView: View {
         let window = compactWindow
         if !window.isEmpty {
             Color.clear
-                .frame(idealWidth: Self.compactMaxWidth, maxWidth: Self.compactMaxWidth)
+                .frame(
+                    minWidth: Self.compactMinWidth,
+                    idealWidth: Self.compactMaxWidth,
+                    maxWidth: Self.compactMaxWidth
+                )
                 .frame(height: 18)
                 .overlay(alignment: .trailing) {
                     HStack(spacing: 1.5) {

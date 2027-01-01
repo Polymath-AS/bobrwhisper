@@ -35,6 +35,7 @@ struct ContentView: View {
                 }
             } else if showOnboardingState {
                 OnboardingFlowView {
+                    OnboardingStepStorage.clear()
                     hasCompletedOnboarding = true
                 }
             } else {
@@ -43,6 +44,7 @@ struct ContentView: View {
             #else
             if showOnboardingState {
                 OnboardingFlowView {
+                    OnboardingStepStorage.clear()
                     hasCompletedOnboarding = true
                 }
             } else {

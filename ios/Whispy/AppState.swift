@@ -60,8 +60,9 @@ final class AppState: ObservableObject {
     var smartFormatter: AppleIntelligenceFormatter = AppleIntelligenceFormatter()
 
     private var app: whispy_app_t?
+    private let downloadTaskLock = NSLock()
     private var activeDownloadTask: Task<Void, Never>?
-    private var downloadBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var downloadBackgroundTaskGuard: DownloadBackgroundTaskGuard?
     private var modelsDirCString: UnsafeMutablePointer<CChar>?
     private var configDomainCString: UnsafeMutablePointer<CChar>?
     private var vadModelPathCString: UnsafeMutablePointer<CChar>?
@@ -75,6 +76,7 @@ final class AppState: ObservableObject {
     private var smartFormattingSessionID: UInt64 = 0
     private var keyboardConsumedActiveSession: Bool = false
     var pendingModelLoadGate = PendingModelLoadRecordingGate()
+    var modelLoadSerializer = ModelLoadSerializer()
 
     private var audioLevelTimer: Timer?
     private var lastSharedAudioLevelPush: TimeInterval = 0
@@ -91,11 +93,12 @@ final class AppState: ObservableObject {
     private var audioSessionObservers: [NSObjectProtocol] = []
 
     /// Optional test seams for deterministic unit tests of Live Activity failure
-    /// fallback, smart formatting completion, and AVAudioSession deactivation without
-    /// touching system hardware.
+    /// fallback, smart formatting completion, model load serialization, and
+    /// AVAudioSession deactivation without touching system hardware.
     var liveActivityStartOverride: (() -> Bool)?
     var audioSessionDeactivateHook: (() -> Void)?
     var smartFormatCompletionHook: ((String) -> Void)?
+    var modelLoadExecutorOverride: ((String) -> Bool)?
 
     var statusText: String {
         switch status {
@@ -167,10 +170,9 @@ final class AppState: ObservableObject {
     }
 
     static func resolveKeyboardFullAccess(
-        hostReportedFullAccess: Bool,
         snapshotFullAccessGranted: Bool
     ) -> Bool {
-        hostReportedFullAccess || snapshotFullAccessGranted
+        snapshotFullAccessGranted
     }
 
     var isWhispyKeyboardEnabled: Bool {
@@ -188,9 +190,10 @@ final class AppState: ObservableObject {
             activeInputModeDescriptions: activeDescriptions,
             appleKeyboards: appleKeyboards
         )
-        let hostFullAccess = UIInputViewController().hasFullAccess
+        // Never instantiate a detached UIInputViewController() in the host app:
+        // on iOS 18+ it can crash (FB14483000) and falsely reports hasFullAccess == true.
+        // Only WhispyKeyboard's real KeyboardViewController reports true Full Access via snapshot.
         isKeyboardFullAccessGranted = Self.resolveKeyboardFullAccess(
-            hostReportedFullAccess: hostFullAccess,
             snapshotFullAccessGranted: snapshot.keyboardFullAccessGranted
         )
     }
@@ -209,7 +212,7 @@ final class AppState: ObservableObject {
     }
 
     deinit {
-        activeDownloadTask?.cancel()
+        cancelActiveDownloadTask()
         activeSmartFormatTask?.cancel()
         endDownloadBackgroundTask()
         WhispyIntentBridge.registerInProcessHandler(nil)
@@ -342,6 +345,7 @@ final class AppState: ObservableObject {
         isRecording = false
         isModelLoaded = false
         isLoadingModel = false
+        modelLoadSerializer.reset()
         pendingModelLoadGate.clear()
         isWarmForKeyboard = false
         publishSharedState(notifyTranscript: false)
@@ -1391,7 +1395,7 @@ final class AppState: ObservableObject {
     }
 
     func loadModel() {
-        guard let app else { return }
+        guard app != nil || modelLoadExecutorOverride != nil else { return }
         if isRecording {
             cancelRecording()
         }
@@ -1401,15 +1405,33 @@ final class AppState: ObservableObject {
             }
             return
         }
-        guard let model = resolveModel(id: selectedModelID) else { return }
-        guard isValidModelOnDisk(model) else {
-            isLoadingModel = false
-            isModelLoaded = false
-            errorMessage = "\(model.cleanDisplayName) is incomplete or invalid on disk. Tap Retry Download to reinstall."
-            status = .error
-            publishSharedState(notifyTranscript: false)
+        let requestedID = selectedModelID
+        let resolvedModel = resolveModel(id: requestedID)
+        if modelLoadExecutorOverride == nil {
+            guard let model = resolvedModel else { return }
+            guard isValidModelOnDisk(model) else {
+                if !modelLoadSerializer.isLoading {
+                    isLoadingModel = false
+                    isModelLoaded = false
+                    errorMessage = "\(model.cleanDisplayName) is incomplete or invalid on disk. Tap Retry Download to reinstall."
+                    status = .error
+                    publishSharedState(notifyTranscript: false)
+                }
+                return
+            }
+        }
+
+        // Strictly serialize whispy_model_load_id calls so two loads never race
+        // App.unloadModel()/transcriber in src/App.zig. Any concurrent request is
+        // coalesced into modelLoadSerializer.pendingModelID and runs immediately after.
+        guard modelLoadSerializer.beginLoad(modelID: requestedID) else {
             return
         }
+
+        let modelIDToLoad = requestedID
+        let displayName = resolvedModel?.cleanDisplayName ?? requestedID
+        let appHandle = app
+        let customExecutor = modelLoadExecutorOverride
 
         errorMessage = nil
         isLoadingModel = true
@@ -1417,17 +1439,31 @@ final class AppState: ObservableObject {
         publishSharedState(notifyTranscript: false)
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let success = model.id.withCString { whispy_model_load_id(app, $0) }
+            let success: Bool
+            if let customExecutor {
+                success = customExecutor(modelIDToLoad)
+            } else if let appHandle {
+                success = modelIDToLoad.withCString { whispy_model_load_id(appHandle, $0) }
+            } else {
+                success = false
+            }
             DispatchQueue.main.async {
                 guard let self else { return }
+                let nextPendingID = self.modelLoadSerializer.finishLoad()
+                if let nextPendingID {
+                    self.isLoadingModel = false
+                    self.selectedModelID = nextPendingID
+                    self.loadModel()
+                    return
+                }
                 self.isLoadingModel = false
                 if success {
                     self.isModelLoaded = true
                     self.status = .idle
                     self.errorMessage = nil
-                    UserDefaults.standard.set(model.id, forKey: "defaultModel")
+                    UserDefaults.standard.set(modelIDToLoad, forKey: "defaultModel")
                 } else {
-                    self.errorMessage = "Failed to load \(model.cleanDisplayName). Try downloading the model again."
+                    self.errorMessage = "Failed to load \(displayName). Try downloading the model again."
                     self.isModelLoaded = false
                     self.status = .error
                 }
@@ -1513,7 +1549,7 @@ final class AppState: ObservableObject {
 
         beginDownloadBackgroundTask()
 
-        activeDownloadTask = Task { [weak self] in
+        let task = Task { [weak self] in
             do {
                 try await ModelDownloadHelper.downloadItems(
                     items,
@@ -1530,7 +1566,7 @@ final class AppState: ObservableObject {
                 )
                 await MainActor.run {
                     guard let self else { return }
-                    self.activeDownloadTask = nil
+                    self.setActiveDownloadTask(nil)
                     self.isDownloading = false
                     self.downloadingModelID = nil
                     self.downloadProgress = 1.0
@@ -1542,7 +1578,7 @@ final class AppState: ObservableObject {
             } catch {
                 await MainActor.run {
                     guard let self else { return }
-                    self.activeDownloadTask = nil
+                    self.setActiveDownloadTask(nil)
                     self.isDownloading = false
                     self.downloadingModelID = nil
                     self.endDownloadBackgroundTask()
@@ -1561,11 +1597,11 @@ final class AppState: ObservableObject {
                 }
             }
         }
+        setActiveDownloadTask(task)
     }
 
     func cancelDownload() {
-        activeDownloadTask?.cancel()
-        activeDownloadTask = nil
+        cancelActiveDownloadTask()
         isDownloading = false
         downloadingModelID = nil
         downloadProgress = 0
@@ -1573,20 +1609,42 @@ final class AppState: ObservableObject {
         publishSharedState(notifyTranscript: false)
     }
 
+    private func setActiveDownloadTask(_ task: Task<Void, Never>?) {
+        downloadTaskLock.lock()
+        activeDownloadTask = task
+        downloadTaskLock.unlock()
+    }
+
+    private func cancelActiveDownloadTask() {
+        downloadTaskLock.lock()
+        let task = activeDownloadTask
+        activeDownloadTask = nil
+        downloadTaskLock.unlock()
+        task?.cancel()
+    }
+
     private func beginDownloadBackgroundTask() {
         endDownloadBackgroundTask()
-        downloadBackgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "WhispyModelDownload") { [weak self] in
-            DispatchQueue.main.async {
-                self?.endDownloadBackgroundTask()
-            }
+        let taskGuard = DownloadBackgroundTaskGuard()
+        downloadTaskLock.lock()
+        downloadBackgroundTaskGuard = taskGuard
+        downloadTaskLock.unlock()
+
+        // UIKit requires endBackgroundTask(_:) to be called SYNCHRONOUSLY before
+        // the expiration handler returns; deferring asynchronously causes watchdog 0x8badf00d.
+        let taskID = UIApplication.shared.beginBackgroundTask(withName: "WhispyModelDownload") { [weak self] in
+            taskGuard.endSynchronously()
+            self?.cancelActiveDownloadTask()
         }
+        taskGuard.store(taskID)
     }
 
     private func endDownloadBackgroundTask() {
-        guard downloadBackgroundTaskID != .invalid else { return }
-        let taskID = downloadBackgroundTaskID
-        downloadBackgroundTaskID = .invalid
-        UIApplication.shared.endBackgroundTask(taskID)
+        downloadTaskLock.lock()
+        let taskGuard = downloadBackgroundTaskGuard
+        downloadBackgroundTaskGuard = nil
+        downloadTaskLock.unlock()
+        taskGuard?.endSynchronously()
     }
 
     // MARK: - Transcript Log & Clipboard
@@ -1691,6 +1749,82 @@ struct PendingModelLoadRecordingGate: Equatable {
         let shouldStart = succeeded && hasPendingKeyboardStart
         hasPendingKeyboardStart = false
         return shouldStart
+    }
+}
+
+/// Strictly serializes `whispy_model_load_id` invocations so concurrent calls
+/// coalesce into at most one pending model ID instead of racing native state.
+struct ModelLoadSerializer: Equatable {
+    private(set) var activeModelID: String?
+    private(set) var pendingModelID: String?
+
+    var isLoading: Bool {
+        activeModelID != nil
+    }
+
+    mutating func beginLoad(modelID: String) -> Bool {
+        if let activeModelID {
+            pendingModelID = (modelID == activeModelID) ? nil : modelID
+            return false
+        }
+        activeModelID = modelID
+        pendingModelID = nil
+        return true
+    }
+
+    mutating func finishLoad() -> String? {
+        activeModelID = nil
+        let next = pendingModelID
+        pendingModelID = nil
+        return next
+    }
+
+    mutating func reset() {
+        activeModelID = nil
+        pendingModelID = nil
+    }
+}
+
+/// Ensures a `UIBackgroundTaskIdentifier` is ended synchronously at most once,
+/// preventing both watchdog `0x8badf00d` timeouts and double-end races.
+final class DownloadBackgroundTaskGuard {
+    private let lock = NSLock()
+    private var taskID: UIBackgroundTaskIdentifier = .invalid
+    private var hasEnded: Bool = false
+
+    func store(
+        _ id: UIBackgroundTaskIdentifier,
+        endHandler: (UIBackgroundTaskIdentifier) -> Void = { UIApplication.shared.endBackgroundTask($0) }
+    ) {
+        lock.lock()
+        if hasEnded {
+            lock.unlock()
+            if id != .invalid {
+                endHandler(id)
+            }
+            return
+        }
+        taskID = id
+        lock.unlock()
+    }
+
+    @discardableResult
+    func endSynchronously(
+        using endHandler: (UIBackgroundTaskIdentifier) -> Void = { UIApplication.shared.endBackgroundTask($0) }
+    ) -> Bool {
+        lock.lock()
+        guard !hasEnded else {
+            lock.unlock()
+            return false
+        }
+        hasEnded = true
+        let idToEnd = taskID
+        taskID = .invalid
+        lock.unlock()
+
+        guard idToEnd != .invalid else { return false }
+        endHandler(idToEnd)
+        return true
     }
 }
 
@@ -1874,15 +2008,18 @@ enum LiveActivityUpdateResult: Equatable {
 ///
 /// Transcript updates are strictly decoupled from idle audio-level ticks:
 /// - Transcript text changes push immediately (with a `0.40 s` throttle against prior transcript pushes only).
-/// - Audio-level-only updates are suppressed while words are actively streaming (`< 2.0 s` since last word push)
-///   and otherwise push only when `abs(delta) >= 0.10` and `>= 0.50 s` elapsed.
-/// - Semantic duplicates are deduplicated so identical states are never pushed.
+/// - Audio-level-only updates are suppressed briefly while words are actively streaming (`< 0.45 s` since last word push)
+///   and otherwise push when `abs(delta) >= 0.015` (normal speech PCM RMS scale) and `>= 0.50 s` elapsed.
+/// - While `isRecording == true`, a gentle `0.85 s` heartbeat advances `wavePhase` even during quiet pauses
+///   so the Breath wave never looks frozen.
+/// - Semantic duplicates are deduplicated so identical states are never pushed outside the recording heartbeat.
 /// - Every pushed state monotonically advances `wavePhase` so the Breath wave progresses smoothly.
 final class LiveActivityController {
     static let transcriptThrottleInterval: TimeInterval = 0.40
     static let audioThrottleInterval: TimeInterval = 0.50
-    static let audioSuppressAfterTranscriptInterval: TimeInterval = 2.0
-    static let audioLevelDeltaThreshold: Float = 0.10
+    static let audioSuppressAfterTranscriptInterval: TimeInterval = 0.45
+    static let audioLevelDeltaThreshold: Float = 0.015
+    static let recordingHeartbeatInterval: TimeInterval = 0.85
     static let wavePhaseIncrement: Double = 0.85
     static let finalizedDisplaySeconds: TimeInterval = 4.0
 
@@ -1945,10 +2082,13 @@ final class LiveActivityController {
         return false
     }
 
-    func resetSchedulingState(initialState: WhispyActivityAttributes.ContentState? = nil) {
+    func resetSchedulingState(
+        initialState: WhispyActivityAttributes.ContentState? = nil,
+        now: TimeInterval? = nil
+    ) {
         currentWavePhase = initialState?.wavePhase ?? 0
         lastTranscriptPushTime = nil
-        lastAudioPushTime = nil
+        lastAudioPushTime = now
         if let initialState {
             lastPushedSemantic = SemanticState(initialState)
             lastPushedTextPair = (initialState.committedTail, initialState.partialTail)
@@ -1999,7 +2139,7 @@ final class LiveActivityController {
                 pushType: nil
             )
             if currentActivity != nil {
-                resetSchedulingState(initialState: initialState)
+                resetSchedulingState(initialState: initialState, now: CFAbsoluteTimeGetCurrent())
                 return true
             }
             return false
@@ -2034,8 +2174,24 @@ final class LiveActivityController {
             wavePhase: currentWavePhase,
             finalElapsedSeconds: finalElapsedSeconds
         )
+        let lastPushTime: TimeInterval? = switch (lastTranscriptPushTime, lastAudioPushTime) {
+        case let (t?, a?): max(t, a)
+        case let (t?, nil): t
+        case let (nil, a?): a
+        case (nil, nil): nil
+        }
+
+        let isRecordingHeartbeatDue: Bool = {
+            guard trigger == .audioLevel,
+                  isRecording,
+                  let lastPushTime else {
+                return false
+            }
+            return (now - lastPushTime) >= (Self.recordingHeartbeatInterval - 1e-6)
+        }()
+
         let candidateSemantic = SemanticState(candidate)
-        if candidateSemantic == lastPushedSemantic {
+        if candidateSemantic == lastPushedSemantic && !isRecordingHeartbeatDue {
             return .deduplicated
         }
 
@@ -2058,12 +2214,14 @@ final class LiveActivityController {
                now - lastTranscriptPushTime < Self.audioSuppressAfterTranscriptInterval {
                 return .ignored
             }
-            let delta = abs(audioLevel - lastPushedAudioLevel)
-            guard delta >= Self.audioLevelDeltaThreshold else { return .ignored }
-            if let lastAudioPushTime {
-                let elapsed = now - lastAudioPushTime
-                if elapsed < Self.audioThrottleInterval {
-                    return .throttled(retryAfter: Self.audioThrottleInterval - elapsed)
+            if !isRecordingHeartbeatDue {
+                let delta = abs(audioLevel - lastPushedAudioLevel)
+                guard delta >= Self.audioLevelDeltaThreshold else { return .ignored }
+                if let lastAudioPushTime {
+                    let elapsed = now - lastAudioPushTime
+                    if elapsed < Self.audioThrottleInterval {
+                        return .throttled(retryAfter: Self.audioThrottleInterval - elapsed)
+                    }
                 }
             }
 
@@ -2080,8 +2238,9 @@ final class LiveActivityController {
         lastPushedAudioLevel = audioLevel
         if textChanged || trigger == .transcript {
             lastTranscriptPushTime = now
+        } else {
+            lastAudioPushTime = now
         }
-        lastAudioPushTime = now
 
         if let pushSink {
             pushSink(stateToPush)

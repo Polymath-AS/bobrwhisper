@@ -172,4 +172,59 @@ final class OnboardingProgressionTests: XCTestCase {
         XCTAssertFalse(OnboardingProgression.canEnterLiveSandbox(isModelLoaded: false))
         XCTAssertTrue(OnboardingProgression.canEnterLiveSandbox(isModelLoaded: true))
     }
+
+    func testOnboardingStepPersistenceAcrossRestartAndClearOnCompleteOrReplay() {
+        let suiteName = "com.whispy.tests.onboarding.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertEqual(OnboardingStepStorage.key, "whispy.onboardingStepRaw")
+        XCTAssertEqual(OnboardingStepStorage.loadStep(from: defaults), .voiceAndMic)
+
+        // Simulates iOS TCC SIGKILL while user is in Settings on Step 2 or Step 3.
+        OnboardingStepStorage.saveStep(.keyboardSetup, to: defaults)
+        XCTAssertEqual(OnboardingStepStorage.loadStep(from: defaults), .keyboardSetup)
+
+        OnboardingStepStorage.saveStep(.testKeyboard, to: defaults)
+        XCTAssertEqual(OnboardingStepStorage.loadStep(from: defaults), .testKeyboard)
+
+        // Corrupt/out-of-range raw value safely falls back to Step 1.
+        defaults.set(999, forKey: OnboardingStepStorage.key)
+        XCTAssertEqual(OnboardingStepStorage.loadStep(from: defaults), .voiceAndMic)
+
+        // Clearing on onboarding completion or replay resets back to Step 1.
+        OnboardingStepStorage.saveStep(.instantTrigger, to: defaults)
+        XCTAssertEqual(OnboardingStepStorage.loadStep(from: defaults), .instantTrigger)
+        OnboardingStepStorage.clear(in: defaults)
+        XCTAssertNil(defaults.object(forKey: OnboardingStepStorage.key))
+        XCTAssertEqual(OnboardingStepStorage.loadStep(from: defaults), .voiceAndMic)
+    }
+
+    func testStepTwoAllowsContinueWhenKeyboardEnabledWithoutFullAccessSignal() {
+        XCTAssertFalse(OnboardingProgression.canContinueFromKeyboardSetup(isKeyboardEnabled: false))
+        XCTAssertEqual(
+            OnboardingProgression.stepTwoPrimaryButtonTitle(isKeyboardEnabled: false),
+            "Open Whispy Settings ↗"
+        )
+        XCTAssertEqual(
+            OnboardingProgression.stepTwoFullAccessStatusText(isKeyboardEnabled: false, isFullAccessGranted: false),
+            "NOT GRANTED"
+        )
+
+        // Once Whispy Keyboard is enabled in Settings, Continue -> is unlocked even before
+        // WhispyKeyboard has launched on Step 3 to report hasFullAccess.
+        XCTAssertTrue(OnboardingProgression.canContinueFromKeyboardSetup(isKeyboardEnabled: true))
+        XCTAssertEqual(
+            OnboardingProgression.stepTwoPrimaryButtonTitle(isKeyboardEnabled: true),
+            "Continue →"
+        )
+        XCTAssertEqual(
+            OnboardingProgression.stepTwoFullAccessStatusText(isKeyboardEnabled: true, isFullAccessGranted: false),
+            "VERIFY ON NEXT STEP"
+        )
+        XCTAssertEqual(
+            OnboardingProgression.stepTwoFullAccessStatusText(isKeyboardEnabled: true, isFullAccessGranted: true),
+            "GRANTED"
+        )
+    }
 }

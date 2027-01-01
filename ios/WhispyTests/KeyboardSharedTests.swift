@@ -173,9 +173,128 @@ final class KeyboardSharedTests: XCTestCase {
             )
         )
 
-        XCTAssertFalse(AppState.resolveKeyboardFullAccess(hostReportedFullAccess: false, snapshotFullAccessGranted: false))
-        XCTAssertTrue(AppState.resolveKeyboardFullAccess(hostReportedFullAccess: true, snapshotFullAccessGranted: false))
-        XCTAssertTrue(AppState.resolveKeyboardFullAccess(hostReportedFullAccess: false, snapshotFullAccessGranted: true))
+        XCTAssertFalse(AppState.resolveKeyboardFullAccess(snapshotFullAccessGranted: false))
+        XCTAssertTrue(AppState.resolveKeyboardFullAccess(snapshotFullAccessGranted: true))
+    }
+
+    func testDownloadBackgroundTaskGuardEndsSynchronouslyWithoutDoubleEnd() {
+        let taskGuard = DownloadBackgroundTaskGuard()
+        var endedIDs: [UIBackgroundTaskIdentifier] = []
+        let fakeID = UIBackgroundTaskIdentifier(rawValue: 42)
+        taskGuard.store(fakeID) { endedIDs.append($0) }
+
+        // Synchronous expiration ends the task immediately before returning.
+        XCTAssertTrue(taskGuard.endSynchronously { endedIDs.append($0) })
+        XCTAssertEqual(endedIDs, [fakeID])
+
+        // Subsequent end calls (e.g., from async catch/cleanup) must never double-end.
+        XCTAssertFalse(taskGuard.endSynchronously { endedIDs.append($0) })
+        XCTAssertEqual(endedIDs, [fakeID])
+
+        // Early expiration before store(_:) still ends synchronously once when store(_:) completes.
+        let earlyGuard = DownloadBackgroundTaskGuard()
+        var earlyEndedIDs: [UIBackgroundTaskIdentifier] = []
+        let earlyID = UIBackgroundTaskIdentifier(rawValue: 99)
+        XCTAssertFalse(earlyGuard.endSynchronously { earlyEndedIDs.append($0) })
+        earlyGuard.store(earlyID) { earlyEndedIDs.append($0) }
+        XCTAssertEqual(earlyEndedIDs, [earlyID])
+
+        // Concurrent end calls from multiple threads end strictly once.
+        let raceGuard = DownloadBackgroundTaskGuard()
+        let raceID = UIBackgroundTaskIdentifier(rawValue: 77)
+        let lock = NSLock()
+        var raceCount = 0
+        raceGuard.store(raceID)
+        DispatchQueue.concurrentPerform(iterations: 32) { _ in
+            raceGuard.endSynchronously { _ in
+                lock.lock()
+                raceCount += 1
+                lock.unlock()
+            }
+        }
+        XCTAssertEqual(raceCount, 1)
+    }
+
+    func testModelLoadSerializerAndConcurrentLoadModelCoalescing() {
+        // Pure state machine verification
+        var serializer = ModelLoadSerializer()
+        XCTAssertFalse(serializer.isLoading)
+        XCTAssertTrue(serializer.beginLoad(modelID: "tinyasr-en"))
+        XCTAssertTrue(serializer.isLoading)
+        XCTAssertEqual(serializer.activeModelID, "tinyasr-en")
+        XCTAssertNil(serializer.pendingModelID)
+
+        // Concurrent requests coalesce to latest distinct model ID.
+        XCTAssertFalse(serializer.beginLoad(modelID: "whisper-tiny.en"))
+        XCTAssertEqual(serializer.pendingModelID, "whisper-tiny.en")
+        XCTAssertFalse(serializer.beginLoad(modelID: "whisper-base.en"))
+        XCTAssertEqual(serializer.pendingModelID, "whisper-base.en")
+
+        // Requesting the already-loading model clears pending override.
+        XCTAssertFalse(serializer.beginLoad(modelID: "tinyasr-en"))
+        XCTAssertNil(serializer.pendingModelID)
+
+        // Re-enqueue whisper-base.en and verify finishLoad hands it off cleanly.
+        XCTAssertFalse(serializer.beginLoad(modelID: "whisper-base.en"))
+        XCTAssertEqual(serializer.finishLoad(), "whisper-base.en")
+        XCTAssertFalse(serializer.isLoading)
+        XCTAssertTrue(serializer.beginLoad(modelID: "whisper-base.en"))
+        XCTAssertNil(serializer.finishLoad())
+
+        // End-to-end async AppState.loadModel() serialization verification
+        let appState = AppState()
+        let stateLock = NSLock()
+        var activeLoads = 0
+        var maxConcurrentLoads = 0
+        var executedIDs: [String] = []
+        let firstLoadEntered = expectation(description: "first load started")
+        let allowFirstLoadToFinish = DispatchSemaphore(value: 0)
+        let allLoadsCompleted = expectation(description: "coalesced second load finished")
+
+        appState.modelLoadExecutorOverride = { modelID in
+            stateLock.lock()
+            activeLoads += 1
+            maxConcurrentLoads = max(maxConcurrentLoads, activeLoads)
+            executedIDs.append(modelID)
+            let isFirst = executedIDs.count == 1
+            stateLock.unlock()
+
+            if isFirst {
+                firstLoadEntered.fulfill()
+                _ = allowFirstLoadToFinish.wait(timeout: .now() + 5)
+            }
+
+            stateLock.lock()
+            activeLoads -= 1
+            let finishedAll = executedIDs.count == 2
+            stateLock.unlock()
+
+            if finishedAll {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    allLoadsCompleted.fulfill()
+                }
+            }
+            return true
+        }
+
+        appState.selectedModelID = "model-a"
+        appState.loadModel()
+        wait(for: [firstLoadEntered], timeout: 2.0)
+
+        // While model-a is still loading, fire two rapid model switches.
+        appState.selectedModelID = "model-b"
+        appState.loadModel()
+        appState.selectedModelID = "model-c"
+        appState.loadModel()
+
+        allowFirstLoadToFinish.signal()
+        wait(for: [allLoadsCompleted], timeout: 2.0)
+
+        XCTAssertEqual(maxConcurrentLoads, 1, "whispy_model_load_id must NEVER run concurrently")
+        XCTAssertEqual(executedIDs, ["model-a", "model-c"], "Intermediate concurrent load must coalesce to latest model")
+        XCTAssertEqual(appState.selectedModelID, "model-c")
+        XCTAssertTrue(appState.isModelLoaded)
+        XCTAssertFalse(appState.isLoadingModel)
     }
 
     func testSharedStateStoreConcurrentReadsAndWritesAreThreadSafe() {

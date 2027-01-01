@@ -377,31 +377,31 @@ final class LiveActivityAndIntentsTests: XCTestCase {
         XCTAssertEqual(dupResult, .deduplicated)
         XCTAssertEqual(pushedStates.count, 0)
 
-        // Small audio change (< 0.10) is ignored.
+        // Tiny noise change (< 0.015) is ignored.
         let quietAudio = controller.update(
             stableText: "",
             unstableText: "",
             isRecording: true,
             isFinalizing: false,
-            audioLevel: 0.05,
+            audioLevel: 0.008,
             trigger: .audioLevel,
             now: 1.1
         )
         XCTAssertEqual(quietAudio, .ignored)
         XCTAssertEqual(pushedStates.count, 0)
 
-        // Large audio jump (>= 0.10) pushes and advances wavePhase.
-        let loudAudio = controller.update(
+        // Normal speech RMS jump (>= 0.015) pushes and advances wavePhase.
+        let speechAudio = controller.update(
             stableText: "",
             unstableText: "",
             isRecording: true,
             isFinalizing: false,
-            audioLevel: 0.14,
+            audioLevel: 0.035,
             trigger: .audioLevel,
             now: 1.2
         )
-        guard case let .pushed(audioState) = loudAudio else {
-            return XCTFail("Expected loud audio update to push, got \(loudAudio)")
+        guard case let .pushed(audioState) = speechAudio else {
+            return XCTFail("Expected speech audio update to push, got \(speechAudio)")
         }
         XCTAssertGreaterThan(audioState.wavePhase, 0)
 
@@ -411,7 +411,7 @@ final class LiveActivityAndIntentsTests: XCTestCase {
             unstableText: "world",
             isRecording: true,
             isFinalizing: false,
-            audioLevel: 0.14,
+            audioLevel: 0.035,
             trigger: .transcript,
             now: 1.25
         )
@@ -428,7 +428,7 @@ final class LiveActivityAndIntentsTests: XCTestCase {
             unstableText: "world",
             isRecording: true,
             isFinalizing: false,
-            audioLevel: 0.14,
+            audioLevel: 0.035,
             trigger: .transcript,
             now: 1.30
         )
@@ -440,7 +440,7 @@ final class LiveActivityAndIntentsTests: XCTestCase {
             unstableText: "again",
             isRecording: true,
             isFinalizing: false,
-            audioLevel: 0.14,
+            audioLevel: 0.035,
             trigger: .transcript,
             now: 1.35
         )
@@ -456,7 +456,7 @@ final class LiveActivityAndIntentsTests: XCTestCase {
             unstableText: "again",
             isRecording: true,
             isFinalizing: false,
-            audioLevel: 0.14,
+            audioLevel: 0.035,
             trigger: .transcript,
             now: 1.55
         )
@@ -472,7 +472,7 @@ final class LiveActivityAndIntentsTests: XCTestCase {
             unstableText: "again",
             isRecording: true,
             isFinalizing: false,
-            audioLevel: 0.14,
+            audioLevel: 0.035,
             trigger: .transcript,
             now: 1.67
         )
@@ -481,55 +481,55 @@ final class LiveActivityAndIntentsTests: XCTestCase {
         }
         XCTAssertGreaterThan(nextWordState.wavePhase, wordState.wavePhase)
 
-        // Audio-only tick within 2.0s of a word push (t=1.67) is suppressed completely
+        // Audio-only tick within 0.45s of a word push (t=1.67) is suppressed briefly
         // so it never cancels or starves chronod word reloads.
         let suppressedAudioEarly = controller.update(
             stableText: "Hello world ",
             unstableText: "again",
             isRecording: true,
             isFinalizing: false,
-            audioLevel: 0.30,
+            audioLevel: 0.075,
             trigger: .audioLevel,
-            now: 2.25
+            now: 1.95
         )
         XCTAssertEqual(suppressedAudioEarly, .ignored)
 
-        let suppressedAudioLate = controller.update(
+        let suppressedAudioJustBeforeWindow = controller.update(
             stableText: "Hello world ",
             unstableText: "again",
             isRecording: true,
             isFinalizing: false,
-            audioLevel: 0.30,
+            audioLevel: 0.075,
             trigger: .audioLevel,
-            now: 3.60
+            now: 2.10
         )
-        XCTAssertEqual(suppressedAudioLate, .ignored)
+        XCTAssertEqual(suppressedAudioJustBeforeWindow, .ignored)
 
-        // Once >= 2.0s has elapsed since the last word push (t >= 3.67), eligible audio pushes again.
+        // Once >= 0.45s has elapsed since the last word push (t >= 2.12), eligible audio pushes again.
         let eligibleAudio = controller.update(
             stableText: "Hello world ",
             unstableText: "again",
             isRecording: true,
             isFinalizing: false,
-            audioLevel: 0.30,
+            audioLevel: 0.075,
             trigger: .audioLevel,
-            now: 3.70
+            now: 2.15
         )
         if case let .pushed(s) = eligibleAudio {
             XCTAssertGreaterThan(s.wavePhase, nextWordState.wavePhase)
         } else {
-            XCTFail("Expected eligible audio update after 2.0s silence to push, got \(eligibleAudio)")
+            XCTFail("Expected eligible audio update after 0.45s window to push, got \(eligibleAudio)")
         }
 
-        // Subsequent audio-only tick < 0.50s after last audio push (t=3.70) is throttled.
+        // Subsequent audio-only tick < 0.50s after last audio push (t=2.15) is throttled.
         let fastAudio = controller.update(
             stableText: "Hello world ",
             unstableText: "again",
             isRecording: true,
             isFinalizing: false,
-            audioLevel: 0.45,
+            audioLevel: 0.040,
             trigger: .audioLevel,
-            now: 4.00
+            now: 2.45
         )
         if case .throttled = fastAudio {
             // expected
@@ -548,6 +548,125 @@ final class LiveActivityAndIntentsTests: XCTestCase {
         XCTAssertEqual(ended?.0.isFinalizing, false)
         XCTAssertEqual(ended?.0.finalElapsedSeconds, 8)
         XCTAssertEqual(ended?.1, 4.0)
+    }
+
+    func testLiveActivityControllerSilentPauseHeartbeatAdvancesWavePhase() {
+        XCTAssertEqual(LiveActivityController.audioLevelDeltaThreshold, 0.015, accuracy: 0.0001)
+        XCTAssertEqual(LiveActivityController.audioSuppressAfterTranscriptInterval, 0.45, accuracy: 0.0001)
+        XCTAssertEqual(LiveActivityController.recordingHeartbeatInterval, 0.85, accuracy: 0.0001)
+
+        let controller = LiveActivityController()
+        var pushedStates: [WhispyActivityAttributes.ContentState] = []
+        controller.pushSink = { pushedStates.append($0) }
+        controller.resetSchedulingState(
+            initialState: WhispyActivityAttributes.ContentState(isRecording: true, audioLevel: 0.0005),
+            now: 10.0
+        )
+
+        // Before 0.85s during steady silence, identical state is deduplicated.
+        let earlyQuiet = controller.update(
+            stableText: "",
+            unstableText: "",
+            isRecording: true,
+            isFinalizing: false,
+            audioLevel: 0.0005,
+            trigger: .audioLevel,
+            now: 10.60
+        )
+        XCTAssertEqual(earlyQuiet, .deduplicated)
+        XCTAssertEqual(pushedStates.count, 0)
+
+        // At >= 0.85s of steady silence while recording, heartbeat advances wavePhase!
+        let firstHeartbeat = controller.update(
+            stableText: "",
+            unstableText: "",
+            isRecording: true,
+            isFinalizing: false,
+            audioLevel: 0.0005,
+            trigger: .audioLevel,
+            now: 10.85
+        )
+        guard case let .pushed(beat1) = firstHeartbeat else {
+            return XCTFail("Expected silent-pause heartbeat to push at 0.85s, got \(firstHeartbeat)")
+        }
+        XCTAssertGreaterThan(beat1.wavePhase, 0)
+
+        // Immediately after heartbeat, silence deduplicates again until another 0.85s elapses.
+        let betweenBeats = controller.update(
+            stableText: "",
+            unstableText: "",
+            isRecording: true,
+            isFinalizing: false,
+            audioLevel: 0.0005,
+            trigger: .audioLevel,
+            now: 11.20
+        )
+        XCTAssertEqual(betweenBeats, .deduplicated)
+
+        // After a word push at t=11.30, heartbeat waits 0.85s from the word push (t >= 12.15).
+        let wordPush = controller.update(
+            stableText: "Testing pause",
+            unstableText: "",
+            isRecording: true,
+            isFinalizing: false,
+            audioLevel: 0.0005,
+            trigger: .transcript,
+            now: 11.30
+        )
+        guard case let .pushed(wordState) = wordPush else {
+            return XCTFail("Expected word push to succeed, got \(wordPush)")
+        }
+
+        let beforePostWordBeat = controller.update(
+            stableText: "Testing pause",
+            unstableText: "",
+            isRecording: true,
+            isFinalizing: false,
+            audioLevel: 0.0005,
+            trigger: .audioLevel,
+            now: 12.00
+        )
+        XCTAssertEqual(beforePostWordBeat, .deduplicated)
+
+        let postWordBeat = controller.update(
+            stableText: "Testing pause",
+            unstableText: "",
+            isRecording: true,
+            isFinalizing: false,
+            audioLevel: 0.0005,
+            trigger: .audioLevel,
+            now: 12.15
+        )
+        guard case let .pushed(beat2) = postWordBeat else {
+            return XCTFail("Expected post-word silent heartbeat to push at +0.85s, got \(postWordBeat)")
+        }
+        XCTAssertGreaterThan(beat2.wavePhase, wordState.wavePhase)
+
+        // When NOT recording, silent heartbeat must NEVER fire.
+        _ = controller.update(
+            stableText: "Testing pause",
+            unstableText: "",
+            isRecording: false,
+            isFinalizing: true,
+            audioLevel: 0,
+            trigger: .lifecycle,
+            now: 12.50
+        )
+        let idleCheck = controller.update(
+            stableText: "Testing pause",
+            unstableText: "",
+            isRecording: false,
+            isFinalizing: true,
+            audioLevel: 0,
+            trigger: .audioLevel,
+            now: 15.00
+        )
+        XCTAssertEqual(idleCheck, .deduplicated)
+    }
+
+    func testDynamicIslandCompactTrailingMinimumWidthPreventsZeroCollapse() {
+        XCTAssertEqual(DynamicIslandCompactTrailingView.compactMinWidth, 48)
+        XCTAssertEqual(DynamicIslandCompactTrailingView.compactMaxWidth, 92)
     }
 
     func testLiveElapsedTimerFreezesWhenNotRecording() {

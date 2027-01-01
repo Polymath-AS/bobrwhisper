@@ -4,7 +4,6 @@ import UIKit
 struct SettingsView: View {
     @EnvironmentObject var appState: AppState
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.scenePhase) private var scenePhase
     @AppStorage("hasCompletedOnboarding") private var hasCompletedOnboarding: Bool = false
     @State private var showingAllModels: Bool = false
 
@@ -103,12 +102,6 @@ struct SettingsView: View {
             .onAppear {
                 appState.refreshKeyboardInstallationStatus()
                 appState.refreshAppleIntelligenceAvailability()
-            }
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .active {
-                    appState.refreshKeyboardInstallationStatus()
-                    appState.refreshAppleIntelligenceAvailability()
-                }
             }
         }
     }
@@ -323,6 +316,7 @@ struct SettingsView: View {
                 rowDivider
 
                 Button {
+                    OnboardingStepStorage.clear()
                     hasCompletedOnboarding = false
                     dismiss()
                 } label: {
@@ -543,7 +537,7 @@ struct PolymathModelRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(appState.isDownloading && !isDownloading)
+            .disabled((appState.isDownloading && !isDownloading) || appState.isLoadingModel)
 
             if isDownloading {
                 GeometryReader { geo in
@@ -562,7 +556,7 @@ struct PolymathModelRow: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 13)
         .contextMenu {
-            if isDownloaded {
+            if isDownloaded && !appState.isLoadingModel {
                 Button(role: .destructive) {
                     appState.deleteModel(model)
                 } label: {
@@ -605,6 +599,7 @@ struct PolymathModelRow: View {
                         .foregroundStyle(WhispyTheme.inkMuted)
                 }
                 .buttonStyle(.plain)
+                .disabled(appState.isLoadingModel)
                 .accessibilityLabel("Delete \(model.cleanDisplayName)")
             }
         } else {
@@ -620,6 +615,7 @@ struct PolymathModelRow: View {
     }
 
     private func handlePrimaryAction() {
+        guard !appState.isLoadingModel else { return }
         if isDownloading {
             appState.cancelDownload()
         } else if !isDownloaded {
